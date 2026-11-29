@@ -45,7 +45,8 @@ def parser() -> argparse.ArgumentParser:
         "parameters", "variables", "extractors", "bindings", "extraction-checks",
         "validation-diagnostics", "analysis", "candidates", "analysis-diagnostics",
         "target-extensions", "code-blocks", "helpers", "extension-plan",
-        "materialized-requests", "generation-diagnostics", "runtime-plan",
+        "materialized-requests", "generation-diagnostics", "runtime-plan", "host-plan",
+        "correlation-rules",
     ])
     inspect.add_argument("--pointer", default="", help="RFC 6901 pointer relative to selected JSON")
     inspect.add_argument("--offset", type=int, default=0, help="Character offset, not byte offset")
@@ -78,6 +79,10 @@ def parser() -> argparse.ArgumentParser:
     analyze.add_argument("--offset", type=int, default=0)
     analyze.add_argument("--limit", type=int, default=20)
     analyze.add_argument("--revision", type=int)
+    for command in (analyze, inspect):
+        command.add_argument("--correlation-rules", type=Path, metavar="FILE",
+                             help="Offline, explicit correlation rules; never applied to the model")
+        command.add_argument("--rules-sha256", help="Pin rule bytes for a continuation")
     report = commands.add_parser(
         "report", help="Read/export a private revision-pinned evidence report"
     )
@@ -111,6 +116,9 @@ def parser() -> argparse.ArgumentParser:
                              help="Use one generated JMeter bundle; specify 2 to 16 labeled UCs")
     compose_jmx.add_argument("--shared-steps", action="append", type=Path, metavar="FILE",
                              help="Explicit pinned plan of shared step groups; default: no reuse")
+    for command in (generate, compose_jmx):
+        command.add_argument("--host-layout", choices=("auto", "defaults", "literal"),
+                             default="auto", help="JMeter domain layout (default: auto)")
     output = compose_jmx.add_mutually_exclusive_group(required=True)
     output.add_argument("--check", action="store_true", help="Validate and render without writes")
     output.add_argument("--output", type=Path, help="New private composition directory")
@@ -136,7 +144,9 @@ def main(argv: list[str] | None = None) -> int:
             if result["status"] == "error":
                 exit_code = 3
         elif operation == "analyze":
-            result = app.analyze(args.workspace, args.offset, args.limit, args.revision)
+            result = app.analyze(args.workspace, args.offset, args.limit, args.revision,
+                                 correlation_rules=args.correlation_rules,
+                                 rules_sha256=args.rules_sha256)
         elif operation == "report":
             result = app.report(
                 args.workspace, format=args.format, offset=args.offset, limit=args.limit,
@@ -150,12 +160,14 @@ def main(argv: list[str] | None = None) -> int:
             if len(plans) > 1:
                 raise Har2LoadError("COMPOSE_SHARED_PLAN_INVALID", "Specify at most one plan.", 2)
             result = compose_jmeter([(label, Path(source)) for label, source in args.uc],
-                                    output=args.output, shared_steps=plans[0] if plans else None)
+                                    output=args.output, shared_steps=plans[0] if plans else None,
+                                    host_layout=args.host_layout)
         elif operation == "generate":
             result = app.generate(
                 args.workspace, output=args.output, revision=args.revision,
                 targets=("jmeter", "loadrunner") if args.target == "both" else (args.target,),
                 initial_cookies=tuple(args.initial_cookie),
+                host_layout=args.host_layout,
             )
             if result["status"] == "error":
                 exit_code = 3
@@ -172,6 +184,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.workspace, args.exchange, section=args.section,
                 pointer=args.pointer, offset=args.offset, limit=args.limit,
                 revision=args.revision,
+                correlation_rules=args.correlation_rules, rules_sha256=args.rules_sha256,
             )
     except Har2LoadError as error:
         result = error_response(operation, error)

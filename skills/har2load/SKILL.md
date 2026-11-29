@@ -16,7 +16,8 @@ language. Do not require the user to run `import` before invoking this skill.
   [review.md](references/review.md); do not import, apply, generate outputs or edit files.
 - Read [intake.md](references/intake.md) before interpreting multiple recordings.
 - Read [cli.md](references/cli.md) before invoking the tool; it defines discovery,
-  commands, continuation and recovery for the 0.13.0a1 baseline.
+  commands, continuation and recovery for the 0.14.0a1 baseline. Rule-based
+  correlation is a separate opt-in analysis; host defaults are a generation layout.
 - Read [model.md](references/model.md) before authoring a changeset.
 - Read [target-code.md](references/target-code.md) only when ordinary scalar
   declarations cannot express the approved transformation.

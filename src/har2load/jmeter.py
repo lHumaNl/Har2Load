@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 from har2load import jmeter_cookies as cookies
 from har2load import jmeter_extensions as extensions
+from har2load import jmeter_hosts as hosts
 from har2load import jmeter_runtime as runtime
 from har2load import jmeter_sources as sources
 from har2load.cookies import COOKIE_POLICY, NativeCookie
@@ -67,6 +68,9 @@ class _Rejected(Exception):
 class JMeterGenerator:
     """Build all samplers or return a blocked target with no partial artifact."""
 
+    def __init__(self, *, host_defaults: bool = False) -> None:
+        self.host_defaults = host_defaults
+
     def generate(self, plan: RequestPlan) -> TargetBuild:
         diagnostics = tuple(replace(item, target=TARGET) for item in plan.diagnostics)
         metadata = _metadata(plan.runtime, len(plan.initial_cookies))
@@ -78,8 +82,11 @@ class JMeterGenerator:
             root, mappings = _document(plan)
             if plan.runtime is not None:
                 _attach_runtime(root, plan.runtime, configs, mappings)
+            if self.host_defaults:
+                hosts.lower(root[0][0], root[0][1], ((root[0][1], plan),))
             data = _serialize(root)
-        except (_Rejected, runtime.RuntimeRejected, cookies.CookieRejected) as error:
+        except (_Rejected, runtime.RuntimeRejected, cookies.CookieRejected,
+                hosts.HostLayoutRejected) as error:
             diagnostic = Diagnostic(str(error), "error", "JMeter generation is blocked.",
                                     target=TARGET)
             return TargetBuild(TARGET, diagnostics=(*diagnostics, diagnostic), metadata=metadata)

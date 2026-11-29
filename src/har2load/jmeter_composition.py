@@ -15,6 +15,7 @@ from typing import Any, Never
 from xml.parsers import expat
 
 from har2load import jmeter, jmeter_extensions, jmeter_runtime, parameters, values
+from har2load import jmeter_hosts as hosts
 from har2load.cookies import NativeCookie
 from har2load.domain import Har2LoadError, JSONValue
 from har2load.generation_types import MAX_GENERATED_BYTES, NativeGroup, NativeRequest, RequestPlan
@@ -29,6 +30,7 @@ _MIN_UCS, _MAX_UCS = 2, 16
 _DEPTH, _NODES = 48, 128_000  # Per document, before appending the offending element.
 _REGISTRY = re.compile(re.escape(jmeter_extensions.REGISTRY_PREFIX) + "[a-f0-9]{64}")
 _COMMENTS = "TestPlan.comments"
+_SECONDARY = re.compile(r"\$\{(host(?:[2-9]|[1-9][0-9]+))\}")
 _ESCAPES = re.compile(r"\\\\|\\(?=\$\{)")
 _DATA_ERRORS = (expat.ExpatError, ET.ParseError, KeyError, ValueError, TypeError, AttributeError,
                 IndexError, RecursionError, OverflowError, DecimalException)
@@ -112,7 +114,39 @@ def _cookie(node: ET.Element) -> NativeCookie:
                         value("path_specified") == "true", "", "", 0)
 
 
-def _native_request(node: ET.Element, branch: ET.Element, group: str, runtime: bool
+def _static_aliases(root: ET.Element) -> dict[str, str]:
+    entries = root.findall("./hashTree/TestPlan/elementProp/collectionProp/elementProp")
+    _require(0 < len(entries) <= jmeter.MAX_REQUESTS)
+    result: dict[str, str] = {}
+    for entry in entries:
+        name, value = _prop(entry, "Argument.name"), _prop(entry, "Argument.value")
+        # Bound every host before copying into potentially many reconstructed request URLs.
+        _require(name not in result and hosts.canonical_authority(value) == value)
+        result[name] = value
+    return result
+
+
+def _static_domain(node: ET.Element, aliases: dict[str, str] | None) -> str:
+    domain = _prop(node, hosts.DOMAIN)
+    if aliases is None:
+        return domain
+    alias = hosts.MAIN
+    if domain:
+        match = _SECONDARY.fullmatch(domain)
+        if match is None:
+            _reject()
+        alias = match[1]
+    canonical = aliases[alias]  # Exact generator alias only; no expression evaluation.
+    original = node.find(f"stringProp[@name='{hosts.ORIGINAL}']")
+    if original is None:
+        return canonical
+    spelling = original.text or ""
+    _require(spelling != canonical and hosts.canonical_authority(spelling) == canonical)
+    return spelling
+
+
+def _native_request(node: ET.Element, branch: ET.Element, group: str, runtime: bool,
+                    aliases: dict[str, str] | None
                     ) -> NativeRequest:
     method = _prop(node, "HTTPSampler.method")
     identifier = _prop(node, _COMMENTS)
@@ -121,7 +155,7 @@ def _native_request(node: ET.Element, branch: ET.Element, group: str, runtime: b
         return NativeRequest(identifier, group, method, "https://example.invalid/",
                              (("Content-Type", "text/plain"),))
     port = _prop(node, "HTTPSampler.port")
-    address = (_prop(node, "HTTPSampler.protocol") + "://" + _prop(node, "HTTPSampler.domain")
+    address = (_prop(node, "HTTPSampler.protocol") + "://" + _static_domain(node, aliases)
                + (":" + port if port else "") + _prop(node, "HTTPSampler.path"))
     headers = tuple((_prop(h, "Header.name"), _prop(h, "Header.value"))
                     for h in branch.findall(".//elementProp[@elementType='Header']"))
@@ -130,12 +164,15 @@ def _native_request(node: ET.Element, branch: ET.Element, group: str, runtime: b
                          None if body is None else _prop(body, "Argument.value").encode())
 
 
-def _steps(branch: ET.Element, runtime: bool) -> Iterator[tuple[NativeGroup, list[NativeRequest]]]:
-    for i, (step, subtree) in enumerate(_pairs(branch)[2:-1], 1):
+def _steps(root: ET.Element, runtime: bool, defaults: bool
+           ) -> Iterator[tuple[NativeGroup, list[NativeRequest]]]:
+    branch = root[0][1]
+    aliases = _static_aliases(root) if defaults and not runtime else None
+    for i, (step, subtree) in enumerate(_pairs(branch)[2 + int(defaults):-1], 1):
         _require(step.tag == "TestFragmentController")
         gid, label = _prop(step, _COMMENTS), step.attrib["testname"].removeprefix(f"TF_{i}_")
         [(_, samplers)] = _pairs(subtree)
-        requests = [_native_request(node, children, gid, runtime)
+        requests = [_native_request(node, children, gid, runtime, aliases)
                     for node, children in _pairs(samplers)]
         yield NativeGroup(gid, label, tuple(r.id for r in requests)), requests
 
@@ -146,8 +183,9 @@ def _initials(root: ET.Element) -> dict[str, str]:
             _prop(e, "Argument.value")) for e in entries}
 
 
-def _config(node: ET.Element) -> dict[str, Any]:
-    _require(_prop(node, "script") == jmeter_runtime.SCRIPT)
+def _config(node: ET.Element, *, host_defaults: bool = False) -> dict[str, Any]:
+    script = jmeter_runtime.HOST_DEFAULTS_SCRIPT if host_defaults else jmeter_runtime.SCRIPT
+    _require(_prop(node, "script") == script)
     text = base64.b64decode(_prop(node, "parameters"), validate=True).decode("ascii")
     values._depth_check(text)
     config: dict[str, Any] = json.loads(text)
@@ -197,7 +235,7 @@ def _request(data: dict[str, Any]) -> RuntimeRequest:
                           None if data["body"] is None else _template(data["body"]))
 
 
-def _runtime(root: ET.Element) -> RuntimePlan | None:
+def _runtime(root: ET.Element, host_defaults: bool) -> RuntimePlan | None:
     _require(root.find(".//SetupThreadGroup") is None, _AUTHORED)
     init = root.find(".//JSR223Sampler")
     if init is None:
@@ -207,7 +245,8 @@ def _runtime(root: ET.Element) -> RuntimePlan | None:
              len(cfg["extractors"]) <= parameters.MAX_EXTRACTORS, _LIMIT)
     variables = tuple(_variable(v, initials) for v in cfg["variables"])
     extractors = tuple(_extractor(e) for e in cfg["extractors"])
-    requests = tuple(_request(_config(n)["request"]) for n in root.iter("JSR223PreProcessor"))
+    requests = tuple(_request(_config(n, host_defaults=host_defaults)["request"])
+                     for n in root.iter("JSR223PreProcessor"))
     for n in root.iter("JSR223PostProcessor"):
         _config(n)  # Refuse authored declarations even if present only in a later event.
     key = cfg["extensions"]["registry_key"]
@@ -215,16 +254,25 @@ def _runtime(root: ET.Element) -> RuntimePlan | None:
                        extension_namespace=key.removeprefix(jmeter_extensions.REGISTRY_PREFIX))
 
 
-def _verify(root: ET.Element) -> RequestPlan:
-    runtime = _runtime(root)
-    groups, lists = zip(*_steps(root[0][1], runtime is not None), strict=True)
+def _verify(root: ET.Element, expected: bool | None,
+            scalar: bool | None) -> tuple[ET.Element, RequestPlan]:
+    defaults = root[0][1][0].tag == "ConfigTestElement"
+    _require(expected is None or defaults is expected)
+    runtime = _runtime(root, defaults)
+    _require(scalar is None or (runtime is not None) is scalar)
+    groups, lists = zip(*_steps(root, runtime is not None, defaults), strict=True)
     requests = tuple(r for step in lists for r in step)
     cookies = tuple(_cookie(c) for c in root.findall(".//elementProp[@elementType='Cookie']"))
     plan = RequestPlan(requests, groups, runtime=runtime, initial_cookies=cookies)
-    result = jmeter.JMeterGenerator().generate(plan)
+    result = jmeter.JMeterGenerator(host_defaults=defaults).generate(plan)
     _require(result.status == "generated" and
              _same(root, ET.fromstring(result.files[jmeter.ARTIFACT])))
-    return plan
+    if defaults:
+        # Move only plain, regenerated generator components after full input verification.
+        legacy = jmeter.JMeterGenerator().generate(plan)
+        _require(legacy.status == "generated")
+        root = ET.fromstring(legacy.files[jmeter.ARTIFACT])
+    return root, plan
 
 
 def _input_name(label: str, key: str) -> str:
@@ -277,11 +325,11 @@ def _uc(root: ET.Element, label: str, output: ET.Element, plan: RequestPlan) -> 
     return Caller(plan, wrapped, debug)
 
 
-def _append_input(ordinal: int, label: str, data: bytes, output: ET.Element
-                  ) -> tuple[ET.Element, Caller]:
+def _append_input(ordinal: int, label: str, data: bytes, output: ET.Element,
+                  expected: bool | None, scalar: bool | None) -> tuple[ET.Element, Caller]:
     try:
-        root = _parse(data)
-        return root, _uc(root, label, output, _verify(root))
+        root, plan = _verify(_parse(data), expected, scalar)
+        return root, _uc(root, label, output, plan)
     except Har2LoadError as error:
         code = error.code if error.code.startswith("COMPOSE_") else _INVALID
     except (jmeter._Rejected, jmeter_runtime.RuntimeRejected):
@@ -291,44 +339,57 @@ def _append_input(ordinal: int, label: str, data: bytes, output: ET.Element
     raise Har2LoadError(code, f"JMeter composition is blocked for UC input #{ordinal}.", 3)
 
 
-def _compose(inputs: list[tuple[str, bytes]], blocks: tuple[SharedBlock, ...]) -> bytes:
+def _compose(inputs: list[tuple[str, bytes]], blocks: tuple[SharedBlock, ...],
+             host_defaults: bool, source_layouts: tuple[bool, ...] | None,
+             source_scalars: tuple[bool, ...] | None) -> bytes:
     _require(_MIN_UCS <= len(inputs) <= _MAX_UCS)
     _require(all(isinstance(data, bytes) for _, data in inputs))
     _require(sum(len(data) for _, data in inputs) <= MAX_GENERATED_BYTES, _LIMIT)
     _require(all(TF_LABEL.fullmatch(s) for s, _ in inputs) and
              len({s.lower() for s, _ in inputs}) == len(inputs))
+    for claims in (source_layouts, source_scalars):
+        _require(claims is None or (len(claims) == len(inputs) and all(type(v) is bool
+                                                                      for v in claims)))
     output = ET.Element("hashTree")
     callers: dict[str, Caller] = {}
     for ordinal, (label, data) in enumerate(inputs, 1):
-        root, caller = _append_input(ordinal, label, data, output)
-        if blocks:
+        expected = None if source_layouts is None else source_layouts[ordinal - 1]
+        scalar = None if source_scalars is None else source_scalars[ordinal - 1]
+        root, caller = _append_input(ordinal, label, data, output, expected, scalar)
+        if blocks or host_defaults:
             callers[label] = caller
-    if blocks:
-        lower_shared_steps(output, callers, blocks)
-    return _finish(root, output, len(blocks))
+    return _finish(root, output, callers, blocks, host_defaults)
 
 
-def _finish(root: ET.Element, output: ET.Element, count: int) -> bytes:
-    output.extend(_pairs(root[0][1])[-1])
+def _finish(root: ET.Element, output: ET.Element, callers: dict[str, Caller],
+            blocks: tuple[SharedBlock, ...], host_defaults: bool) -> bytes:
     plan = root[0][0]
     del plan[2][0][:]  # Confirmed 0.11 TestPlan.user_defined_variables/Arguments.arguments.
     del plan[3:]  # 0.11 private UDV instructions refer to the old, global plan.
+    if host_defaults:
+        hosts.lower(plan, output, ((uc.wrapped, uc.plan) for uc in callers.values()))
+    if blocks:
+        lower_shared_steps(output, callers, blocks)
+    output.extend(_pairs(root[0][1])[-1])
     root[0][1] = output
     try:
         return jmeter._serialize(root)
     except jmeter._Rejected:
-        if count:
+        if count := len(blocks):
             raise Har2LoadError("COMPOSE_SHARED_LIMIT",
                                 f"Composition exceeds the output limit after block #{count}.",
                                 3) from None
         raise
 
 
-def compose_jmx(inputs: list[tuple[str, bytes]], *, shared_steps: tuple[SharedBlock, ...] = ()
-                ) -> bytes:
+def compose_jmx(inputs: list[tuple[str, bytes]], *, shared_steps: tuple[SharedBlock, ...] = (),
+                host_defaults: bool = False, source_layouts: tuple[bool, ...] | None = None,
+                source_scalars: tuple[bool, ...] | None = None) -> bytes:
     """Return a complete private JMX or a value-free exit-3 error; performs no I/O."""
     try:
-        return _compose(inputs, shared_steps)
+        return _compose(inputs, shared_steps, host_defaults, source_layouts, source_scalars)
+    except hosts.HostLayoutRejected as error:
+        _reject(str(error).replace("JMETER_", "COMPOSE_", 1))
     except Har2LoadError as error:
         if error.code.startswith("COMPOSE_"):
             raise

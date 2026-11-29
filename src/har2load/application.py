@@ -42,6 +42,16 @@ def initial_scenario(capture: Capture, grouping: Grouping) -> dict[str, JSONValu
     return ScenarioEditor().initial(capture, grouping)
 
 
+def _rule_evidence(capture: Capture, grouping: Grouping, scenario: dict[str, JSONValue],
+                   path: Path, pin: str | None, offset: int, revision: int | None
+                   ) -> dict[str, JSONValue]:
+    from har2load.correlation_rules import analyze_rules
+
+    if offset and (pin is None or revision is None):
+        raise Har2LoadError("RULES_PIN_REQUIRED", "Repeat with the revision and rule digest.")
+    return analyze_rules(capture, grouping, scenario, path, expected_digest=pin)
+
+
 class Application:
     """Public application facade; no tokenizer, HTTP client, LLM or native runner."""
 
@@ -159,9 +169,14 @@ class Application:
     def inspect(
         self, workspace: Path, exchange_id: str | None = None, *, section: str = "entry",
         pointer: str = "", offset: int = 0, limit: int = MAX_FRAGMENT_CHARACTERS,
-        revision: int | None = None,
+        revision: int | None = None, correlation_rules: Path | None = None,
+        rules_sha256: str | None = None,
     ) -> dict[str, JSONValue]:
         validate_range(offset, limit, MAX_FRAGMENT_CHARACTERS)
+        if ((section == "correlation-rules") != (correlation_rules is not None)
+                or (rules_sha256 is not None and correlation_rules is None)):
+            raise Har2LoadError("RULES_ARGUMENT_CONFLICT",
+                                "Specify a rule file only for the correlation-rules section.")
         if len(pointer) > 256:
             raise Har2LoadError(
                 "LOCATION_TOO_LONG",
@@ -178,12 +193,24 @@ class Application:
             "parameters", "variables", "extractors", "bindings", "extraction-checks",
             "validation-diagnostics", "analysis", "candidates", "analysis-diagnostics",
             "target-extensions", "code-blocks", "helpers", "extension-plan",
-            "materialized-requests", "generation-diagnostics", "runtime-plan",
+            "materialized-requests", "generation-diagnostics", "runtime-plan", "host-plan",
+            "correlation-rules",
         ):
             if exchange_id is not None:
                 raise Har2LoadError("VIEW_ARGUMENT_CONFLICT", "This section is workspace-scoped.")
             if section == "groups":
                 value = snapshot.scenario["groups"]
+            elif section == "correlation-rules":
+                assert correlation_rules is not None
+                evidence = _rule_evidence(capture, grouping, snapshot.scenario, correlation_rules,
+                                          rules_sha256, offset, revision)
+                metadata = {"rules_sha256": evidence["rules_sha256"],
+                            "contains_sensitive_data": True}
+                value = evidence
+            elif section == "host-plan":
+                from har2load.host_inventory import inventory
+                value = inventory(capture, grouping)
+                metadata = {"contains_sensitive_data": True, "redaction": "off"}
             elif section == "scenario":
                 value = snapshot.scenario
             elif section == "history":
@@ -280,6 +307,8 @@ class Application:
                 "pointer": pointer, "offset": offset + limit, "limit": limit,
                 "revision": snapshot.scenario_revision,
             }
+            if correlation_rules is not None:
+                continuation["rules_sha256"] = metadata["rules_sha256"]
         return envelope(
             "inspect",
             {**metadata, "section": section, "exchange_id": exchange_id,
@@ -532,12 +561,37 @@ class Application:
 
     def analyze(
         self, workspace: Path, offset: int = 0, limit: int = 20, revision: int | None = None,
+        *, correlation_rules: Path | None = None, rules_sha256: str | None = None,
     ) -> dict[str, JSONValue]:
         validate_range(offset, limit, MAX_PAGE_ENTRIES)
         snapshot, capture, grouping = self._load(workspace, revision)
+        if correlation_rules is not None:
+            result = _rule_evidence(capture, grouping, snapshot.scenario, correlation_rules,
+                                    rules_sha256, offset, revision)
+            rows = cast(list[JSONValue], result["candidates"])
+            more: JSONValue = None
+            if offset + limit < len(rows):
+                more = {"offset": offset + limit, "limit": limit,
+                        "revision": snapshot.scenario_revision,
+                        "rules_sha256": result["rules_sha256"]}
+            page: list[JSONValue] = []
+            for i in range(offset, min(offset + limit, len(rows))):
+                row = cast(dict[str, JSONValue], rows[i])
+                page.append({"ordinal": i + 1, "ambiguity": row["ambiguity"],
+                             "source_count": len(cast(list[JSONValue], row["alternatives"]))})
+            return envelope("analyze", {
+                "profile": "explicit_rules_v1", "rules_sha256": result["rules_sha256"],
+                "rule_count": result["rule_count"], "coverage": result["coverage"],
+                "candidate_count": len(rows), "model_changes_applied": False,
+                "candidates": page,
+                "private_section": "correlation-rules",
+            }, workspace_id=snapshot.workspace_id, scenario_revision=snapshot.scenario_revision,
+                continuation=more)
+        if rules_sha256 is not None:
+            raise Har2LoadError("RULES_ARGUMENT_CONFLICT", "A rule digest requires a rule file.")
         analysis = CandidateAnalyzer().analyze(capture, grouping, snapshot.scenario)
         candidates = cast(list[dict[str, JSONValue]], analysis["candidates"])
-        page: list[JSONValue] = [{
+        page = [{
             "id": item["id"], "knowledge_status": item["knowledge_status"],
             "priority": item["priority"], "ambiguity": item["ambiguity"],
             "source_count": len(cast(list[JSONValue], item["sources"])),
@@ -625,11 +679,11 @@ class Application:
     def generate(
         self, workspace: Path, *, output: Path | None = None, revision: int | None = None,
         targets: tuple[str, ...] = ("jmeter", "loadrunner"),
-        initial_cookies: tuple[str, ...] = (),
+        initial_cookies: tuple[str, ...] = (), host_layout: str = "auto",
     ) -> dict[str, JSONValue]:
         snapshot, capture, grouping = self._load(workspace, revision)
         artifact = self._generation_artifact(
-            workspace, snapshot, capture, grouping, targets, initial_cookies,
+            workspace, snapshot, capture, grouping, targets, initial_cookies, host_layout,
         )
         if output is not None:
             GenerationPublisher().publish(artifact, output)
@@ -643,7 +697,7 @@ class Application:
         )
         if len(artifact.diagnostics) > 10:
             data = cast(dict[str, JSONValue], result["data"])
-            if initial_cookies:
+            if initial_cookies or host_layout != "auto":
                 # inspect recomputes default options, not this flag-specific artifact set.
                 data["diagnostics_continuation"] = None
                 data["diagnostics_complete_in"] = (
@@ -657,13 +711,14 @@ class Application:
     def _generation_artifact(
         self, workspace: Path, snapshot: WorkspaceSnapshot, capture: Capture, grouping: Grouping,
         targets: tuple[str, ...],
-        initial_cookies: tuple[str, ...] = (),
+        initial_cookies: tuple[str, ...] = (), host_layout: str = "auto",
     ) -> GenerationArtifact:
         baseline = (self._load(workspace, snapshot.scenario_revision - 1)[0]
                     if snapshot.scenario_revision > 1 else None)
         return GenerationBuilder().build(
             snapshot, capture, grouping,
             self._report_artifact(snapshot, capture, grouping, baseline), targets, initial_cookies,
+            host_layout=host_layout,
         )
 
 

@@ -32,13 +32,17 @@ that order nor a dotted label specifies a runtime schedule, nesting or session s
 Pass **2–16 ordered** `--uc LABEL GEN_DIR` pairs. A label must match
 `TF_[A-Za-z0-9][A-Za-z0-9_.-]{0,59}` in full; reject duplicates ignoring case.
 `GEN_DIR` is a complete, trusted local `generate --output` directory with its
-generation manifest, report and generated JMX. With the `0.13.0a1` CLI accept only
-producer `0.11.0a1`, `0.12.0a1` or `0.13.0a1` and profile `static_literals_v1`
+generation manifest, report and generated JMX. With the `0.14.0a1` CLI accept only
+producer `0.11.0a1`, `0.12.0a1`, `0.13.0a1` or `0.14.0a1` and profile `static_literals_v1`
 version 1 or `scalar_runtime_v1` version 5 without extensions. The 0.11.0a1 CLI
 cannot compose; 0.12.0a1 supports plain composition only. Never pass arbitrary, modified, standalone, authored/extension
 or previously composed plans. Verification of manifests and digests checks integrity
 relative to the manifest, not who created it: a replacement manifest can match
 replacement files. Do not use composition as a safety check for untrusted bundles.
+Do not edit generated bundles before composing. By default, composed plans use
+one environment host ranking across callers; do not transfer aliases by their
+source spelling. For strict inheritance request `--host-layout defaults`;
+when comparing with legacy literal output explicitly request `--host-layout literal`.
 
 For example, with a resolved CLI executable `H2L`, two complete generated outputs
 and the user-confirmed labels below, first check, then publish only if requested:

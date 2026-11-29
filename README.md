@@ -58,7 +58,7 @@ extraction, complete verified VuGen projects,
 runnable bundle export/handoff/redaction,
 per-workspace native validation, and replay. Both JMeter and LoadRunner
 remain required for the first complete release. Alpha workspaces are not a stable
-interchange format. Version `0.13.0a1` writes workspace schema `2.0` with scenario
+interchange format. Version `0.14.0a1` writes workspace schema `2.0` with scenario
 schema `1.5`. Existing `0.2.0a1` workspaces/scenario `1.1` remain readable and support
 their previous edits; parameters require an explicit `upgrade_parameters` change.
 The previous `0.1.0a1`/workspace `1.0` format is **read-only**. Unknown versions are
@@ -447,6 +447,36 @@ repeat with the same options and `--output NEW_DIRECTORY` to obtain all diagnost
 
 ### JMeter artifact
 
+**Environment hosts.** `generate` and `compose jmeter` default to `--host-layout auto`.
+Within an eligible plan the most frequent hostname is `mainHost`: count requests,
+not distinct origins or fragments; ties use the first request in plan order.
+The Test Plan variables contain `mainHost`, `host2`, `host3`, …; HTTP Request
+Defaults sets only the domain to `${mainHost}`. Main-host samplers leave their
+domain blank; others reference their own variable. Protocol and port stay with
+each request, including requests to the same hostname on different ports.
+In composition the aliases are recomputed across the participating UCs, before
+factoring shared steps. These plan-wide environment settings are separate from
+user-local credentials, cookies, and extracted variables.
+
+Use `--host-layout defaults` to **require** this behavior rather than accept a
+fallback. `--host-layout literal` requests the previous URL layout. Read
+`host_layout` and `host_layout_fallback` in JMeter target metadata or the composition
+manifest. This is not global search-and-replace: cookie domains, headers, query
+values, redirects and bodies are not remapped. Before changing environments use
+`har2load inspect --workspace WS --section host-plan` to see the private captured
+host inventory and counts of absolute links in `Origin`, `Referer` and URL-valued
+query parameters. It is a preview, not the effective generated plan or proof that
+no other references exist. Never infer that seeds or credentials are portable.
+
+The layout works for static requests and for scalar requests whose URL authority
+is fixed before any dynamic path/query slot. In the latter case the generated
+before-request processor uses the sampler's effective domain with the original
+scheme, port and rendered suffix. Only the hostname is configurable by this
+layout. A dynamic/unsupported authority, collision with a declared input/export,
+or authored extension cannot be forced into it. Edit environment variables in
+your **working copy** of the final JMX, not in a source bundle intended for
+verified composition. Use a valid hostname (bracket IPv6), not a URL or `host:port`.
+
 `jmeter/scenario.jmx` is serialized structurally with an intended **JMeter 5.5 /
 Java 8** baseline, checked against pinned `rel/v5.5` source contracts. Generation
 does not perform native loading; separate synthetic-fixture evidence is described
@@ -466,10 +496,49 @@ POST/PUT/PATCH/DELETE also require an explicit materialized Content-Type, even f
 absent or empty bodies: JMeter 5.5 would otherwise introduce a form Content-Type.
 Rather than silently accept that known transformation, this target is blocked with
 `JMETER_CONTENT_TYPE_REQUIRED`; LoadRunner may still produce its scaffold.
+Some HAR exporters attach `{"mimeType":"","text":""}` even to bodyless GET
+requests. With explicit integer `bodySize: 0` and no contradictory headers or
+body bindings, generation records `empty_get_placeholder_omitted` and emits no
+body. Other representations are not stripped merely because the method is GET.
+
+### Optional, rule-directed correlation evidence
+
+Ordinary `analyze` is unchanged. When you already know a producer and want to test
+a specific consumer hypothesis instead of mining every response, use a private rule
+file. Replace `EXCHANGE_ID_FROM_SUMMARY` with a real source exchange ID:
+
+```json
+{"schema_version":"1.0","rules":[
+  {"id":"catalogItem","source_exchange_id":"EXCHANGE_ID_FROM_SUMMARY",
+   "source_path":"$.item.id","request_path":"$.selectedItem"}
+]}
+```
+
+```sh
+har2load analyze --workspace WS --revision 1 --correlation-rules rules.json
+har2load inspect --workspace WS --revision 1 --section correlation-rules --correlation-rules rules.json
+```
+
+These are Har2Load rules, **not** BlazeMeter templates. The
+[upstream rule engine](https://github.com/Blazemeter/CorrelationRecorder/blob/f9124a70bb72b3f22961d6d76efe7550bcc36d0e/src/main/java/com/blazemeter/jmeter/correlation/core/CorrelationEngine.java#L73-L122)
+processes request replacements using earlier captures, then processes the current
+response's extractors. Har2Load uses that ordering offline: only read the named
+response JSON path and compare with the designated path in later JSON request
+bodies. Comparison is typed scalar equality. Keep all matching producers and their
+timing evidence; even a single match does not prove causality. Public analysis
+shows counts and ambiguity; private inspection shows locations, not captured
+values. Check coverage and limits; repeat nonzero offsets with both `--revision`
+and `--rules-sha256` from the continuation and the same `--correlation-rules` file.
+No regex execution, automatic bindings, model edits, recorder installation or
+replay. This option does not affect plain analysis, generation or reports.
+Use at most 64 rules in 64 KiB of strict UTF-8 JSON. Paths support exact object
+keys and array indices, not wildcard or recursive search. Alternatives are
+limited to the declared producers; a single reported source does not establish
+uniqueness across the whole recording.
 
 ### Compose independent JMeter use cases
 
-Use the `0.13.0a1` CLI with 2–16 **trusted local output directories** from `generate --output`,
+Use the `0.14.0a1` CLI with 2–16 **trusted local output directories** from `generate --output`,
 each containing a generated JMeter plan, its report and completion manifest. For example,
 given two generated UCs and their agreed Test Fragment (TF) labels:
 
@@ -492,7 +561,7 @@ The composer qualifies input keys internally; identical exported names such as
 UC, regenerate it, and compose into a new directory. Do not move the module calls
 into one shared thread and expect the same isolation.
 
-Accepted producers are `0.11.0a1`, `0.12.0a1` and `0.13.0a1`; supported profiles are
+Accepted producers are `0.11.0a1`, `0.12.0a1`, `0.13.0a1` and `0.14.0a1`; supported profiles are
 `static_literals_v1` version 1 and `scalar_runtime_v1` version 5 without extensions.
 The CLI verifies source manifests and file digests. Matching hashes detect changes
 relative to a manifest; they do **not** authenticate its author or make an unknown
@@ -1448,7 +1517,7 @@ include the development wheels only if needed. In the disconnected environment:
 ```sh
 python -m venv .venv
 # Activate the environment, then:
-python -m pip install --no-index --find-links wheelhouse har2load==0.13.0a1
+python -m pip install --no-index --find-links wheelhouse har2load==0.14.0a1
 # Optional development installation:
 python -m pip install --no-index --find-links wheelhouse -r requirements-dev.txt
 python -m pip install --no-index --no-build-isolation --no-deps -e .

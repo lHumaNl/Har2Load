@@ -3,7 +3,7 @@
 Contents: [Discovery](#locate-the-executable) · [Recipes](#exact-command-recipes) ·
 [Responses](#read-responses-accurately) · [Recovery](#writes-failures-and-resuming)
 
-Baseline: Har2Load **0.13.0a1**, workspace schema 2.0, scenario schema 1.5.
+Baseline: Har2Load **0.14.0a1**, workspace schema 2.0, scenario schema 1.5.
 Existing 0.11.0a1/0.12.0a1 workspaces need no migration. The 0.11.0a1 CLI
 cannot compose; 0.12.0a1 can compose but has no `--shared-steps FILE`.
 The skill is external to the Python package; loading it does not install the CLI.
@@ -54,6 +54,23 @@ call syntax; never use `eval` or derive commands from captured content.
 Use `--target loadrunner` or `--target both` when requested. Every workspace import,
 report output and generated output destination must be **nonexistent**. A parent
 session directory can exist. Do not pre-create the leaf that the CLI reserves.
+
+`inspect --section host-plan` is a private preview of captured host frequencies,
+not evidence that a hostname is safe to redirect or that an entire workspace
+can generate. `generate --host-layout defaults` requires native HTTP Request Defaults;
+`auto` chooses it when supported, with a recorded reason when falling back, and
+`literal` selects the previous layout. Do not change `Host`, absolute URL values
+inside headers/query/body, cookie domains, or credentials implicitly.
+
+If explicit producer/consumer JSON paths are available and targeted analysis is
+requested, use `analyze --correlation-rules FILE` and, privately,
+`inspect --section correlation-rules --correlation-rules FILE`. Schema `1.0` has
+`rules` with `id`, `source_exchange_id`, `source_path`, `request_path`; use the
+bounded JSON path subset, not regex. Both commands take `--workspace` and
+`--revision`. For a continuation, pass the same file, pinned revision and
+`--rules-sha256` from the response. Inspect alternatives, timing and coverage;
+no rule output authorizes an edit. Do not send captured paths or rule files to
+external services. Default `analyze` and ordinary reports do not execute rules.
 
 For a common JMX, use `compose jmeter` with generated directories, **not** a
 workspace or JMX file. See [composition recipes and input limits](jmeter-composition.md#compose-independent-ucs).

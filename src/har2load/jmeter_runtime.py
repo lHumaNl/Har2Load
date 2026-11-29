@@ -472,3 +472,22 @@ return null
     '__HAR2LOAD_INPUT_SNAPSHOT__', sources.SNAPSHOT_SCRIPT).replace(
     '__HAR2LOAD_SOURCES__', sources.RUNTIME_SCRIPT).replace(
     '__HAR2LOAD_RESPONSE__', response.RUNTIME_SCRIPT)
+
+# Separate before-request script only. Full URL assignment keeps JMeter from parsing
+# GET/DELETE query arguments. Never resolve the destination or evaluate captured text.
+_HOST_ASSEMBLY = r'''    def host = sampler.getDomain()
+    if (!host || host.length() > 254) fail()
+    if (host.startsWith('[')) {
+        if (!(host ==~ /\[[a-fA-F0-9:.]+\]/) || new URI('http://' + host + '/').host == null) fail()
+    } else {
+        def dns = host.endsWith('.') ? host.substring(0, host.length() - 1) : host
+        if (!dns || dns.length() > 253 || !dns.split(/\./, -1).every {
+            it ==~ /[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?/
+        }) fail()
+    }
+    // The original authority is a verified, fixed prefix, even for caller-local shared configs.
+    def span = (url =~ /\Ahttps?:\/\/(\[[0-9a-fA-F:.]+\]|[A-Za-z0-9.-]+)(?=[:\/?]|\z)/)
+    if (!span.find()) fail()
+    def edited = url.substring(0, span.start(1)) + host + url.substring(span.end(1))
+    sampler.setPath(utf8(edited, cfg.field_limit as int))'''
+HOST_DEFAULTS_SCRIPT = SCRIPT.replace("    sampler.setPath(url)", _HOST_ASSEMBLY)

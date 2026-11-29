@@ -1,5 +1,15 @@
 # Explicit synthetic runtime validation
 
+## JMeter HTTP Request Defaults — 0.14.0a1
+
+With the network-denied prerequisites below, run
+`python -m pytest validation/jmeter/test_host_defaults.py`. Four synthetic cases
+edit `mainHost` and `host2` in memory before precompilation, then verify effective
+URLs after real JMeter 5.5 scope assembly and sampler configuration. They cover
+static and scalar requests, mixed composition and a shared scalar fragment.
+The processors see a synthetic result; no HTTP sampler or engine is started.
+This is not wire, load, or certification of a user's plan.
+
 ## Shared JMeter steps — 0.13.0a1
 
 Run `python -m pytest validation/jmeter/test_shared_steps.py` with the same

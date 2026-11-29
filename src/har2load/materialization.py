@@ -214,6 +214,20 @@ class _Request:
         check_text(result)
         return result
 
+    def empty_get_placeholder(self, method: str) -> bool:
+        size = self.request.get("bodySize")
+        if (method != "GET" or type(size) is not int or size != 0
+                or self.request.get("postData") != {"mimeType": "", "text": ""}):
+            return False
+        for header in _objects(self.request.get("headers", [])):
+            key = _text(header.get("name")).lower()
+            if key in ("content-type", "transfer-encoding", "content-encoding") or (
+                key == "content-length" and header.get("value") != "0"
+            ):
+                return False
+        return not any(self.bindings_for(area) for area in ("request_text", "request_form",
+                                                              "request_json"))
+
     def body(self, method: str) -> tuple[bytes | None, str, str | None]:
         if "postData" not in self.request:
             size = self.request.get("bodySize")
@@ -221,6 +235,10 @@ class _Request:
                     or type(size) is int and size > 0
                     or method in {"POST", "PUT", "PATCH"} and size != 0):
                 raise _bad("GENERATION_BODY_UNAVAILABLE")
+            return None, "none", None
+        if self.empty_get_placeholder(method):
+            _decision(self.decisions, {"kind": "empty_get_placeholder_omitted",
+                                      "exchange_id": self.exchange.id})
             return None, "none", None
         params = _object(self.request["postData"]).get("params")
         if isinstance(params, list) and len(params) > MAX_FIELDS:

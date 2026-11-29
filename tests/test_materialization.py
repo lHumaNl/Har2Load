@@ -35,6 +35,28 @@ def build(values):
     return RequestMaterializer().build(*values)
 
 
+def test_zero_byte_get_recorder_placeholder_is_not_a_typed_request_body():
+    case = fixture({"bodySize": 0, "postData": {"mimeType": "", "text": ""}})
+    before = case[0].raw_bytes
+    result = build(case)
+    assert result.requests and result.requests[0].body is None
+    assert result.requests[0].headers == ()
+    assert any(d["kind"] == "empty_get_placeholder_omitted" for d in result.decisions)
+    assert case[0].raw_bytes == before
+
+
+@pytest.mark.parametrize("change", [
+    {"bodySize": -1}, {"bodySize": False}, {"bodySize": 1}, {"method": "POST"},
+    {"postData": {"mimeType": "", "text": "", "params": []}},
+    {"postData": {"mimeType": "", "text": "x"}},
+    {"headers": [{"name": "Transfer-Encoding", "value": "chunked"}]},
+    {"headers": [{"name": "Content-Length", "value": "12"}]},
+])
+def test_zero_byte_get_normalization_requires_consistent_evidence(change):
+    result = build(fixture({"bodySize": 0, "postData": {"mimeType": "", "text": ""}, **change}))
+    assert not result.requests
+
+
 @pytest.mark.parametrize("discarded", ["session=é", "session=${untrusted}", "bad\r\nvalue"])
 def test_discarded_cookie_header_value_does_not_block_or_shift_other_bindings(discarded):
     values = fixture({"headers": [{"name": "Cookie", "value": discarded},

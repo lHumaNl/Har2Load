@@ -94,7 +94,7 @@ def _validate_runtime_maps(
 
 
 def _target(
-    name: str, plan: RequestPlan, scenario: dict[str, JSONValue],
+    name: str, plan: RequestPlan, scenario: dict[str, JSONValue], host_layout: str,
 ) -> TargetBuild:
     extensions = cast(
         dict[str, JSONValue], scenario.get("target_extensions", TargetExtensions.empty())
@@ -109,8 +109,20 @@ def _target(
         diagnostics.extend(capability_diagnostics(plan.runtime, name))
         diagnostics.extend(source_diagnostics(plan.runtime, name))
         diagnostics.extend(header_diagnostics(plan.runtime, name))
-    generator = JMeterGenerator() if name == "jmeter" else LoadRunnerGenerator()
-    return generator.generate(replace(plan, diagnostics=tuple(diagnostics)))
+    prepared = replace(plan, diagnostics=tuple(diagnostics))
+    if name != "jmeter":
+        return LoadRunnerGenerator().generate(prepared)
+    enabled = host_layout != "literal"
+    built = JMeterGenerator(host_defaults=enabled).generate(prepared)
+    refusal = next((d.code for d in built.diagnostics
+                    if d.code.startswith("JMETER_HOST_DEFAULTS_")), None)
+    if not built.files and host_layout == "auto" and refusal:
+        enabled = False
+        built = JMeterGenerator(host_defaults=False).generate(prepared)
+    return replace(built, metadata={**built.metadata, "host_layout_requested": host_layout,
+                                    "host_layout_fallback": refusal if not enabled else None,
+                                    "host_layout": ("defaults" if enabled else "literal")
+                                    if built.files else "not_generated"})
 
 
 def _mappings(builds: tuple[TargetBuild, ...]) -> list[JSONValue]:
@@ -269,19 +281,23 @@ class GenerationBuilder:
     def build(
         self, snapshot: WorkspaceSnapshot, capture: Capture, grouping: Grouping,
         base_report: ReportArtifact, targets: tuple[str, ...],
-        initial_cookies: tuple[str, ...] = (),
+        initial_cookies: tuple[str, ...] = (), *, host_layout: str = "auto",
     ) -> GenerationArtifact:
         if (not targets or len(set(targets)) != len(targets)
                 or any(t not in TARGETS for t in targets)):
             raise Har2LoadError("GENERATION_TARGET_INVALID", "Invalid target selection.", 2)
         selected = tuple(target for target in TARGETS if target in targets)
+        if host_layout not in ("auto", "defaults", "literal") or (
+            "jmeter" not in selected and host_layout != "auto"
+        ):
+            raise Har2LoadError("HOST_LAYOUT_INVALID", "Host layout requires a JMeter target.")
         plan = GenerationPlanner().build(capture, grouping, snapshot.scenario)
         plan = replace(plan, initial_cookies=plan_initial_cookies(capture, initial_cookies))
         runtime = plan.runtime is not None
         authored = bool(plan.runtime and (plan.runtime.blocks or plan.runtime.helpers))
         profile = (EXTENSION_RUNTIME_PROFILE if authored else RUNTIME_PROFILE if runtime
                    else GENERATION_PROFILE)
-        builds = tuple(_target(target, plan, snapshot.scenario) for target in selected)
+        builds = tuple(_target(target, plan, snapshot.scenario, host_layout) for target in selected)
         files = {path: data for build in builds for path, data in build.files.items()}
         if any(not path.startswith(build.target + "/")
                or (path not in _FILES and _INPUT_TABLE.fullmatch(path) is None)

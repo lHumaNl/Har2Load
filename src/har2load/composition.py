@@ -158,13 +158,18 @@ def _source(label: str, root: Path, budget: _Budget) -> _Source:
     _verify_targets(manifest, report, generation.get("requested_targets"), native)
     if (files["report.json"] != manifest.get("report_sha256")
             or report.get("report_schema_version") != schema
-            or report.get("producer_version") not in ("0.11.0a1", "0.12.0a1", "0.13.0a1")
+            or report.get("producer_version") not in (
+                "0.11.0a1", "0.12.0a1", "0.13.0a1", __version__)
             or report["producer_version"] != generation.get("producer_version")
             or generation.get("profile") != profile or generation.get("profile_version") != version
             or generation.get("native_artifact_digests") != native
             or type(report.get("scenario_revision")) is not int
             or any(manifest[k] != report.get(k) for k in (
                 "workspace_id", "scenario_revision", "model_sha256", "capture_sha256"))):
+        raise _bad()
+    modern = report["producer_version"] == __version__
+    if (modern and target.get("host_layout") not in ("defaults", "literal")
+            or not modern and "host_layout" in target):
         raise _bad()
     return _Source(retained[ARTIFACT], {
         "label": label, "workspace_id": manifest["workspace_id"], "scenario_revision": revision,
@@ -173,6 +178,7 @@ def _source(label: str, root: Path, budget: _Budget) -> _Source:
         "producer_version": report["producer_version"], "profile": profile,
         "profile_version": version, "source_generation_status": manifest["generation_status"],
         "source_jmeter_status": target["status"],
+        "source_host_layout": target.get("host_layout", "literal"),
         "recorded_extraction_status": _obj(report.get("statuses")).get("captured_extraction"),
     })
 
@@ -197,10 +203,13 @@ def _publish(destination: Path, files: dict[str, bytes], manifest: bytes) -> Non
 
 
 def compose_jmeter(sources: list[tuple[str, Path]], output: Path | None, *,
-                   shared_steps: Path | None = None) -> dict[str, JSONValue]:
+                   shared_steps: Path | None = None, host_layout: str = "auto",
+                   ) -> dict[str, JSONValue]:
     """One UC per independent debug group; check performs all work except publication."""
     if not 2 <= len(sources) <= _MAX_UCS:
         raise Har2LoadError("COMPOSE_COUNT_INVALID", "Specify between 2 and 16 UCs.", 2)
+    if host_layout not in ("auto", "defaults", "literal"):
+        raise Har2LoadError("HOST_LAYOUT_INVALID", "Unknown host layout.")
     labels = [label for label, _ in sources]
     unique = {s.lower() for s in labels}
     if any(not TF_LABEL.fullmatch(s) for s in labels) or len(unique) != len(labels):
@@ -228,12 +237,27 @@ def compose_jmeter(sources: list[tuple[str, Path]], output: Path | None, *,
         pins = {label: _digest(uc.provenance["manifest_sha256"])
                 for label, uc in zip(labels, verified, strict=True)}
         sharing = read_shared_plan(shared_steps, pins)
-    jmx = compose_jmx(inputs, shared_steps=sharing.blocks) if sharing else compose_jmx(inputs)
+    enabled = host_layout != "literal"
+    fallback = None
+    layouts = tuple(u.provenance["source_host_layout"] == "defaults" for u in verified)
+    scalars = tuple(u.provenance["profile"] == "scalar_runtime_v1" for u in verified)
+    blocks = sharing.blocks if sharing else ()
+    try:
+        jmx = compose_jmx(inputs, shared_steps=blocks, host_defaults=enabled,
+                          source_layouts=layouts, source_scalars=scalars)
+    except Har2LoadError as error:
+        if host_layout != "auto" or not error.code.startswith("COMPOSE_HOST_DEFAULTS_"):
+            raise
+        enabled, fallback = False, error.code
+        jmx = compose_jmx(inputs, shared_steps=blocks, host_defaults=False,
+                          source_layouts=layouts, source_scalars=scalars)
     report: dict[str, JSONValue] = {
         "schema_version": "1.0", "producer_version": __version__, "policy": _POLICY,
         "sources": [uc.provenance for uc in verified], "jmx_sha256": _hash(jmx),
         "source_maps": "source_artifacts_only", "native_validation": "not_run",
         "execution": "not_run", "redaction": "off", "contains_sensitive_data": True,
+        "host_layout_requested": host_layout, "host_layout": "defaults" if enabled else "literal",
+        "host_layout_fallback": fallback,
     }
     if sharing:
         # Private report only. These decisions are supplied, not conclusions of the CLI.
@@ -245,6 +269,8 @@ def compose_jmeter(sources: list[tuple[str, Path]], output: Path | None, *,
         "policy": _POLICY, "uc_count": len(sources), "producer_version": __version__,
         "execution": "not_run", "native_validation": "not_run", "redaction": "off",
         "contains_sensitive_data": True, "files": {k: _hash(v) for k, v in payloads.items()},
+        "host_layout": report["host_layout"],
+        "host_layout_fallback": fallback,
     }
     if sharing:
         manifest["shared_block_count"] = len(sharing.blocks)
