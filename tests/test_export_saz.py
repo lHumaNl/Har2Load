@@ -102,6 +102,65 @@ def sessions(archive, count):
     return rows
 
 
+def test_params_only_opt_in_marks_custom_not_comment_or_http(tmp_path, capsys):
+    rows = [entry(0), entry(1)]
+    rows[0]["comment"] = rows[1]["comment"] = LABELS[0]
+    fields = [{"name": "a", "value": "a +"}, {"name": "a", "value": "é"}, {"name": "z",
+              "value": ""}]
+    body = b"a=a+%2B&a=%C3%A9&z="
+    req = rows[1]["request"]
+    req.update(method="POST", bodySize=len(body),
+               postData={"mimeType": "application/x-www-form-urlencoded", "params": fields})
+    source = save(tmp_path, rows)
+    original = source.read_bytes()
+    dest = tmp_path / "marked.saz"
+    run(capsys, source, "--check", ok=False)
+    flag = "--reconstruct-forms"
+    check = run(capsys, source, flag, "--check")
+    result = run(capsys, source, flag, "--output", dest)
+    assert check["output_sha256"] == result["output_sha256"] and source.read_bytes() == original
+    with ZipFile(dest) as z:
+        assert json.loads(z.read("har2load-review.json"))["reconstructed_form_indices"] == [1]
+        for i, (request, _, meta) in enumerate(sessions(z, 2)):
+            flags = {f.get("N"): f.get("V") for f in meta.iter("SessionFlag")}
+            assert flags["ui-comments"] == LABELS[0] and flags["ui-color"] == "Red"
+            if i:
+                assert flags["ui-customcolumn"] == "Request body reconstructed from HAR form fields"
+                assert request[2] == body and "ui-customcolumn" not in request[1]
+            else:
+                assert "ui-customcolumn" not in flags
+
+
+@pytest.mark.parametrize("case", ["multipart", "file", "null", "size", "charset", "conflict",
+                                  "empty_chunked"])
+def test_form_reconstruction_fails_closed(tmp_path, capsys, case):
+    row = entry(0)
+    req = row["request"]
+    post = {"mimeType": "application/x-www-form-urlencoded",
+            "params": [{"name": "a", "value": "b"}]}
+    req.update(method="POST", bodySize=3, postData=post)
+    if case == "multipart":
+        post["mimeType"] = "multipart/form-data; boundary=b"
+    elif case == "file":
+        post["params"][0]["fileName"] = "private-file"
+    elif case == "null":
+        post["text"] = None
+    elif case == "size":
+        req["bodySize"] = 4
+    elif case == "charset":
+        post["mimeType"] += ";charset=latin1"
+    elif case == "empty_chunked":
+        req["headers"].append({"name": "Transfer-Encoding", "value": "chunked"})
+        req["bodySize"] = 0
+    else:
+        post["text"] = "x=y"
+    source = save(tmp_path, [row])
+    dest = tmp_path / "no.saz"
+    for mode in [("--check",), ("--output", dest)]:
+        err = run(capsys, source, "--reconstruct-forms", *mode, ok=False)
+        assert "Entry #0" in err["diagnostics"][0]["message"] and not dest.exists()
+
+
 def test_full_room_review_keeps_order_labels_and_unknown_body(tmp_path, capsys):
     # Unassigned, static, polling and third-party rows must not be dropped.
     labels = [LABELS[0], LABELS[1], LABELS[0], None, *LABELS[2:6], "  ", LABELS[6]]

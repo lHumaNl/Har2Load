@@ -29,6 +29,8 @@ def parser() -> argparse.ArgumentParser:
     saz = exporting.add_subparsers(dest="format", required=True).add_parser(
         "saz", help="Create a decoded, step-coloured Fiddler Classic archive")
     saz.add_argument("source", type=Path, help="HAR with optional entry comments")
+    saz.add_argument("--reconstruct-forms", action="store_true",
+                     help="Mark and reconstruct params-only URL-encoded POSTs for review")
     dest = saz.add_mutually_exclusive_group(required=True)
     dest.add_argument("--check", action="store_true", help="Render and hash without writes")
     dest.add_argument("--output", type=Path, help="New private SAZ archive")
@@ -152,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
             from har2load.saz_export import export_saz
 
             operation = "export.saz"
-            result = export_saz(args.source, args.output)
+            result = export_saz(args.source, args.output, reconstruct_forms=args.reconstruct_forms)
         elif operation == "annotate":
             from har2load.annotation import annotate
 

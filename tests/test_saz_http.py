@@ -225,6 +225,74 @@ def test_cookie_pair_coverage_preserves_unmodified_fields_and_ignores_attribute_
     assert b"set-cookie: a=x==; Path=/a\r\nSet-Cookie: a=x==; Path=/b\r\n" in server
 
 
+@pytest.mark.parametrize("side", ["request", "response"])
+def test_fiddler_quoted_pair_matches_only_identical_quotes(side: str) -> None:
+    entry, req, res = _entry()
+    obj = req if side == "request" else res
+    header = "Cookie" if side == "request" else "Set-Cookie"
+    obj.update(cookies=[{"name": "demo", "value": '"v=="'}],
+               headers=_headers((header, 'demo="v=="')))
+    client, server, _, _ = encode_session(entry, 0)
+    assert f'{header}: demo="v=="\r\n'.encode() in (client if side == "request" else server)
+    for bad in ['"v', 'v"', '"v,foo"', '"v\\"a"', 'v==']:
+        obj["cookies"] = [{"name": "demo", "value": bad}]
+        _blocked(entry, "COOKIE_HEADER")
+
+
+def test_fiddler_repeated_response_media_type_is_preserved_in_view() -> None:
+    entry, _, res = _entry()
+    mime = "application/json, application/json"
+    res.update(headers=_headers(("Content-Type", mime)),
+               content={"mimeType": mime, "size": 2, "text": "{}"})
+    assert b"Content-Type: application/json, application/json\r\n" in encode_session(entry, 0)[1]
+    for bad in ["application/json, text/plain", "application/json,", "text/plain"]:
+        res["headers"] = _headers(("Content-Type", bad))
+        _blocked(entry, "TEXT_ENCODING")
+    conflict = "application/json, text/plain"
+    res.update(headers=_headers(("Content-Type", conflict)),
+               content={"mimeType": conflict, "size": 2, "text": "{}"})
+    _blocked(entry, "TEXT_ENCODING")
+
+
+def test_fiddler_bare_set_cookie_retained_not_rewritten_as_a_wire_pair() -> None:
+    entry, req, res = _entry()
+    res.update(cookies=[{"name": "demo", "value": "demo"}],
+               headers=_headers(("Set-Cookie", "demo; Path=/; Secure")))
+    assert b"Set-Cookie: demo; Path=/; Secure\r\n" in encode_session(entry, 0)[1]
+    for metadata in ([{"name": "demo", "value": ""}], [{"name": "Path", "value": "/"}],
+                     [{"name": "demo", "value": "demo"}]*2):
+        res["cookies"] = metadata
+        _blocked(entry, "COOKIE_HEADER")
+    res.pop("cookies")
+    req.update(headers=_headers(("Cookie", "demo")), cookies=[{"name": "demo", "value": "demo"}])
+    _blocked(entry, "COOKIE_HEADER")
+
+
+def test_fiddler_params_only_post_not_original_even_if_encoded_length_matches() -> None:
+    entry, req, _ = _entry()
+    req.update(method="POST", bodySize=5, headers=_headers(("Content-Length", "5")),
+               postData={"mimeType": "application/x-www-form-urlencoded",
+                         "params": [{"name": "a", "value": "/"}]})
+    # Both a=%2F and a=%2f fit the length and represent the same fields.
+    _blocked(entry, "REQUEST_BODY")
+
+
+def test_fiddler_empty_get_and_base64_response_do_not_invent_mime_or_request_framing() -> None:
+    entry, req, res = _entry()
+    req.update(bodySize=0, postData={"text": "", "mimeType": ""})
+    res.update(bodySize=0, headers=_headers(("Content-Length", "0")),
+               content={"text": "", "mimeType": "", "encoding": "base64", "size": 0})
+    request, response, _, missing = encode_session(entry, 1)
+    assert not missing and b"Content-" not in request
+    assert response.endswith(b"Content-Length: 0\r\n\r\n") and b"Content-Type:" not in response
+    for invalid in [{"size": -1}, {"text": "YQ=="}, {"encoding": "other"}]:
+        original = dict(res["content"])
+        res["content"].update(invalid)
+        with pytest.raises(Har2LoadError):
+            encode_session(entry, 1)
+        res["content"] = original
+
+
 @pytest.mark.parametrize(("cookies", "raw"), [
     ([{"name": "a", "value": ""}] * 2, "a="), ([{"name": "a", "value": ""}], "a=;a="),
     ([{"name": "a"}], "a="), ([None], "a="), ([{"name": "a", "value": ""}], "a"),

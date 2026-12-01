@@ -22,6 +22,10 @@ Import the annotated copy into a new workspace; its byte-derived IDs are its own
 To deliver a coloured, decoded Fiddler Classic viewing copy, run
 `har2load export saz capture.annotated.har --check`, then (when writing is
 authorized) `har2load export saz capture.annotated.har --output review.saz`.
+If explicitly authorized to reconstruct a params-only URL-encoded POST for
+viewing, add `--reconstruct-forms` to both commands on a CLI that supports it.
+Report affected sessions from `reconstructed_form_indices` (zero-based); the
+Fiddler Custom column marks them without changing the step comment or colour.
 Verify both digests. Preserve raw and annotated HAR, include all rows, and review
 `missing_response_body_count` and `har2load-review.json` before handoff. Report an
 unsupported encoding or protocol against the indicated entry; do not patch bytes

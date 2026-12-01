@@ -17,7 +17,7 @@ from har2load.importer import load_entries
 from har2load.precision import timing_number
 from har2load.presentation import envelope
 from har2load.private_output import publish_new
-from har2load.saz_http import encode_session
+from har2load.saz_http import encode_session, reconstruct_form
 from har2load.workspace import MAX_CAPTURE_BYTES, read_limited
 
 PALETTE = ("Red", "Blue", "Gold", "Green", "Orange", "Purple")
@@ -117,7 +117,7 @@ def _label(entry: dict[str, JSONValue], i: int) -> str:
 
 
 def _meta(entry: dict[str, JSONValue], i: int, https: bool, label: str, colour: str,
-          missing: bool) -> bytes:
+          missing: bool, reconstructed: bool) -> bytes:
     session = ET.Element("Session", SID=str(i+1), BitFlags="441" if https else "440")
     ET.SubElement(session, "SessionTimers", _timers(entry, i))
     ET.SubElement(session, "PipeInfo")
@@ -135,13 +135,17 @@ def _meta(entry: dict[str, JSONValue], i: int, https: bool, label: str, colour: 
             ET.SubElement(flags, "SessionFlag", N=key, V=value)
     if missing:
         ET.SubElement(flags, "SessionFlag", N="har2load.body-status", V="unavailable")
+    if reconstructed:
+        ET.SubElement(flags, "SessionFlag", N="ui-customcolumn",
+                      V="Request body reconstructed from HAR form fields")
     size = response.get("_transferSize")
     if type(size) is int and 0 <= size <= 2**63 - 1:
         ET.SubElement(flags, "SessionFlag", N="x-transfer-size", V=str(size))
     return cast(bytes, ET.tostring(session, encoding="utf-8", xml_declaration=True))
 
 
-def export_saz(source: Path, output: Path | None) -> dict[str, JSONValue]:
+def export_saz(source: Path, output: Path | None, *, reconstruct_forms: bool = False
+               ) -> dict[str, JSONValue]:
     raw = read_limited(source, MAX_CAPTURE_BYTES, private=True)
     capture_hash = hashlib.sha256(raw).hexdigest()
     _check_json_budget(raw)
@@ -151,6 +155,7 @@ def export_saz(source: Path, output: Path | None) -> dict[str, JSONValue]:
     width = max(2, len(str(len(entries))))
     colours: dict[str, str] = {}
     missing: list[int] = []
+    rebuilt: list[int] = []
     buf = io.BytesIO()
     total = 0
     with zipfile.ZipFile(buf, "w") as archive:
@@ -172,10 +177,14 @@ def export_saz(source: Path, output: Path | None) -> dict[str, JSONValue]:
             label = _label(entry, i)
             if label and label not in colours:
                 colours[label] = PALETTE[len(colours) % len(PALETTE)]
-            req, res, https, unavailable = encode_session(entry, i)
+            view = reconstruct_form(entry, i) if reconstruct_forms else entry
+            req, res, https, unavailable = encode_session(view, i)
+            if view is not entry:
+                rebuilt.append(i)
             if unavailable:
                 missing.append(i)
-            meta = _meta(entry, i, https, label, colours.get(label, ""), unavailable)
+            meta = _meta(entry, i, https, label, colours.get(label, ""), unavailable,
+                         view is not entry)
             prefix = f"raw/{i+1:0{width}d}_"
             for suffix, data in (("c.txt", req), ("s.txt", res), ("m.xml", meta)):
                 write(prefix + suffix, data)
@@ -185,6 +194,8 @@ def export_saz(source: Path, output: Path | None) -> dict[str, JSONValue]:
         review = {"schema_version": "1.0", "capture_sha256": capture_hash,
                   "representation": "decoded_review_v1", "entry_count": len(entries),
                   "missing_response_body_indices": missing}
+        if rebuilt:
+            review["reconstructed_form_indices"] = rebuilt
         write("har2load-review.json", json.dumps(review, separators=(",", ":")).encode())
         write("_index.htm", ("<!doctype html><meta charset=utf-8><title>Har2Load review</title>"
                              "<ol>" + "".join(items) + "</ol>").encode())
@@ -192,13 +203,19 @@ def export_saz(source: Path, output: Path | None) -> dict[str, JSONValue]:
     rendered = buf.getvalue()
     if output is not None:
         publish_new(output, rendered, prefix="SAZ")
+    warnings: tuple[Diagnostic, ...]
     warnings = (Diagnostic("SAZ_RESPONSE_BODY_UNAVAILABLE", "warning",
                            "Missing response bodies: see original entry indices in "
                            "har2load-review.json. Do not treat this copy as complete."),
                 ) if missing else ()
+    if rebuilt:
+        warnings += (Diagnostic("SAZ_FORM_RECONSTRUCTED", "warning",
+                                "POST form reconstructed from postData.params for viewing only. "
+                                "See Custom and indices in har2load-review.json."),)
     return envelope("export.saz", {
         "capture_sha256": capture_hash, "output_sha256": hashlib.sha256(rendered).hexdigest(),
         "entry_count": len(entries), "step_count": len(colours),
+        "reconstructed_form_count": len(rebuilt),
         "missing_response_body_count": len(missing),
         "first_missing_response_body_indices": [int(v) for v in missing[:32]],
         "write_performed": output is not None, "redaction": "off", "contains_sensitive_data": True,

@@ -3,7 +3,8 @@
 Absolute ASCII targets, ASCII HTTP fields and embedded bodies only. Text requires
 UTF-8/ASCII or a textual MIME default. A base64 body with a content coding needs
 both its decoded size and a different encoded byte count. We never decompress
-or recover omitted data from external files, cookie arrays or form parameters.
+or recover omitted bytes from external files or cookie arrays. A separately
+marked, opt-in view can canonically serialize ordered URL-encoded POST fields.
 """
 
 import base64
@@ -13,7 +14,7 @@ import re
 from collections import Counter
 from dataclasses import dataclass
 from typing import Never
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, urlencode
 
 from har2load.domain import Har2LoadError, JSONValue
 from har2load.media import mime_signature
@@ -25,7 +26,8 @@ _HEAD_LIMIT = 1024 * 1024
 _FIELD_LIMIT = 64 * 1024
 _ROW_LIMIT = 1000
 _TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
-_COOKIE_OCTETS = re.compile(r"[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*")
+_COOKIE_OCTETS = r"[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*"
+_COOKIE_VALUE = re.compile(rf'(?:{_COOKIE_OCTETS}|"{_COOKIE_OCTETS}")')
 _VALUE = re.compile(r"[\x20-\x7e\t]*")
 _URL = re.compile(r"(https?)://([^/?#]+)([/?][A-Za-z0-9._~!$&'()*+,;=:@/?%-]*)?", re.I | re.A)
 _AUTH = re.compile(r"(\[[a-fA-F0-9:.]+\]|[a-zA-Z0-9.-]+)(?::([0-9]{1,5}))?")
@@ -124,7 +126,7 @@ def _target(req: _Obj, pairs: _Pairs) -> tuple[str, bool]:
 def _cookie_pair(name: JSONValue, value: JSONValue) -> tuple[str, str]:
     return (
         _matches(name, _TOKEN, "COOKIE_HEADER", "Cookie name cannot be verified."),
-        _matches(value, _COOKIE_OCTETS, "COOKIE_HEADER", "Cookie value cannot be verified."),
+        _matches(value, _COOKIE_VALUE, "COOKIE_HEADER", "Cookie value cannot be verified."),
     )
 
 
@@ -142,7 +144,12 @@ def _wire_cookies(pairs: _Pairs, field: str) -> Counter[tuple[str, str]]:
         for segment in segments:
             name, sep, value = segment.strip(" \t").partition("=")
             if not sep:
-                _fail("COOKIE_HEADER", "Raw cookie pair cannot be verified.")
+                if field != "set-cookie":
+                    _fail("COOKIE_HEADER", "Raw cookie pair cannot be verified.")
+                # Fiddler mirrors a bare first Set-Cookie token in both HAR
+                # fields. Match its projection for coverage only; send the
+                # original header to the viewer, never synthesize name=name.
+                value = name
             found[_cookie_pair(name, value)] += 1
     return found
 
@@ -292,11 +299,50 @@ def _check_params(rows: JSONValue, text: str, media: str, charset: str | None) -
         _fail("REQUEST_BODY", "Form parameters disagree with embedded request text.")
 
 
+def reconstruct_form(entry: _Obj, index: int) -> _Obj:
+    """Return original row unless a params-only form was privately materialized."""
+    req = entry.get("request")
+    post = req.get("postData") if isinstance(req, dict) else None
+    if not isinstance(req, dict) or not isinstance(post, dict) or "text" in post:
+        return entry
+    try:
+        rows = post.get("params")
+        if (req.get("method") != "POST" or not isinstance(rows, list)
+                or not 1 <= len(rows) <= _ROW_LIMIT
+                or set(post) - {"mimeType", "params", "comment"}):
+            _fail("REQUEST_BODY", "Cannot reconstruct this request body from form fields.")
+        media, params = _mime_parts(post.get("mimeType"))
+        charset = params.get("charset", "utf-8")
+        if media != "application/x-www-form-urlencoded" or charset not in ("ascii", "utf-8"):
+            _fail("REQUEST_BODY", "Expected an ASCII/UTF-8 URL-encoded form.")
+        pairs = [_form_row(row) for row in rows]
+        if sum(len(n)+len(v) for n,v in pairs) > _FIELD_LIMIT:
+            _fail("BODY_LIMIT", "Form exceeds the reconstruction limit.")
+        text = urlencode(pairs, encoding=charset)
+        # Standard request validation independently checks MIME, round-trip pairs,
+        # raw header consistency, both declared sizes and framing before publication.
+        return {**entry, "request": {**req, "postData": {**post, "text": text}}}
+    except UnicodeError:
+        raise Har2LoadError("SAZ_TEXT_ENCODING", f"Entry #{index}: unencodable form field.", 3
+                            ) from None
+    except _Block as exc:
+        raise Har2LoadError(f"SAZ_{exc.code}", f"Entry #{index}: {exc.reason}", 3) from None
+
+
 def _payload(
     text: str, obj: _Obj, frame: _Frame, pairs: _Pairs, *, request: bool = False,
     armored: bool = False,
 ) -> bytes:
-    media, charset = _mime(obj, frame.mime)
+    if (not request and frame.mime and obj.get("mimeType") == frame.mime
+            and frame.mime.count(",") == 1 and ";" not in frame.mime):
+        # Some Classic exports mirror "type/subtype, type/subtype" in both
+        # places. Interpret only identical bare types; keep the wire field.
+        left, right = (part.strip(" \t").lower() for part in frame.mime.split(","))
+        if left != right or not _MEDIA.fullmatch(left) or left.startswith("multipart/"):
+            _fail("TEXT_ENCODING", "Ambiguous repeated response media type.")
+        media, charset = left, None
+    else:
+        media, charset = _mime(obj, frame.mime)
     if request and "params" in obj:
         _check_params(obj["params"], text, media, charset)
     body = _base64(text) if armored else _text_bytes(text, media, charset)
@@ -335,6 +381,8 @@ def _request_body(req: _Obj, method: str, frame: _Frame, pairs: _Pairs) -> bytes
     if not isinstance(text, str):
         _fail("REQUEST_BODY", "Request payload is not embedded text.")
     body = _payload(text, post, frame, pairs, request=True)
+    if frame.chunked and size == 0 and body:
+        _fail("BODY_SIZE", "Declared empty transfer cannot contain the request payload.")
     _check_size(len(body), frame.length, -1 if frame.chunked else size)
     return body
 
@@ -347,10 +395,15 @@ def _request(req: _Obj) -> tuple[bytes, str, bool]:
     pairs = _headers(req, "cookie")
     url, secure = _target(req, pairs)
     frame = _frame(pairs, version)
-    body = _request_body(req, method, frame, pairs)
+    # Fiddler exports this exact placeholder even on unframed, bodyless GETs.
+    placeholder = (method == "GET" and _size(req, "bodySize") == 0
+                   and req.get("postData") == {"mimeType": "", "text": ""}
+                   and frame.mime is None and not frame.chunked and frame.length in (-1, 0)
+                   and _single(pairs, "content-encoding") is None)
+    body = b"" if placeholder else _request_body(req, method, frame, pairs)
     if frame.chunked:
         pairs = _normalized(pairs, len(body))
-    elif frame.length < 0 and "postData" in req:
+    elif not placeholder and frame.length < 0 and "postData" in req:
         pairs.append(("Content-Length", str(len(body))))
     return _wire(f"{method} {url} {version}", pairs, body), method, secure
 
@@ -418,6 +471,11 @@ def _response_body(res: _Obj, frame: _Frame, pairs: _Pairs, bodyless: bool) -> t
     wire_size = -1 if frame.chunked else transferred
     if frame.length >= 0:
         _check_size(frame.length, wire_size)
+    if (content.get("mimeType") == "" and content.get("text") == ""
+            and size == transferred == 0 and frame.mime is None
+            and not frame.chunked and frame.length in (-1, 0) and frame.coding == "identity"):
+        # _encoding already validated plain/base64; both decode "" to zero bytes.
+        return b"", False
     if "text" in content:
         return _embedded(content, frame, pairs, size, wire_size, armored), False
     if max(size, wire_size, frame.length) > 0 or armored:

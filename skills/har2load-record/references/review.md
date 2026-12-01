@@ -70,7 +70,10 @@
    Use `har2load` 0.16+; never overwrite. Compare the output SHA-256 with `--check`.
    Check body warnings and `har2load-review.json` before handing off; report the
    exact source indices of any missing business evidence. Open `review.saz`
-   directly. If only an older CLI is available, offer manual local HAR import.
+   directly. For explicitly approved params-only URL-encoded POST reconstruction,
+   add `--reconstruct-forms` to both invocations when supported; identify the
+   affected sessions by Custom and the archive report, not by changing step labels.
+   If only an older CLI is available, offer manual local HAR import.
    Verify order, comments on at least two steps, retained uploads and background
    traffic. For the coloured review use the six Classic colour marks in order:
    Red, Blue, Gold, Green, Orange, Purple, then Red again. Skip the separate

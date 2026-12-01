@@ -230,6 +230,24 @@ bytes. Text with unsupported charset is not re-encoded by guesswork. HAR
 `encoding: "base64"` is distinct from HTTP compression; uncertain already-coded
 binary payloads are not opportunistically decompressed.
 
+Fiddler Classic compatibility: the exporter recognizes the empty MIME/text
+placeholder on a demonstrably bodyless GET and an explicitly zero-byte response.
+When both the response header and HAR MIME metadata contain the same pair of
+identical bare media types, the exporter uses that type to interpret the body
+without rewriting the captured header. Conflicting types are not guessed.
+Quoted cookie values must agree including quotes. For a bare first token in a
+`Set-Cookie` header, Fiddler can mirror the token as both metadata name and value;
+the original header is kept verbatim, not rewritten as a fabricated pair. An
+URL-encoded form recorded **only** as parameter rows is not raw request text.
+When a reconstructed **review copy** is acceptable, add `--reconstruct-forms`
+to both `--check` and `--output`. This allows bounded params-only URL-encoded POSTs
+with plain string fields, preserves their order, duplicates and empty values, and
+checks the canonical encoding against the form pairs and known lengths. It does
+not reconstruct uploads, override conflicting text, or guarantee original byte
+spelling. Only rebuilt sessions receive the `ui-customcolumn` note; step comments,
+colours and raw HAR remain unchanged. `har2load-review.json` records their zero-based
+`reconstructed_form_indices`.
+
 Limits: HAR up to 64 MiB; before parsing, at most 500,000 JSON string/structural
 tokens and 128 nesting levels; 1–10,000 sessions, at most 128 MiB of expanded archive
 members. Individual embedded bodies are limited to 16 MiB. HTTP fields are
