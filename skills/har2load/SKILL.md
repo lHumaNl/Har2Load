@@ -133,6 +133,12 @@ express reliably; document why. The CLI's current scalar runtime uses JSR223:
 do not imply it generates native extractors or merely replace a post-processor
 while consumers still depend on that runtime's state.
 
+For dynamic **inputs**, first identify their source: fixed business constant,
+value selected from a live response, or value generated at runtime. Prefer
+built-in JMeter functions, including nested functions, when they express the
+confirmed rule. See [bounded parameter choices](references/intake.md#bounded-parameter-choices)
+for an example and when to use a Groovy JSR223 PreProcessor instead.
+
 Declare variables, producer extractors, exact consumer bindings and lifecycle.
 Retain unrelated-response values; reset at declared producer attempts/boundaries.
 Do not hardcode captured session values as substitutes for correlation. Leave the

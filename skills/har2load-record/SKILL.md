@@ -55,6 +55,15 @@ or sending data, agree whether discovery stops **before** confirmation or may
 consume a separate test object. A new browser session does not roll back the server.
 After a timeout on Submit, check the outcome or ask; never blindly resubmit.
 
+When the brief gives a range or choice (“book for up to two weeks”), record
+one valid example, not a rule inferred from that example. Note which options
+the UI offered or disabled for the selected object, whether a response supplied
+them, and which request fields received the choice. “Up to” can limit duration
+without saying how far ahead a booking may start. If that distinction changes
+the scenario and the brief/UI do not resolve it, ask the engineer. Apply the
+same reasoning to quantities, capacities and other dependent parameters; do
+not turn the calendar example into a questionnaire for every UC.
+
 For MFA, certificates, consent dialogs, ambiguous choices or a step the user
 prefers to demonstrate, name the page and action, hand over the **same visible
 browser session**, and wait. Inspect the resulting state before resuming. If the

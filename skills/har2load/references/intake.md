@@ -89,6 +89,38 @@ Record confirmed behavior for this UC only. If unanswered, leave that decision
 open and continue independent work. The scalar analyzer can check a named
 path, not implement filtering, random row selection or concurrency control.
 
+## Bounded parameter choices
+
+Start from the scenario, capture notes and actual request shape. For a quantity,
+date or other variable input, determine its allowed domain, dependencies and
+when to draw it again. Keep intentional constants (including sentinels) fixed.
+If the server supplies eligible values for the chosen object, select from that
+response instead of generating a plausible value. If two reasonable readings
+produce different requests, ask the engineer the smallest question that resolves
+the difference; do not silently implement a guess.
+
+For an authored JMX, compose Function Helper functions before writing Groovy.
+For example, if **any** offset of 1–14 elapsed 24-hour days is allowed, and the
+JMeter engine's time zone is appropriate, use
+`${__timeShift(yyyy-MM-dd,,P${__Random(1,14)}D,,bookingDate)}` in a field that
+evaluates functions. The inner draw supplies `P1D` through `P14D`; the outer
+function formats the shifted date and stores it in `bookingDate`. Evaluate
+once before the first consumer for that booking, then use `${bookingDate}` in
+search and submit. Re-evaluating the whole expression makes a fresh draw.
+This is a JMX authoring example, not a value to paste into a HAR or a literal
+CLI input. It implements neither a duration cap nor a business calendar.
+
+If the rule requires future weekdays, a particular business time zone, or
+dependent start/end dates, use a Groovy JSR223 PreProcessor scoped to the first
+request needing the choice when native functions cannot express it reliably.
+Use one reference date in the agreed zone; build eligible days or intervals
+inside the confirmed window, then select. For a continuous booking validate
+the **whole interval**, not just its endpoints. For a list of dates, emit the
+list in the observed API format. Reuse the result across related requests.
+For “up to two weeks”, clarify only material unknowns: duration versus lead
+time, calendar versus working days, inclusivity, holidays or no available slot.
+Do not silently substitute today, a past date, or an out-of-range value.
+
 ## Useful examples
 
 - One HAR, explicit JMeter target and output area: start discovery/import without

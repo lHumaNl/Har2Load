@@ -26,6 +26,12 @@ upload indicator. **HAR verified** — `entries[4]` response `/fileId` is used i
 **Hypothesis** — extract that scalar from the upload rather than generating a random
 ID. This says nothing about which images are eligible for another room.
 
+For a bounded choice, note what the limit applies to, which options were
+available for this object, what was chosen, where it is sent and which later
+fields must reuse it. For dates, distinguish a booking horizon from a maximum
+duration. Record disabled days, server-provided slots, format or time zone only
+when observed or confirmed; keep unresolved policy in the question column.
+
 ## Handoff
 
 - **Background / exclusions:** [category, evidence, candidate vs approved, diff if any].
