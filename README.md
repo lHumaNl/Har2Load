@@ -13,6 +13,8 @@ LoadRunner artifacts. The application has no LLM client and contacts no captured
 
 - Byte-for-byte archival of one UTF-8 HAR (optional BOM), SHA-256 integrity checks,
   stable exchange IDs, and retention of unknown fields and malformed entries.
+- Optional step annotation and [decoded SAZ export](#optional-fiddler-classic-review-copy)
+  for offline Fiddler Classic review; neither operation mutates the HAR.
 - Separate raw and interpreted body views; declared base64 handling, explicit
   missing/empty/invalid states, separate decoded-view status, and URL-encoded
   params-only forms.
@@ -58,7 +60,7 @@ extraction, complete verified VuGen projects,
 runnable bundle export/handoff/redaction,
 per-workspace native validation, and replay. Both JMeter and LoadRunner
 remain required for the first complete release. Alpha workspaces are not a stable
-interchange format. Version `0.14.0a1` writes workspace schema `2.0` with scenario
+interchange format. Version `0.16.0a1` writes workspace schema `2.0` with scenario
 schema `1.5`. Existing `0.2.0a1` workspaces/scenario `1.1` remain readable and support
 their previous edits; parameters require an explicit `upgrade_parameters` change.
 The previous `0.1.0a1`/workspace `1.0` format is **read-only**. Unknown versions are
@@ -145,6 +147,103 @@ applying changes, publishing new outputs or executing native code. Native checki
 and load/replay need separate explicit authorization. Redaction remains off.
 
 ## Manual CLI usage
+
+### Optional: label business steps before import
+
+`annotate` writes step labels into a **new full HAR**. It does not record a browser,
+infer business steps, remove static resources/analytics, or change the original.
+You can still import an existing HAR directly. Create a UTF-8 JSON step map; replace
+the digest placeholder with the SHA-256 of the exact source bytes:
+
+```json
+{"schema_version":"1.0","capture_sha256":"REPLACE_WITH_RAW_HAR_SHA256","steps":[
+  {"label":"01 · Sign in","entries":[0,1]},
+  {"label":"02 · Open catalog","entries":[3]}
+]}
+```
+
+```sh
+har2load annotate capture.har --steps steps.json --check
+har2load annotate capture.har --steps steps.json --output capture.annotated.har
+har2load import capture.annotated.har --workspace workspaces/labeled
+```
+
+Indices are zero-based positions in `log.entries`, **not** a sorted workspace view.
+An entry must not be assigned twice. Give each step a distinct nonblank single-line
+label (up to 256 characters); up to 4096 steps, map up to 1 MiB, input/output up
+to 64 MiB each. Only assigned `entry.comment` properties may change: a missing or
+empty comment can be set, an identical one kept, and any conflict blocks the
+whole operation. Unassigned entries, bodies, extensions and original order remain
+intact. Import groups consecutive equal labels in scenario order, so interleaved
+steps can form multiple groups. Different output bytes imply different capture
+and exchange IDs; do not reuse changesets pinned to the original capture.
+
+`--check` performs the render without writing; both modes report hashes and counts,
+not labels or payloads. Output requires a new path, an existing parent directory
+and a filesystem supporting hard links (complete-file publication, no overwrite).
+The derived HAR is **private and unredacted**. Its comments supply step labels;
+use the separate export below for Fiddler Classic's native colour marks.
+If staging cleanup fails **after** publication, `ANNOTATION_CLEANUP_INCOMPLETE`
+means the output exists. Verify its hash against `--check` and inspect the private
+directory before cleanup. Annotation is not a workspace import preflight: import
+also has separate model and metadata limits.
+
+To **record a new** browser UC rather than annotate an existing capture, use the
+separate [har2load-record skill](skills/har2load-record/SKILL.md). It guides browser
+discovery, a fresh full-HAR context, explicit step marking, and critic handoff.
+Its optional Node/Playwright helper is distributed with that skill, not the Python
+wheel. Offline preparation never implicitly starts this workflow.
+
+### Optional Fiddler Classic review copy
+
+```sh
+har2load export saz capture.annotated.har --check
+har2load export saz capture.annotated.har --output review.saz
+```
+
+Open `review.saz` directly in Fiddler Classic. No browser, workspace, proxy, replay,
+or online converter is used. Retain the original HAR: a SAZ is a **decoded viewing
+copy**, not a TLS packet capture. All entries stay in source order. Distinct nonblank
+`entry.comment` values are the step keys, in order of first appearance. Their text
+colours cycle Red → Blue → Gold → Green → Orange → Purple → Red; repeated labels
+keep their colour. Unlabelled rows get no mark. To colour background traffic with
+its interval, annotate it before exporting; the exporter does not infer steps.
+
+The initial exporter supports HTTP(S) with HTTP/1.0 or HTTP/1.1 messages, embedded
+text and supported base64 response bodies. It writes the bytes represented by the
+HAR, not gzip/chunk framing; headers and byte lengths must describe the review
+representation. It never fetches missing data. Fiddler timestamps are estimates
+derived from HAR timings, not measured proxy phases. HTTP/2, tunnels and unsupported
+or ambiguous representations are not silently downgraded.
+
+**Check coverage, not just exit status.** For unavailable response bodies that can
+be represented as gaps, the session remains in the archive with a synthetic
+`X-Har2Load-Body-Status: unavailable` review header. `completed_with_diagnostics`
+reports the count and first 32 zero-based source indices; `har2load-review.json` in
+the SAZ lists every affected index. Such a session is not evidence of an empty
+server response. Blocking issues report the entry and reason without echoing
+headers or payloads; do not use a partial copy to assert business completeness.
+Missing required request payloads, unavailable responses with a known positive
+decoded size, cookie name/value pairs not accounted for by the recorded HTTP
+headers, and conflicting MIME/form representations can block export rather than fabricate
+bytes. Text with unsupported charset is not re-encoded by guesswork. HAR
+`encoding: "base64"` is distinct from HTTP compression; uncertain already-coded
+binary payloads are not opportunistically decompressed.
+
+Limits: HAR up to 64 MiB; before parsing, at most 500,000 JSON string/structural
+tokens and 128 nesting levels; 1–10,000 sessions, at most 128 MiB of expanded archive
+members. Individual embedded bodies are limited to 16 MiB. HTTP fields are
+bounded ASCII: at most 1,000 per message, 64 KiB per name/value and 1 MiB total.
+Non-ASCII human-readable response text can be represented as UTF-8 bytes; the
+ASCII restriction is for the HTTP field block, not the body. `--check` renders
+and hashes without writing; `--output` requires a new
+file in an existing directory supporting hard links. The SAZ is private and
+unredacted. If cleanup fails after publication, check the existing file against
+the `--check` SHA-256 rather than overwriting it.
+If cleanup instead fails **before** publication, no final file was published by
+this attempt, but private staging data may remain in the destination directory.
+
+### Import and inspect
 
 Examples below assume the virtual environment is activated, or that `har2load`
 is replaced by its full path above.
@@ -538,7 +637,7 @@ uniqueness across the whole recording.
 
 ### Compose independent JMeter use cases
 
-Use the `0.14.0a1` CLI with 2–16 **trusted local output directories** from `generate --output`,
+Use the `0.16.0a1` CLI with 2–16 **trusted local output directories** from `generate --output`,
 each containing a generated JMeter plan, its report and completion manifest. For example,
 given two generated UCs and their agreed Test Fragment (TF) labels:
 
@@ -561,7 +660,7 @@ The composer qualifies input keys internally; identical exported names such as
 UC, regenerate it, and compose into a new directory. Do not move the module calls
 into one shared thread and expect the same isolation.
 
-Accepted producers are `0.11.0a1`, `0.12.0a1`, `0.13.0a1` and `0.14.0a1`; supported profiles are
+Accepted producers are `0.11.0a1` through `0.16.0a1` (alpha-1 releases); supported profiles are
 `static_literals_v1` version 1 and `scalar_runtime_v1` version 5 without extensions.
 The CLI verifies source manifests and file digests. Matching hashes detect changes
 relative to a manifest; they do **not** authenticate its author or make an unknown
@@ -1517,7 +1616,7 @@ include the development wheels only if needed. In the disconnected environment:
 ```sh
 python -m venv .venv
 # Activate the environment, then:
-python -m pip install --no-index --find-links wheelhouse har2load==0.14.0a1
+python -m pip install --no-index --find-links wheelhouse har2load==0.16.0a1
 # Optional development installation:
 python -m pip install --no-index --find-links wheelhouse -r requirements-dev.txt
 python -m pip install --no-index --no-build-isolation --no-deps -e .

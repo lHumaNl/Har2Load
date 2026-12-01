@@ -16,9 +16,12 @@ language. Do not require the user to run `import` before invoking this skill.
   [review.md](references/review.md); do not import, apply, generate outputs or edit files.
 - Read [intake.md](references/intake.md) before interpreting multiple recordings.
 - Read [cli.md](references/cli.md) before invoking the tool; it defines discovery,
-  commands, continuation and recovery for the 0.14.0a1 baseline. Rule-based
+  commands, continuation and recovery for the 0.16.0a1 baseline. Rule-based
   correlation is a separate opt-in analysis; host defaults are a generation layout.
 - Read [model.md](references/model.md) before authoring a changeset.
+- For a Fiddler review file, use `export saz` on the annotated HAR as described in
+  [cli.md](references/cli.md). It needs no workspace. In review-only mode do not
+  publish a file; explain any body gaps and keep the raw capture untouched.
 - Read [target-code.md](references/target-code.md) only when ordinary scalar
   declarations cannot express the approved transformation.
 - Read [jmeter-composition.md](references/jmeter-composition.md) whenever a common
@@ -73,10 +76,25 @@ Start with `summary`, `analyze`, and narrowly scoped `inspect`; page through ret
 continuations with their exact revision and offsets. Do not load every HAR body
 into context or confuse a bounded result with exhaustive coverage.
 
+Reconcile the written UC with the recorded exchanges. One instruction may cover
+separate backend actions (employee autocomplete, immediate photo upload); several
+calls may serve one action. Do not invent a sampler for local typing or selection
+whose value travels only in the final save. With a HAR alone, ask for the trigger
+if attribution matters and is unclear; do not visit the stand to guess. Review
+idle heartbeats separately from business polling before proposing any exclusions.
+A Fiddler display label may cover *all* traffic during a step, not just causal
+requests. Distinguish automatic polling from a user clicking to request status:
+the latter is a separate UI action. Use route evidence; a HAR alone may not tell.
+
 Treat candidates as hypotheses. Verify the producer, consumer, scalar type,
 location/occurrence and temporal/lifecycle availability. Explain which uses should
 share a value and which should not. Equality in one capture is not proof of
 causality, a universal constant or a reason to extract on every response.
+
+If a recorded literal appears to come from a list in a response, follow the
+[selection questions](references/intake.md#choosing-from-a-live-response) before
+authoring a binding. A random choice of an existing record is not a generated ID.
+When comparing a JMX or a run report, use the [artifact checks](references/review.md#compare-a-jmx-with-recorded-evidence).
 
 For repeated recordings, compare evidence but keep exchange IDs, selectors,
 locations and change evidence scoped to their own workspace. Select/confirm a
@@ -89,6 +107,12 @@ steps rather than silently splicing a synthetic scenario.
 Use typed changesets from [model.md](references/model.md). Never edit `scenario.json`,
 immutable revision objects, manifests or raw captures directly. `scenario.json` is
 revision 1, not the editable head. Inspect the current scenario through the CLI.
+
+Use **English** for final JMeter and LoadRunner step and transaction names,
+regardless of the engineer's chosen HAR/SAZ comment language. Map each original
+step label/ID to its English action name (e.g. `Search for manager by surname`).
+Use the model's audited group rename where applicable, not edits to the original
+HAR, payload values or protocol identifiers.
 
 Declare variables, producer extractors, exact consumer bindings and lifecycle.
 Retain unrelated-response values; reset at declared producer attempts/boundaries.

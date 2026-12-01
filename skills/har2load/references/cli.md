@@ -3,12 +3,29 @@
 Contents: [Discovery](#locate-the-executable) · [Recipes](#exact-command-recipes) ·
 [Responses](#read-responses-accurately) · [Recovery](#writes-failures-and-resuming)
 
-Baseline: Har2Load **0.14.0a1**, workspace schema 2.0, scenario schema 1.5.
+Baseline: Har2Load **0.16.0a1**, workspace schema 2.0, scenario schema 1.5.
 Existing 0.11.0a1/0.12.0a1 workspaces need no migration. The 0.11.0a1 CLI
 cannot compose; 0.12.0a1 can compose but has no `--shared-steps FILE`.
 The skill is external to the Python package; loading it does not install the CLI.
 
 ## Locate the executable
+
+An existing HAR remains sufficient: do not open a browser as part of offline
+preparation. If given explicit source-index-to-step assignments for a raw capture,
+`annotate INPUT.har --steps steps.json --check` validates them; replace `--check`
+with `--output NEW.har` to publish a complete annotated copy when authorized.
+The map has `schema_version: "1.0"`, `capture_sha256` (raw bytes), and `steps`,
+each with a `label` and `entries` (zero-based indices in the original HAR array,
+not the sorted summary). Do not overwrite an existing comment or discard entries.
+Import the annotated copy into a new workspace; its byte-derived IDs are its own.
+
+To deliver a coloured, decoded Fiddler Classic viewing copy, run
+`har2load export saz capture.annotated.har --check`, then (when writing is
+authorized) `har2load export saz capture.annotated.har --output review.saz`.
+Verify both digests. Preserve raw and annotated HAR, include all rows, and review
+`missing_response_body_count` and `har2load-review.json` before handoff. Report an
+unsupported encoding or protocol against the indicated entry; do not patch bytes
+to bypass a refusal. A SAZ is not a Har2Load workspace/import input.
 
 1. Prefer the user's explicit executable or interpreter/module invocation. If a
    repository directory was supplied, inspect its documented launcher/venv rather

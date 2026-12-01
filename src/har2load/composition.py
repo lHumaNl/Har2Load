@@ -159,7 +159,7 @@ def _source(label: str, root: Path, budget: _Budget) -> _Source:
     if (files["report.json"] != manifest.get("report_sha256")
             or report.get("report_schema_version") != schema
             or report.get("producer_version") not in (
-                "0.11.0a1", "0.12.0a1", "0.13.0a1", __version__)
+                "0.11.0a1", "0.12.0a1", "0.13.0a1", "0.14.0a1", "0.15.0a1", __version__)
             or report["producer_version"] != generation.get("producer_version")
             or generation.get("profile") != profile or generation.get("profile_version") != version
             or generation.get("native_artifact_digests") != native
@@ -167,7 +167,7 @@ def _source(label: str, root: Path, budget: _Budget) -> _Source:
             or any(manifest[k] != report.get(k) for k in (
                 "workspace_id", "scenario_revision", "model_sha256", "capture_sha256"))):
         raise _bad()
-    modern = report["producer_version"] == __version__
+    modern = report["producer_version"] in ("0.14.0a1", "0.15.0a1", __version__)
     if (modern and target.get("host_layout") not in ("defaults", "literal")
             or not modern and "host_layout" in target):
         raise _bad()

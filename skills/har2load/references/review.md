@@ -55,6 +55,42 @@ were the delivered result. Treat the author's explanation as a claim to check.
    against its verified report, and the delivered TF and call sites against the plan.
    Missing decision evidence is a finding, not consent to invent it or silently repair it.
 
+## Compare a JMX with recorded evidence
+
+For either target, check that English step/transaction names still identify the
+same actions as the capture labels. Inspect broad steps for separate search/upload
+requests without splitting a single autocomplete into one step per keystroke.
+When reviewing cleanup, distinguish idle heartbeat traffic from asset downloads
+and analytics. A periodic call or `/ping` path alone does not justify deletion:
+retain operation-bound completion polling and flag uncertain session dependencies.
+Keep the full recording; only an agreed derived load subset omits requests.
+
+- **Reachability:** Starting from enabled Thread Groups, follow controller scope
+  and resolve Module Controller targets. Report physical sampler definitions
+  separately from reachable call sites. A root fragment's enabled flag alone
+  does not establish reachability. Surface unresolved references, cycles and
+  conditional branches; static reachability is not an execution count.
+- **Correlation trail:** For each material field, identify the producer response
+  and exact field, the extraction or selection, and every relevant downstream
+  request location. Distinguish “wired”, “matching literal only”, and “producer
+  missing or unreachable”. For list selections verify that related fields come
+  from one record. Cite locations, not private values.
+- **Business outcome:** Distinguish transport success, acceptance of work and
+  confirmed completion. For async operations trace the returned identifier to
+  the status checks and identify the project-defined terminal success condition.
+  If it was not observed, say “not confirmed”, even for HTTP 200. Attribute any
+  supplied JTL to the exact JMX digest using run provenance; a similar filename
+  or a README for a different version is not evidence for the delivered plan.
+
+For an NT (load-test) deliverable omit delays copied from recording timestamps.
+Har2Load generation does not emit these timers. In an authorized adaptation of
+an external plan, remove recorder-derived timers **from the new copy only**;
+in review, inventory and flag them without editing. Do not strip deliberate
+pacing, polling backoff or synchronization as recorder noise. Ask when the
+timer's purpose is unclear. If large bodies were externalized, check the asset
+references against the supplied file set for that exact plan version; do not
+read payloads, or restore a missing upload from a different version by guesswork.
+
 ## Return
 
 Give PASS, PASS_WITH_NOTES, REQUIRES_FIX or BLOCKED **for the stated review scope**,

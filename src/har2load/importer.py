@@ -63,7 +63,8 @@ def _finite_decimal(value: str) -> Decimal:
     return result
 
 
-def _load_entries(raw_bytes: bytes) -> list[JSONValue]:
+def load_entries(raw_bytes: bytes) -> list[JSONValue]:
+    """Validate the complete UTF-8 HAR document and return entries in source order."""
     try:
         data = json.loads(raw_bytes.decode("utf-8-sig"), object_pairs_hook=_unique_object,
                           parse_constant=_reject_constant, parse_float=_finite_decimal)
@@ -431,7 +432,7 @@ class HarImporter:
     """Parse exact input bytes into a snapshot and conservative interpreted views."""
 
     def parse(self, raw_bytes: bytes) -> Capture:
-        entries = _load_entries(raw_bytes)
+        entries = load_entries(raw_bytes)
         digest = hashlib.sha256(raw_bytes).hexdigest()
         exchanges = tuple(_EntryReader(digest, index).read(raw)
                           for index, raw in enumerate(entries))

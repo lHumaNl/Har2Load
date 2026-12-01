@@ -1,0 +1,35 @@
+"""Check the portable recorder skill handoff, not agent judgement or browser behavior."""
+
+import re
+import shlex
+from pathlib import Path
+
+from har2load.cli import parser
+
+ROOT = Path(__file__).resolve().parents[1] / "skills" / "har2load-record"
+
+
+def test_record_skill_package_is_self_contained():
+    expected = {"SKILL.md", "references/capture.md", "references/review.md", "scripts/record.mjs"}
+    assert {p.relative_to(ROOT).as_posix() for p in ROOT.rglob("*") if p.is_file()} == expected
+    index = (ROOT / "SKILL.md").read_text()
+    assert index.startswith("---\nname: har2load-record\ndescription: ")
+    for target in re.findall(r"\]\(([^)]+)\)", index):
+        assert target in expected and (ROOT / target).is_file()
+    assert "scripts/record.mjs" in (ROOT / "references/capture.md").read_text()
+    for doc in ROOT.rglob("*.md"):
+        assert "TODO" not in doc.read_text() and "/Users/" not in doc.read_text()
+
+
+def test_handoff_recipes_match_installed_cli_contract():
+    text = (ROOT / "references/review.md").read_text()
+    commands = [shlex.split(line.strip())[1:] for line in text.splitlines()
+                if line.strip().startswith("har2load ")]
+    check, write, load, preview, export = [parser().parse_args(cmd) for cmd in commands]
+    assert check.operation == write.operation == "annotate"
+    assert check.check and not write.check and check.steps == write.steps
+    assert check.source == write.source and load.source == write.output
+    assert load.operation == "import"
+    assert preview.operation == export.operation == "export"
+    assert preview.format == export.format == "saz" and preview.check and not export.check
+    assert preview.source == export.source == write.output and export.output.suffix == ".saz"

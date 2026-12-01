@@ -64,6 +64,25 @@ recording, explain the current model limitation and ask for an appropriate captu
 or a separately scoped authored solution. Do not concatenate HAR files or silently
 drop requests to manufacture a combined scenario.
 
+## Choosing from a live response
+
+Ask about the **current UC**, not the field names used in another project.
+For example: “The recorded request uses two items from this response. Does the
+response already contain only eligible items, or what makes an item eligible
+here? Should each iteration draw two distinct items at random from the latest
+response, or is the recorded choice intentional?” Reuse any answers already given.
+
+Keep fields from the same selected record together (for example ID and display
+name); never sample each column independently or synthesize an ID. If the use
+consumes or reserves a resource, ask: “What should happen if fewer items are
+available than needed, or another user claims one before this request succeeds?”
+A fresh list and sampling without replacement within one draw do not reserve
+items across users. Do not invent a retry, send a stale choice or clean up data.
+
+Record confirmed behavior for this UC only. If unanswered, leave that decision
+open and continue independent work. The scalar analyzer can check a named
+path, not implement filtering, random row selection or concurrency control.
+
 ## Useful examples
 
 - One HAR, explicit JMeter target and output area: start discovery/import without

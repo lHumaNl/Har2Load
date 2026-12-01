@@ -49,5 +49,6 @@ Thumbs.db
 # HAR captures and legacy JSON/YAML traffic exports
 # Add narrow exceptions when introducing tracked schemas or synthetic fixtures.
 *.har
+*.saz
 *.json
 *.yaml

@@ -1,0 +1,103 @@
+# Annotate, review, hand off
+
+1. **Identify the run.** Keep the unaltered full `raw.har`, route ledger, step
+   mapping, tool version, completion evidence and hashes inside the approved
+   private storage. Preserve distinct attempts. Do not include account values,
+   bodies or session-bearing URLs in filenames, comments or status messages.
+2. **Keep two maps.** Preserve the recorder's `steps.json` and any reviewed causal
+   assignments: these describe which requests the action triggered. For the full
+   Fiddler review create a separate `display-steps.json` of the same schema.
+   Label **every request started in a step's display interval**, including CSS,
+   analytics and idle `/ping`. Use the recorded starts of consecutive steps as
+   boundaries; the last extends through the end of the run. Use request start,
+   not response finish. Keep an explicitly separate idle/prelude interval distinct;
+   if boundaries are unknown or clocks disagree, ask rather than inventing them.
+   Use original zero-based `log.entries` indices. A display label is neither
+   causal evidence nor an instruction to keep a request in the load model.
+3. **Check the display map before handoff.** `display-steps.json` is bound to the SHA-256 of the
+   exact HAR bytes. Version `1.0` has `capture_sha256` and `steps` (each with one
+   `label` and `entries`). Use the same label on all assigned records of one step;
+   do not append confidence, colour or resource type to `entry.comment`. `annotate`
+   in Har2Load 0.15+ preserves all entries, refuses stale pins/conflicting comments
+   and does not filter. Use a verified executable; if not installed report the
+   raw/map handoff and the missing capability rather than rewriting the original.
+
+   ```sh
+   har2load annotate raw.har --steps display-steps.json --check
+   har2load annotate raw.har --steps display-steps.json --output annotated.har
+   har2load import annotated.har --workspace NEW_PRIVATE_WORKSPACE
+   ```
+
+   Verify published bytes against the returned output digest. Import is a separate
+   check with its own limits, including a 64 MiB HAR ceiling; do not truncate large
+   images or remove entries to force a pass. Import groups adjacent equal comments
+   in scenario order; overlapping steps may yield multiple groups.
+4. **Suggest exclusions by category, not by extension alone.** Count browser UI
+   fetches of icons, images/SVG, JavaScript, CSS and fonts as ordinary static
+   candidates for a load scenario. Do not require proof of nginx caching. Show
+   Yandex/Google analytics or similar telemetry separately. **User uploads and
+   business submissions are not static:** a photo sent to create/update an object
+   stays, and an important download may also stay. A different host or a POST does
+   not alone establish telemetry. List **idle heartbeat/keepalive** as a separate
+   candidate category: look for the same calls recurring while idle, independently
+   of the action, not just a path like `/ping`. Label the heartbeat for display,
+   not as caused by the click. Keep business polling (e.g. upload status
+   until `ready`) with its operation. If a keepalive might maintain the required
+   session, flag the dependency before proposing removal. Check dependencies, show counts/reasons,
+   exceptions and uncertain cases; ask which groups to exclude. No approval:
+   retain everything. No built-in filtering CLI is assumed. If the engineer makes
+   a derived `capture.load.har`, keep both full files, document the exact original
+   indices/rules and digests, and verify the approved diff before downstream use.
+5. **Independent critic:** Give them the actual brief and HAR as well as the
+   author's conclusions. Verify order/meaning of steps, login/SSO coverage where
+   relevant, required bodies, start times and usable timing intervals for critical
+   requests (name missing/invalid timings and their impact; import alone is not
+   timing validation). Retain recorded timings as evidence, not recorder think-time
+   to copy into a load scenario. Check upload → consumer dependencies, terminal business
+   evidence vs merely successful HTTP, importability, exclusions and ambiguity.
+   If authorized to visit the stand, use a separate new session; check the
+   observed UI/result, don't repeat a mutation or cleanup on the strength of
+   inspection permission. Return `ready for handoff`, `incomplete capture`, or
+   `owner decision needed`, with the specific step and gap. This is capture
+   acceptance, not proof of JMX/VuGen correctness or permission to run load.
+6. **Fiddler Classic (Windows):** Export the full annotated copy offline:
+
+   ```sh
+   har2load export saz annotated.har --check
+   har2load export saz annotated.har --output review.saz
+   ```
+
+   Use `har2load` 0.16+; never overwrite. Compare the output SHA-256 with `--check`.
+   Check body warnings and `har2load-review.json` before handing off; report the
+   exact source indices of any missing business evidence. Open `review.saz`
+   directly. If only an older CLI is available, offer manual local HAR import.
+   Verify order, comments on at least two steps, retained uploads and background
+   traffic. For the coloured review use the six Classic colour marks in order:
+   Red, Blue, Gold, Green, Orange, Purple, then Red again. Skip the separate
+   strikeout mark; do not infer colour from the menu item's position or shortcut.
+   The native marks use text colour (`ui-color`) and `ui-bold=user-marked`, not
+   a background fill. Assign colours by business-step
+   order, **not per request**: all requests of step 1 use the first colour, all
+   of step 2 the second, and after the last palette colour start again at the
+   first. In-window background traffic gets the same comment and colour as the
+   rest of that interval, without advancing the cycle. Check the SAZ directly
+   and confirm that consecutive steps differ, including at wraparound,
+   and that comments remain readable. Classic documents `ui-comments`, `ui-backcolor` and
+   `ui-color`; do not promise colours automatically survive HAR import. Textual
+   step labels remain authoritative. No online converter, implicit cloud sharing,
+   SAZ capture requirement or `har2saz` tool is needed.
+
+   If a decoded SAZ is requested, keep the exact `raw.har` and produce a
+   **separate viewing copy**. HTTPS capture by the browser does not guarantee
+   that every body is present. Distinguish TLS, HTTP content/transfer coding and
+   HAR's `content.encoding: base64`. Do not inflate already decoded text twice;
+   restore binary bytes from base64. In the copy, match response headers and
+   byte lengths to the actual emitted body. Missing or ambiguous required
+   content is a gap, not a zero-length success. Where original fixture bytes are
+   known, compare their SHA-256 with the HAR and SAZ bodies. Archive checks do
+   not replace a Windows JSON/ImageView check without “Decode Selected Sessions”.
+
+Handoff: identify which HAR to import (raw / complete annotated / separately
+approved load subset), its SHA-256 and matching sidecars, counts of assigned and
+unassigned records, any missing evidence, critique and next decision. Do not
+silently proceed on a blocked or ambiguous business outcome.

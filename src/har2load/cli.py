@@ -25,6 +25,19 @@ def parser() -> argparse.ArgumentParser:
     root.add_argument("--version", action="version", version=f"Har2Load {__version__}")
     root.add_argument("--verbose", action="store_true", help="Value-free progress logs to stderr")
     commands = root.add_subparsers(dest="operation", required=True)
+    exporting = commands.add_parser("export", help="Export a private offline review copy")
+    saz = exporting.add_subparsers(dest="format", required=True).add_parser(
+        "saz", help="Create a decoded, step-coloured Fiddler Classic archive")
+    saz.add_argument("source", type=Path, help="HAR with optional entry comments")
+    dest = saz.add_mutually_exclusive_group(required=True)
+    dest.add_argument("--check", action="store_true", help="Render and hash without writes")
+    dest.add_argument("--output", type=Path, help="New private SAZ archive")
+    annotating = commands.add_parser("annotate", help="Label steps in a new full HAR; no filtering")
+    annotating.add_argument("source", type=Path)
+    annotating.add_argument("--steps", required=True, type=Path, help="Digest-pinned JSON step map")
+    publish = annotating.add_mutually_exclusive_group(required=True)
+    publish.add_argument("--check", action="store_true", help="Validate and render without writes")
+    publish.add_argument("--output", type=Path, help="New private HAR file")
     importing = commands.add_parser(
         "import", help="Create a new private workspace; never overwrite"
     )
@@ -135,7 +148,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.verbose:
             logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
         app = Application()
-        if operation == "import":
+        if operation == "export":
+            from har2load.saz_export import export_saz
+
+            operation = "export.saz"
+            result = export_saz(args.source, args.output)
+        elif operation == "annotate":
+            from har2load.annotation import annotate
+
+            result = annotate(args.source, args.steps, args.output)
+        elif operation == "import":
             result = app.import_capture(args.source, args.workspace, args.step_gap_seconds)
         elif operation == "summary":
             result = app.summary(args.workspace, args.offset, args.limit, args.revision)
