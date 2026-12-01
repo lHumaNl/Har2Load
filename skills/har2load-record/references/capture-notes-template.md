@@ -34,6 +34,11 @@ when observed or confirmed; keep unresolved policy in the question column.
 
 ## Handoff
 
+- **What could change at load-test time?** [If relevant: prerequisite observed
+  during recording → different launch/iteration condition → affected list or
+  action → recommended approach and why → decision requested from engineer
+  (pending, or answer and source). Cite the list/filter request as well as the
+  final write. Mark conditions not exercised as hypothetical.]
 - **Background / exclusions:** [category, evidence, candidate vs approved, diff if any].
 - **Gaps and questions:** [uncertain mappings, missing bodies, unobserved UI, business
   choices; never fill a gap with an inferred observation].

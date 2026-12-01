@@ -117,9 +117,30 @@ Use one reference date in the agreed zone; build eligible days or intervals
 inside the confirmed window, then select. For a continuous booking validate
 the **whole interval**, not just its endpoints. For a list of dates, emit the
 list in the observed API format. Reuse the result across related requests.
-For “up to two weeks”, clarify only material unknowns: duration versus lead
-time, calendar versus working days, inclusivity, holidays or no available slot.
 Do not silently substitute today, a past date, or an out-of-range value.
+
+### Would the same workflow still find the intended object at load-test time?
+
+Work backwards from the action: what must be true of its target, and which
+earlier list, filter or lookup makes that target visible? Compare what the UI
+and traffic establish with what might change by launch or on a later iteration.
+Adapt the lookup **as well as** the write. Keep the intended identity: if the
+UC edits a specific record, an arbitrary eligible row is not a substitute.
+
+For the coworking example, **create booking** and **edit booking** are separate
+UCs. The edit UC does not start with a known booking ID. Request the live list
+of existing bookings for a future period relative to the run; exclude weekends
+before drawing one eligible booking at random. Use that row's booking ID and
+related fields for the edit. Do not select an unbooked room or availability slot,
+depend on the create UC, or import its duration limit as the edit search window.
+If the list has no eligible bookings, do not send an edit with a stale ID.
+This selection rule belongs to this UC, not to all edit scenarios.
+
+Bring the engineer a recommendation, not just “what should I do?” State what
+the evidence shows, the plausible failure and its impact, and the best-supported
+option with its rationale. If evidence is insufficient to recommend a business
+rule, propose the smallest check that would resolve it. Ask for the decision
+and leave the affected behavior pending until the engineer confirms or changes it.
 
 ## Useful examples
 

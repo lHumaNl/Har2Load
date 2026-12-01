@@ -82,7 +82,13 @@ Keep the full recording; only an agreed derived load subset omits requests.
   related columns independently or treat an error marker as a valid candidate.
   A unique task ID or uploaded file ID is a correlation, not a random choice.
 - **Business outcome:** Distinguish transport success, acceptance of work and
-  confirmed completion. For async operations trace the returned identifier to
+  confirmed completion. First check whether the intended target is discoverable
+  and actionable under a materially different launch condition. Trace the lookup
+  filter, target identity, and what happens if no eligible match is found; mark
+  untested cases as such rather than claiming the recorded success covers them.
+  Flag any material policy presented as settled without an engineer decision;
+  return the supporting evidence, recommended option and question instead.
+  For async operations trace the returned identifier to
   the status checks and identify the project-defined terminal success condition.
   If it was not observed, say “not confirmed”, even for HTTP 200. Attribute any
   supplied JTL to the exact JMX digest using run provenance; a similar filename

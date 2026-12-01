@@ -55,14 +55,23 @@ or sending data, agree whether discovery stops **before** confirmation or may
 consume a separate test object. A new browser session does not roll back the server.
 After a timeout on Submit, check the outcome or ask; never blindly resubmit.
 
-When the brief gives a range or choice (“book for up to two weeks”), record
-one valid example, not a rule inferred from that example. Note which options
-the UI offered or disabled for the selected object, whether a response supplied
-them, and which request fields received the choice. “Up to” can limit duration
-without saying how far ahead a booking may start. If that distinction changes
-the scenario and the brief/UI do not resolve it, ask the engineer. Apply the
-same reasoning to quantities, capacities and other dependent parameters; do
-not turn the calendar example into a questionnaire for every UC.
+For each business action, note what made its target visible and eligible **on
+this run**. Which list filter was active? Which options were enabled for this
+object and role? Where did the browser request the list and send the choice?
+Record one valid example, not a universal rule. In the notes, distinguish an
+observed restriction from a possible load-run condition: an empty view alone
+does not prove why it is empty. If a change of time, owner or object state
+could hide the intended target, first check what the UI already handles. For a
+material unresolved choice, consult the engineer: cite the observation, explain
+what would change at load time, recommend the best-supported approach and ask
+one concrete decision question. Record the answer separately from the proposal;
+until answered, leave the affected step open rather than adopting a new rule.
+
+Keep separately specified create and edit UCs in separate captures. For the
+coworking edit example, start at the list of existing bookings for future
+weekdays, not at room availability or creation. Trace the selected booking from
+the list response to the edit request. The recorded row illustrates the choice;
+its ID is not a fixed input to the load test.
 
 For MFA, certificates, consent dialogs, ambiguous choices or a step the user
 prefers to demonstrate, name the page and action, hand over the **same visible
