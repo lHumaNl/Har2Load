@@ -191,6 +191,9 @@ also has separate model and metadata limits.
 To **record a new** browser UC rather than annotate an existing capture, use the
 separate [har2load-record skill](skills/har2load-record/SKILL.md). It guides browser
 discovery, a fresh full-HAR context, explicit step marking, and critic handoff.
+The recording agent writes a private `capture-notes.md` beside the raw capture:
+observed UI choices, HAR-pinned field references, parameterization suggestions
+and decisions still needed. The CLI does not generate or require these notes.
 Its optional Node/Playwright helper is distributed with that skill, not the Python
 wheel. Offline preparation never implicitly starts this workflow.
 

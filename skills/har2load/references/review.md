@@ -75,6 +75,12 @@ Keep the full recording; only an agreed derived load subset omits requests.
   request location. Distinguish “wired”, “matching literal only”, and “producer
   missing or unreachable”. For list selections verify that related fields come
   from one record. Cite locations, not private values.
+- **JMeter extractor convention:** Check the reference name, `varName <<< ExtractorType`
+  display name and `ERROR_varName` default separately. Match number `0` draws
+  one random match; `1` takes the first; `-1` collects all. For an all-match
+  extraction, check the current count before using indexed variables. Do not draw
+  related columns independently or treat an error marker as a valid candidate.
+  A unique task ID or uploaded file ID is a correlation, not a random choice.
 - **Business outcome:** Distinguish transport success, acceptance of work and
   confirmed completion. For async operations trace the returned identifier to
   the status checks and identify the project-defined terminal success condition.

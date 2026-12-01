@@ -1,0 +1,38 @@
+# Capture notes — [UC / attempt]
+
+- **Run:** [date, clean run status; separate any discovery-only observations]
+- **Evidence:** `raw.har` — SHA-256 `[hash of finalized file bytes]`. All `entries[i]`
+  below use the **zero-based** `log.entries` array in that exact file.
+- **Derived input, if used:** [filename, SHA-256, source→derived index map or
+  exclusion diff; identify which file each non-raw reference points to].
+- **Goal and completion:** [expected result; what actually appeared in the UI;
+  what the traffic corroborates; what remains unverified].
+
+## Route and choices
+
+| Step | UI observed: trigger, options available for this object, actual choice | Expected → observed outcome | HAR verified: related entries or no distinct request observed |
+|---|---|---|---|
+| [number · action] | [describe meaningful choices and constraints; use safe aliases for private values] | [visible change or missing evidence] | [producer/consumer indices; distinguish a user click from auto-polling] |
+
+## Parameterization leads
+
+| Parameter and scope | HAR verified: producer → consumer | Suggested strategy (hypothesis unless confirmed) | Engineer confirmed / open question |
+|---|---|---|---|
+| [field or group that must stay together] | [entry, request/response field location on each side; say “unknown” for a missing link] | [reuse a live scalar, choose one eligible row, generate independent input, or leave unchanged; explain why] | [which rule was actually approved, by whom/when; otherwise what needs checking] |
+
+Example (synthetic): **UI observed** — choosing an image immediately showed an
+upload indicator. **HAR verified** — `entries[4]` response `/fileId` is used in
+`entries[7]` request `/room/mainPhoto` (pointers into the decoded JSON bodies).
+**Hypothesis** — extract that scalar from the upload rather than generating a random
+ID. This says nothing about which images are eligible for another room.
+
+## Handoff
+
+- **Background / exclusions:** [category, evidence, candidate vs approved, diff if any].
+- **Gaps and questions:** [uncertain mappings, missing bodies, unobserved UI, business
+  choices; never fill a gap with an inferred observation].
+- **Review:** [pending, or critic's verdict with specific verified/disputed claims].
+
+Use the operator's language. Replace the illustrative text with this run's evidence.
+Do not paste credentials, cookies, tokens, full URLs with query values, bodies,
+photos, or personal identifiers. Cite locations in the private HAR instead.

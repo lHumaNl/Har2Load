@@ -43,13 +43,27 @@
    of the action, not just a path like `/ping`. Label the heartbeat for display,
    not as caused by the click. Keep business polling (e.g. upload status
    until `ready`) with its operation. If a keepalive might maintain the required
-   session, flag the dependency before proposing removal. Check dependencies, show counts/reasons,
+   session, flag the dependency before proposing removal.
+
+   Report **background notification refreshes** (e.g. polling an inbox or an
+   unread-count badge) as their own exclusion candidate, even on a first-party API.
+   Check whether they recur across unrelated steps and whether the UC or any later
+   request uses the result. A path containing `notification` is not enough. Keep
+   calls that fetch a notification the user must open, supply a downstream ID,
+   or confirm the operation finished. For example, ask: “The unread badge refreshed
+   N times without affecting this UC. Exclude those requests from the load copy?”
+   Keep their interval labels and colours in the full review capture.
+
+   Check dependencies, show counts/reasons,
    exceptions and uncertain cases; ask which groups to exclude. No approval:
    retain everything. No built-in filtering CLI is assumed. If the engineer makes
    a derived `capture.load.har`, keep both full files, document the exact original
    indices/rules and digests, and verify the approved diff before downstream use.
-5. **Independent critic:** Give them the actual brief and HAR as well as the
-   author's conclusions. Verify order/meaning of steps, login/SSO coverage where
+5. **Independent critic:** Give them the actual brief, HAR and `capture-notes.md`.
+   Check its SHA-256 pin against the HAR bytes before using indices. For disputed
+   mappings, trace the cited response field to its request consumer and compare
+   with the UI account. Mark unsupported claims as open; do not promote a suggested
+   selection rule to an engineer decision. Verify order/meaning of steps, login/SSO coverage where
    relevant, required bodies, start times and usable timing intervals for critical
    requests (name missing/invalid timings and their impact; import alone is not
    timing validation). Retain recorded timings as evidence, not recorder think-time

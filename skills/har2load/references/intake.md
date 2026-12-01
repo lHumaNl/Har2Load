@@ -79,6 +79,12 @@ available than needed, or another user claims one before this request succeeds?�
 A fresh list and sampling without replacement within one draw do not reserve
 items across users. Do not invent a retry, send a stale choice or clean up data.
 
+When randomizing an object's parameters, choose from the options actually
+available for that **selected object**. A global dictionary proves a value
+exists, not that every room permits it. Trace the mapping to the submitted
+field; leave any unproven field unchanged and flag it. Treat “probably” as a
+hypothesis, not approval of eligibility predicates or a shortage policy.
+
 Record confirmed behavior for this UC only. If unanswered, leave that decision
 open and continue independent work. The scalar analyzer can check a named
 path, not implement filtering, random row selection or concurrency control.

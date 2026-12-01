@@ -10,7 +10,8 @@ ROOT = Path(__file__).resolve().parents[1] / "skills" / "har2load-record"
 
 
 def test_record_skill_package_is_self_contained():
-    expected = {"SKILL.md", "references/capture.md", "references/review.md", "scripts/record.mjs"}
+    expected = {"SKILL.md", "references/capture.md", "references/review.md", "scripts/record.mjs",
+                "references/capture-notes-template.md"}
     assert {p.relative_to(ROOT).as_posix() for p in ROOT.rglob("*") if p.is_file()} == expected
     index = (ROOT / "SKILL.md").read_text()
     assert index.startswith("---\nname: har2load-record\ndescription: ")
@@ -19,6 +20,18 @@ def test_record_skill_package_is_self_contained():
     assert "scripts/record.mjs" in (ROOT / "references/capture.md").read_text()
     for doc in ROOT.rglob("*.md"):
         assert "TODO" not in doc.read_text() and "/Users/" not in doc.read_text()
+
+
+def test_capture_notes_handoff_is_shared_across_the_two_portable_skills():
+    template = "references/capture-notes-template.md"
+    assert f"]({template})" in (ROOT / "SKILL.md").read_text()
+    for guide in (ROOT / "SKILL.md", ROOT / "references/review.md",
+                  ROOT.parent / "har2load/SKILL.md"):
+        assert "`capture-notes.md`" in guide.read_text()
+    text = (ROOT / template).read_text()
+    for field in ("SHA-256", "zero-based", "UI observed", "HAR verified", "hypothesis",
+                  "Engineer confirmed", "open question"):
+        assert field in text
 
 
 def test_handoff_recipes_match_installed_cli_contract():
