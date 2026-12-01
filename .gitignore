@@ -46,9 +46,13 @@ coverage.xml
 .DS_Store
 Thumbs.db
 
-# HAR captures and legacy JSON/YAML traffic exports
+# Private test plans, run results, traffic captures and legacy JSON/YAML exports
 # Add narrow exceptions when introducing tracked schemas or synthetic fixtures.
+*.jmx
+*.jtl
 *.har
 *.saz
+*.pcap
+*.pcapng
 *.json
 *.yaml
