@@ -117,6 +117,13 @@ Use typed changesets from [model.md](references/model.md). Never edit `scenario.
 immutable revision objects, manifests or raw captures directly. `scenario.json` is
 revision 1, not the editable head. Inspect the current scenario through the CLI.
 
+As the authoring agent, choose what to parameterize, which response field feeds
+which later request, and which JMeter component to use for each correlation.
+Use the CLI to validate and render supported declarations. If it cannot
+reproduce your choice, identify the exact limitation and recommend an alternative.
+Never silently substitute a component or weaken a check. If the alternative
+changes scenario behavior, get the engineer's decision before applying it.
+
 Use **English** for final JMeter and LoadRunner step and transaction names,
 regardless of the engineer's chosen HAR/SAZ comment language. Map each original
 step label/ID to its English action name (e.g. `Search for manager by surname`).
