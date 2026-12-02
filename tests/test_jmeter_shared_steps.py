@@ -217,6 +217,43 @@ def test_mixed_profiles_are_not_unified() -> None:
     blocked(static("a"), plan(), block(("g1",), ("g1",)))
 
 
+@pytest.mark.parametrize("first_visible", [True, False])
+def test_shared_query_cannot_change_caller_label_visibility(first_visible: bool) -> None:
+    model = static("catalog?key=PRIVATE_QUERY")
+    inputs = [(label, jmeter.JMeterGenerator(include_query=visible).generate(model)
+               .files[jmeter.ARTIFACT]) for label, visible in
+              ((FIRST, first_visible), (SECOND, not first_visible))]
+    assert compose_jmx(inputs)
+    with pytest.raises(Har2LoadError) as error:
+        compose_jmx(inputs, shared_steps=(block(("g1",), ("g1",)),))
+    assert error.value.code == "COMPOSE_SHARED_MISMATCH"
+    assert "PRIVATE_QUERY" not in str(error.value)
+
+
+def test_equivalent_static_source_bytes_do_not_make_editable_and_raw_interchangeable() -> None:
+    model = static("catalog?key=%41")
+    inputs = [(label, jmeter.JMeterGenerator(argument_mode=mode).generate(model)
+               .files[jmeter.ARTIFACT]) for label, mode in ((FIRST, "editable"), (SECOND, "auto"))]
+    assert compose_jmx(inputs)
+    with pytest.raises(Har2LoadError) as error:
+        compose_jmx(inputs, shared_steps=(block(("g1",), ("g1",)),))
+    assert error.value.code == "COMPOSE_SHARED_MISMATCH"
+
+
+def test_shared_runtime_query_visibility_uses_template_not_failed_sampler_url() -> None:
+    model = plan()
+    runtime = model.runtime
+    assert runtime is not None
+    request = replace(runtime.requests[0], url=RuntimeTemplate(("https://example.invalid/?x=one",)))
+    model = replace(model, runtime=replace(runtime, requests=(request,)))
+    inputs = [(label, jmeter.JMeterGenerator(include_query=visible).generate(model)
+               .files[jmeter.ARTIFACT]) for label, visible in ((FIRST, True), (SECOND, False))]
+    assert compose_jmx(inputs)
+    with pytest.raises(Har2LoadError) as error:
+        compose_jmx(inputs, shared_steps=(block(("g1",), ("g1",)),))
+    assert error.value.code == "COMPOSE_SHARED_MISMATCH"
+
+
 def test_out_of_range_extractor_producing_a_live_slot_is_not_assumed_equivalent() -> None:
     src = correlation()
     groups = (NativeGroup("g1", "Producer", ("r1",)), NativeGroup("g2", "Consumer", ("r2",)))

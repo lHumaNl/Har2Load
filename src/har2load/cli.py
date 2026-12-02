@@ -25,6 +25,31 @@ def parser() -> argparse.ArgumentParser:
     root.add_argument("--version", action="version", version=f"Har2Load {__version__}")
     root.add_argument("--verbose", action="store_true", help="Value-free progress logs to stderr")
     commands = root.add_subparsers(dest="operation", required=True)
+    jmx = commands.add_parser("jmx", help="Inspect a local donor or transfer one approved fragment")
+    views = jmx.add_subparsers(dest="action", required=True)
+    tree = views.add_parser("tree", help="Page through the private component hierarchy")
+    tree.add_argument("donor", type=Path)
+    tree.add_argument("--offset", type=int, default=0)
+    tree.add_argument("--limit", type=int, default=20)
+    tree.add_argument("--donor-sha256", help="Required for a continuation")
+    node = views.add_parser("inspect", help="Read one private donor component's XML properties")
+    node.add_argument("donor", type=Path)
+    node.add_argument("--node", required=True, help="Component ID from jmx tree")
+    node.add_argument("--donor-sha256", required=True)
+    node.add_argument("--offset", type=int, default=0)
+    node.add_argument("--limit", type=int, default=4096)
+    deps = views.add_parser("dependencies", help="Inspect selected TF dependencies without loading")
+    deps.add_argument("donor", type=Path)
+    deps.add_argument("--fragment", required=True, help="Positional node ID from jmx tree")
+    deps.add_argument("--donor-sha256", required=True)
+    deps.add_argument("--offset", type=int, help="Read a bounded JSON-text fragment instead")
+    transfer = views.add_parser("transfer", help="Derive a private JMX from a pinned transfer plan")
+    transfer.add_argument("--workspace", type=Path, required=True)
+    transfer.add_argument("--donor", type=Path, required=True)
+    transfer.add_argument("--plan", type=Path, required=True)
+    destination = transfer.add_mutually_exclusive_group(required=True)
+    destination.add_argument("--check", action="store_true", help="Preview without writes")
+    destination.add_argument("--output", type=Path, help="Publish into a new private directory")
     exporting = commands.add_parser("export", help="Export a private offline review copy")
     saz = exporting.add_subparsers(dest="format", required=True).add_parser(
         "saz", help="Create a decoded, step-coloured Fiddler Classic archive")
@@ -61,7 +86,7 @@ def parser() -> argparse.ArgumentParser:
         "validation-diagnostics", "analysis", "candidates", "analysis-diagnostics",
         "target-extensions", "code-blocks", "helpers", "extension-plan",
         "materialized-requests", "generation-diagnostics", "runtime-plan", "host-plan",
-        "correlation-rules",
+        "correlation-rules", "redirects", "jmeter-layout",
     ])
     inspect.add_argument("--pointer", default="", help="RFC 6901 pointer relative to selected JSON")
     inspect.add_argument("--offset", type=int, default=0, help="Character offset, not byte offset")
@@ -116,6 +141,11 @@ def parser() -> argparse.ArgumentParser:
     generate.add_argument("--workspace", required=True, type=Path)
     generate.add_argument("--revision", type=int)
     generate.add_argument("--target", choices=("both", "jmeter", "loadrunner"), default="both")
+    generate.add_argument("--sampler-label-query", action="store_true",
+                          help="Include readable URL query fields in private JMeter labels")
+    generate.add_argument("--jmeter-arguments", choices=("auto", "editable", "raw"), default="auto",
+                          help="JMeter parameter table: lossless where possible (auto), allow "
+                               "ordinary form normalization (editable), or preserve raw fields")
     generate.add_argument("--initial-cookie", action="append", default=[],
                           metavar="EXCHANGE_ID:/request/cookies/INDEX",
                           help="Seed one selected native cookie; repeatable; "
@@ -150,7 +180,22 @@ def main(argv: list[str] | None = None) -> int:
         if args.verbose:
             logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
         app = Application()
-        if operation == "export":
+        if operation == "jmx":
+            from har2load.jmx_transfer import dependencies, node_view, transfer_fragment, tree_view
+
+            operation = f"jmx.{args.action}"
+            if args.action == "tree":
+                result = tree_view(args.donor, args.donor_sha256, args.offset, args.limit)
+            elif args.action == "inspect":
+                result = node_view(args.donor, args.donor_sha256, args.node, args.offset,
+                                   args.limit)
+            elif args.action == "dependencies":
+                result = dependencies(args.donor, args.donor_sha256, args.fragment, args.offset)
+            else:
+                result = transfer_fragment(app, args.workspace, args.donor, args.plan, args.output)
+                if result["status"] == "error":
+                    exit_code = 3
+        elif operation == "export":
             from har2load.saz_export import export_saz
 
             operation = "export.saz"
@@ -191,7 +236,8 @@ def main(argv: list[str] | None = None) -> int:
                 args.workspace, output=args.output, revision=args.revision,
                 targets=("jmeter", "loadrunner") if args.target == "both" else (args.target,),
                 initial_cookies=tuple(args.initial_cookie),
-                host_layout=args.host_layout,
+                host_layout=args.host_layout, include_query=args.sampler_label_query,
+                argument_mode=args.jmeter_arguments,
             )
             if result["status"] == "error":
                 exit_code = 3

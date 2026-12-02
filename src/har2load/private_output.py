@@ -2,9 +2,18 @@
 
 import os
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
 
 from har2load.domain import Har2LoadError
+
+
+def inside_input(destination: Path, inputs: Iterable[Path]) -> bool:
+    """Include inode-identical ancestors (case aliases, linked paths, bind mounts)."""
+    dest = destination.resolve()
+    ancestors = [p for p in (dest, *dest.parents) if p.exists()]
+    return any(path.exists() and (dest.is_relative_to(path.resolve())
+               or any(parent.samefile(path) for parent in ancestors)) for path in inputs)
 
 
 def publish_new(path: Path, data: bytes, *, prefix: str) -> None:

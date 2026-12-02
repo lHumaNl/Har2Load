@@ -19,6 +19,9 @@ class NativeRequest:
     headers: tuple[tuple[str, str], ...] = ()
     body: bytes | None = None
     body_kind: str = "none"
+    # Display provenance; constant folding still produces exactly the same wire URL.
+    label_path_bindings: tuple[tuple[int, str], ...] = ()
+    label_query_bindings: tuple[tuple[int, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -36,6 +39,8 @@ class RequestPlan:
     decisions: tuple[JSONValue, ...] = ()
     runtime: RuntimePlan | None = None
     initial_cookies: tuple[NativeCookie, ...] = ()
+    jmeter_layout: dict[str, JSONValue] | None = None
+    jmeter_variable_order: tuple[str, ...] | None = None  # Display only, not execution order.
 
 
 @dataclass(frozen=True)

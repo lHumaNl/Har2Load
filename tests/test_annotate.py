@@ -34,7 +34,7 @@ def entry(second):
 
 @pytest.fixture
 def inputs(tmp_path):
-    # Source indices differ from chronology (3, 0, 1, 2). Import must see A/B/A/unassigned.
+    # Source indices differ from chronology. New imports must see B/A/unassigned/A.
     entries = [entry(i) for i in (1, 2, 3, 0)]
     entries[0]["comment"] = ""
     entries[1]["comment"] = FIRST
@@ -106,8 +106,7 @@ def test_check_matches_private_output_and_preserves_every_other_value(inputs, tm
     cli(capsys, "import", output, "--workspace", workspace)
     view = cli(capsys, "inspect", "--workspace", workspace, "--section", "groups")
     groups = json.loads(view["data"]["content"])
-    assert [g["name"] for g in groups[:3]] == [FIRST, SECOND, FIRST]
-    assert len(groups) == 4
+    assert [g["name"] for g in groups] == [SECOND, FIRST, "Step_003", FIRST]
 
 
 def expect_refusal(inputs, capsys):

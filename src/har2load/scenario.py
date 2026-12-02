@@ -1,21 +1,9 @@
 """Pure bounded edits, with no filesystem, network, code execution or HTTP reconstruction.
 
-ChangeSet.parse accepts exactly schema_version/change_id/base_revision/author/
-rationale/evidence/operations (schema 1.0). Operations are rename_group,
-reset_group_name, representation selections, explicit parameter upgrade, and
-typed parameter upsert/removal, never arbitrary patches. Evidence
-uses exchange-relative RFC 6901 pointers; existence is not truth certification.
-
-ScenarioEditor.initial emits schema 1.5 with optional explicit native input strings.
-Earlier schemas require explicit upgrade_parameters/upgrade_extensions/
-upgrade_extension_runtime/upgrade_native_inputs changes; upgrades preserve all source.
-Schema 1.0 is accepted only as the exact legacy draft.
-
-apply is copy-on-success, increments revision once and requires a current base.
-Frozen ChangeSet records defensively copy input; nested documents remain mutable,
-so apply revalidates them. Durable audit, duplicate change IDs and transactions
-belong to storage. conflicts retains every original conflict and reports selected
-intent, never semantic equivalence, native readiness or executable capability.
+New scenarios default to schema 1.5. Upgrades are explicit and preserve source;
+schema 1.6 adds an optional JMeter layout, not a new grouping or execution order.
+Typed changes validate exchange-relative RFC 6901 evidence and copy on success.
+Selections express author intent, not semantic equivalence or native readiness.
 """
 
 import re
@@ -25,6 +13,7 @@ from decimal import Decimal
 from typing import NoReturn, Self, cast
 from urllib.parse import urlsplit
 
+from har2load import jmeter_layout
 from har2load.binding_locations import BindingLocations
 from har2load.domain import Capture, Exchange, Grouping, Har2LoadError, JSONValue
 from har2load.extensions import TargetExtensions
@@ -50,11 +39,13 @@ _CHOICES = {
 _CHANGE_KEYS = {"schema_version", "change_id", "base_revision", "author", "rationale",
                 "evidence", "operations"}
 _REFERENCE_KEYS = {"exchange_id", "location"}
-_PARAMETER_SCHEMAS = ("1.2", "1.3", "1.4", "1.5")
-_EXTENSION_SCHEMAS = ("1.3", "1.4", "1.5")
-_RUNTIME_SCHEMAS = ("1.4", "1.5")
+_NATIVE_SCHEMAS = ("1.5", jmeter_layout.LAYOUT_SCHEMA)
+_RUNTIME_SCHEMAS = ("1.4", *_NATIVE_SCHEMAS)
+_EXTENSION_SCHEMAS = ("1.3", *_RUNTIME_SCHEMAS)
+_PARAMETER_SCHEMAS = ("1.2", *_EXTENSION_SCHEMAS)
 _UPGRADES = {"upgrade_parameters": ("1.1", "1.2"), "upgrade_extensions": ("1.2", "1.3"),
-             "upgrade_extension_runtime": ("1.3", "1.4"), "upgrade_native_inputs": ("1.4", "1.5")}
+             "upgrade_extension_runtime": ("1.3", "1.4"), "upgrade_native_inputs": ("1.4", "1.5"),
+             "upgrade_jmeter_layout": ("1.5", jmeter_layout.LAYOUT_SCHEMA)}
 
 
 def _invalid() -> NoReturn:
@@ -155,6 +146,8 @@ def _operation(value: JSONValue) -> None:
         _choice(operation)
     elif kind in tuple(_UPGRADES):
         _require(operation.keys() == {"op"})
+    elif kind == jmeter_layout.SET_LAYOUT:
+        jmeter_layout.validate_layout_operation(operation)
     elif ParameterModel.validate_operation(operation):
         return
     elif TargetExtensions.validate_operation(operation):
@@ -206,6 +199,7 @@ def _key(value: dict[str, JSONValue]) -> tuple[str, str]:
 
 class _Source:
     def __init__(self, capture: Capture) -> None:
+        self.capture = capture
         self.exchanges = {exchange.id: exchange for exchange in capture.exchanges}
         self.diagnostics = tuple(item for item in capture.diagnostics if item.code == _CONFLICT)
         self.keys = {(item.entity_id, item.location) for item in self.diagnostics}
@@ -356,6 +350,11 @@ def _edit(scenario: dict[str, JSONValue], operation: dict[str, JSONValue],
             scenario["parameters"] = ParameterModel.empty()
         elif upgraded == "1.3":
             scenario["target_extensions"] = TargetExtensions.empty()
+        elif upgraded == jmeter_layout.LAYOUT_SCHEMA:
+            scenario["jmeter_layout"] = None
+        return
+    if operation["op"] == jmeter_layout.SET_LAYOUT:
+        jmeter_layout.set_layout(scenario, operation["layout"], source.capture, grouping)
         return
     if TargetExtensions.validate_operation(operation):
         if scenario["schema_version"] not in _EXTENSION_SCHEMAS:
@@ -381,7 +380,8 @@ def _edit(scenario: dict[str, JSONValue], operation: dict[str, JSONValue],
                     "Explicit upgrade_extensions operation required.", 3,
                 )
         ParameterModel.apply_operation(_object(scenario["parameters"]), operation, change_id,
-                                       allow_native_inputs=scenario["schema_version"] == "1.5")
+                                       allow_native_inputs=scenario["schema_version"]
+                                       in _NATIVE_SCHEMAS)
         return
     if operation["op"] == "rename_group":
         _rename(scenario, operation)
@@ -427,6 +427,8 @@ class ScenarioEditor:
             model["parameters"] = ParameterModel.empty()
         if schema_version in _EXTENSION_SCHEMAS:
             model["target_extensions"] = TargetExtensions.empty()
+        if schema_version == jmeter_layout.LAYOUT_SCHEMA:
+            model["jmeter_layout"] = None
         return model
 
     def validate(self, scenario: JSONValue, capture: Capture, grouping: Grouping) -> None:
@@ -444,7 +446,7 @@ class ScenarioEditor:
             ParameterModel.validate(
                 value["parameters"], capture, grouping,
                 allow_agent_code=version in _EXTENSION_SCHEMAS,
-                allow_native_inputs=version == "1.5",
+                allow_native_inputs=version in _NATIVE_SCHEMAS,
             )
             BindingLocations().validate(
                 _object(value["parameters"]), capture, _array(value["representation_selections"])
@@ -460,6 +462,9 @@ class ScenarioEditor:
             immutable["parameters"] = ParameterModel.empty()
         if version in _EXTENSION_SCHEMAS:
             immutable["target_extensions"] = TargetExtensions.empty()
+        if version == jmeter_layout.LAYOUT_SCHEMA:
+            jmeter_layout.validate_captured_layout(value["jmeter_layout"], capture, grouping)
+            immutable["jmeter_layout"] = None
         _require(_same(immutable, expected))
 
     def apply(self, scenario: dict[str, JSONValue], capture: Capture, grouping: Grouping,

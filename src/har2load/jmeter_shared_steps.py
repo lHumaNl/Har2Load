@@ -68,6 +68,7 @@ class Caller:
     plan: RequestPlan
     wrapped: ET.Element
     debug: ET.Element
+    include_query: bool
 
     def select(self, ids: tuple[str, ...], pos: _Position) -> list[_Pair]:
         # A previous replacement is a ModuleController and cannot be selected twice.
@@ -201,15 +202,24 @@ class _Use:
         requests = {r.id: r for r in caller.plan.requests}
         for i, group in enumerate(groups, 1):
             where = _Position(pos.block, pos.use, i)
-            item.signatures.append(tuple(_signature(requests[key], runtime, where)
-                                         for key in group.exchange_ids))
+            nodes = item.steps[i - 1][1].iter("HTTPSamplerProxy")
+            item.signatures.append(tuple(
+                _signature(requests[key], node, runtime, caller.include_query, where)
+                for key, node in zip(group.exchange_ids, nodes, strict=True)))
         return item
 
 
-def _signature(req: NativeRequest, runtime: _Runtime | None, pos: _Position) -> tuple[object, ...]:
+def _signature(req: NativeRequest, node: ET.Element, runtime: _Runtime | None,
+               include_query: bool, pos: _Position) -> tuple[object, ...]:
+    # A single shared sampler has only one GUI and result label. Do not expose
+    # query text in a caller which hid it, or substitute editable rows for raw data.
     if runtime is not None:
-        return runtime.signature(req, pos)
-    return "static", req.method, req.url, req.headers, req.body
+        visible = include_query and any(isinstance(p, str) and "?" in p
+                                        for p in runtime.requests[req.id].url.parts)
+        return (*runtime.signature(req, pos), visible)
+    named = node.find("elementProp[@guiclass='HTTPArgumentsPanel']") is not None
+    return ("static", req.method, req.url, req.headers, req.body, req.label_path_bindings,
+            req.label_query_bindings, include_query and "?" in req.url, named)
 
 
 def _equivalent(reference: _Use, candidate: _Use, pos: _Position) -> None:

@@ -50,18 +50,21 @@ LoadRunner artifacts. The application has no LLM client and contacts no captured
 - Offline [JMeter composition](#compose-independent-jmeter-use-cases) of supported
   generated use cases (UCs), each with its own single-user debug entry point.
   Optionally reuse explicitly selected common steps without sharing user state.
+- [Transfer one donor Test Fragment](#transfer-one-donor-test-fragment) into the
+  prerequisites of a declared JMeter UC, in the receiving user's cookie session.
 - External [har2load skill](skills/har2load/SKILL.md): agent-first intake, audited CLI
   preparation, read-only review instructions and cautious JMeter UC transfer guidance.
 
-**Not implemented yet:** explicit boundary overrides, filters, expressions,
+**Not implemented yet:** overrides of imported HAR group boundaries, filters, expressions,
 collection variables, regex/native selectors, native component properties/allowlists,
 response-cookie runtime
 extraction, complete verified VuGen projects,
 runnable bundle export/handoff/redaction,
 per-workspace native validation, and replay. Both JMeter and LoadRunner
 remain required for the first complete release. Alpha workspaces are not a stable
-interchange format. Version `0.16.0a1` writes workspace schema `2.0` with scenario
-schema `1.5`. Existing `0.2.0a1` workspaces/scenario `1.1` remain readable and support
+interchange format. Version `0.19.0a1` writes workspace schema `2.1` with scenario
+schema `1.5` by default; declaring a [JMeter business layout](#declared-jmeter-business-layout)
+requires an explicit upgrade to scenario `1.6`. Existing `0.2.0a1` workspaces/scenario `1.1` remain readable and support
 their previous edits; parameters require an explicit `upgrade_parameters` change.
 The previous `0.1.0a1`/workspace `1.0` format is **read-only**. Unknown versions are
 rejected; no workspace is silently migrated.
@@ -136,7 +139,8 @@ unless you already answered. Requesting one JMX is not permission to look for sh
 “No” or no reply means no search and no sharing. If you opt in, the agent shows every
 candidate, explains high-confidence matches and asks about uncertain ones; unanswered
 or rejected steps stay separate. See the [catalog example and plan format](skills/har2load/references/jmeter-composition.md#select-shared-steps).
-For other layouts, the skill provides [external/manual transfer guidance](skills/har2load/references/jmeter-composition.md).
+To reuse a specific TF from a local manual JMX before a business transaction,
+use [donor transfer](#transfer-one-donor-test-fragment), not multi-UC composition.
 Copying Test Fragments alone can omit inputs, cookies, initialization and Module Controller references.
 For this workflow, use one UC per VuGen Solution; current LoadRunner output remains
 a C scaffold, not a complete Solution. Datasets/CSV remain outside the core.
@@ -565,7 +569,133 @@ requests/generation diagnostics uses **default generation options**, not a prior
 flagged run. Review the flagged run's `report.json`; for a truncated flagged `--check`,
 repeat with the same options and `--output NEW_DIRECTORY` to obtain all diagnostics.
 
+### Declared JMeter business layout
+
+Use this when the test should measure a business operation separately from login
+or navigation. It does not change the recorded HTTP order or the LoadRunner tree.
+Start from the original UC description, not from guessed gaps in the HAR.
+Agree on two choices: **which major steps need a metric**, and **which need
+named substeps**. An unmeasured major step remains a Simple Controller (`SC`);
+omitting substeps puts HTTP requests directly in that major step.
+
+In an ordinary revision-pinned changeset, supply these `operations` (replace
+`EX1`…`EX3` with the actual exchange IDs from `summary`):
+
+```json
+[
+  {"op": "upgrade_jmeter_layout"},
+  {"op": "set_jmeter_layout", "layout": {
+    "uc_id": "UC1.3", "name": "CreateBooking", "prerequisites": ["EX1"],
+    "steps": [
+      {"id": "fill", "name": "FillData", "controller": "TC", "exchange_ids": ["EX2"],
+       "substeps": [{"id": "select", "name": "SelectRoom", "exchange_ids": ["EX2"]}]},
+      {"id": "save", "name": "SaveBooking", "controller": "SC", "exchange_ids": ["EX3"],
+       "substeps": []}
+    ]
+  }}
+]
+```
+
+Run `changes validate`, then `changes apply`. Upgrade only once, from `1.5`.
+`inspect --workspace WS --section jmeter-layout --revision REV` returns the
+pinned private declaration (`null` means none); use ordinary `generate
+--workspace WS --revision REV --target jmeter --check` or `--output NEW_DIR`.
+Use `set_jmeter_layout` with `"layout": null` to restore ordinary generation in
+a new revision. Never edit `scenario.json` or a generated JMX to apply a layout.
+
+Prerequisites execute first in the same debug thread and cookie session. The
+Module Controller then calls `TF_UC1.3-CreateBooking`, which contains the outer
+transaction `TC_UC1.3-CreateBooking`. In the example, the transaction
+`TC_UC1.3-CreateBooking_1-FillData` contains `SC_UC1.3-CreateBooking_1.1-SelectRoom`;
+`SC_UC1.3-CreateBooking_2-SaveBooking` has no separate transaction result.
+HTTP results stay visible. Assign **every exchange exactly once** in source
+order across prerequisites and major steps; nested lists, when used, must
+partition the parent's list. Use stable IDs and short English identifier names.
+An empty UI-only step adds no HTTP call and does not measure browser rendering.
+
+In scalar-runtime plans with a declaration, a zero-delay Flow Control Action
+runs iteration initialization via a JSR223 PreProcessor **before prerequisites**,
+without an initializer sample. JSR223 processor labels list exported scalar
+outputs in the order they were declared in the pinned change history, not in
+alphabetical ID order. Updating a declaration keeps its position; removing and
+redeclaring it puts it last. Authored block outputs follow their explicit list
+order. A processor without outputs describes its action. Naming does not
+substitute a native JSON Extractor or
+change error handling. The normal Debug Sampler remains a sample. Without a
+declaration, previous plans retain their ordinary layout and initializer.
+
+### Transfer one donor Test Fragment
+
+Use `jmx transfer` (JMX-07) when a local donor JMX contains a prerequisite you
+want a declared UC to call, for example a reviewed login fragment in place of
+the recorded login. The receiving workspace must already have the approved
+business layout. This derives a **new JMeter artifact**: it does not edit the
+model, import donor Thread Groups, or affect LoadRunner.
+
+```sh
+har2load jmx tree donor.jmx
+har2load jmx inspect donor.jmx --donor-sha256 DONOR_SHA256 --node SAMPLER_NODE_ID
+har2load jmx dependencies donor.jmx --donor-sha256 DONOR_SHA256 --fragment FRAGMENT_ID
+har2load jmx transfer --workspace workspaces/demo --donor donor.jmx --plan transfer-plan.json --check
+har2load jmx transfer --workspace workspaces/demo --donor donor.jmx --plan transfer-plan.json --output workspaces/derived
+```
+
+Follow the [complete transfer-plan example and pin lookup](skills/har2load/references/jmeter-composition.md#transfer-one-donor-test-fragment).
+Select by tree ID, not display name. Resolve dependency blockers before writing a
+plan; scripts, external files and plugins are not transferred. Confirm whether
+to **add** a call or **replace** specific prerequisites so login does not run
+twice. Compare the published file digests with `--check`. Keep the plan and
+output private: literal bindings are not redacted. Neither command executes JMeter.
+
 ### JMeter artifact
+
+Generated HTTP sampler names use `sampler_label_policy: endpoint_v1`: the
+endpoint path without leading slashes, prefixed with the method unless it is GET.
+For example `POST rooms/_roomId_/bookings` uses the declared **exported** name
+of a path binding, including a literal folded into a static request. By default no query,
+scheme, host, port or bound value is included. The label does not rewrite HTTP
+properties or templates; authored code that reads sampler names can observe the
+new label. `/` denotes the root; labels longer
+than 256 characters end with `~` and 12 hex digits derived from the full label.
+Literal path segments may still be sensitive; labels and JTLs are not redacted.
+Multiple requests can intentionally share a metric label. In source maps use
+`locator.request_exchange_id` (the HTTP sampler's `TestPlan.comments`) to
+disambiguate their `component_path`; for additional reset locations, pair paths
+with `additional_request_exchange_ids` in order. Existing bundles are not rewritten.
+
+**Query labels and editable parameters (independent options).** With
+`generate --sampler-label-query`, URL query names/values are decoded once for
+display and declared bindings are shown as `_name_`; POST form fields are not
+part of the label. This is a private display string, not a reversible URL.
+Unbound query values are visible to listeners. Leave the flag off for sensitive
+queries or when aggregating by endpoint.
+
+```sh
+har2load inspect --workspace workspaces/demo --section redirects --revision 1
+har2load generate --workspace workspaces/demo --target jmeter --sampler-label-query \
+  --jmeter-arguments editable --output workspaces/demo-editable
+```
+
+`generate --jmeter-arguments auto|editable|raw` controls the Parameters tab.
+`auto` renders ordinary static GET query or UTF-8 URL-encoded POST form pairs
+as readable rows (with **URL Encode?** checked) when JMeter's spelling is the
+same as the original. `editable` also allows normalization, e.g. `%20` to `+`.
+Use `raw` for signed requests or byte-sensitive integrations. The POST query
+stays in the URL. The bounded renderer preserves pair order, duplicates and
+empty values; unsupported syntax, unsafe literals, other bodies or encodings
+stay raw. Each request's private source-map row gives `argument_representation`,
+including raw fallback reasons. If a table would exhaust the JMX document's
+node budget, that request stays raw (`raw_node_limit`); no field is dropped.
+Scalar-runtime requests still use the existing
+request builder (`runtime_assembled`), not editable static rows.
+
+**Redirects:** `har2load inspect --workspace WS --section redirects` looks for
+later requests matching an HTTP 301/302/303/307/308 target (`Location` and/or
+HAR `redirectURL`), not just the next row. It records source indices and observed
+methods, gaps and ambiguity; never network access, new hops, model bindings or
+permission to move requests. Even a unique URL match is not proof of causality.
+Both native redirect options remain disabled. `/start → background → /finish`
+therefore remains three separate recorded requests in that order.
 
 **Environment hosts.** `generate` and `compose jmeter` default to `--host-layout auto`.
 Within an eligible plan the most frequent hostname is `mainHost`: count requests,
@@ -658,7 +788,7 @@ uniqueness across the whole recording.
 
 ### Compose independent JMeter use cases
 
-Use the `0.16.0a1` CLI with 2–16 **trusted local output directories** from `generate --output`,
+Use the `0.19.0a1` CLI with 2–16 **trusted local output directories** from `generate --output`,
 each containing a generated JMeter plan, its report and completion manifest. For example,
 given two generated UCs and their agreed Test Fragment (TF) labels:
 
@@ -681,11 +811,13 @@ The composer qualifies input keys internally; identical exported names such as
 UC, regenerate it, and compose into a new directory. Do not move the module calls
 into one shared thread and expect the same isolation.
 
-Accepted producers are `0.11.0a1` through `0.16.0a1` (alpha-1 releases); supported profiles are
+Accepted producers are `0.11.0a1` through `0.19.0a1` (alpha-1 releases); supported profiles are
 `static_literals_v1` version 1 and `scalar_runtime_v1` version 5 without extensions.
 The CLI verifies source manifests and file digests. Matching hashes detect changes
 relative to a manifest; they do **not** authenticate its author or make an unknown
-plan safe. Authored/extension plans, edited files, standalone JMX, derived plans and
+plan safe. A bundle with `business_layout_policy: declared_uc_v1` is generated
+for direct use; `compose jmeter` refuses it rather than flatten its hierarchy or
+move login inside the business transaction. Authored/extension plans, edited files, standalone JMX, derived plans and
 unknown profiles are not inputs. Limits: 32 MiB aggregate JMX and 128 MiB total
 source files, including the verified report bytes.
 
@@ -1573,8 +1705,12 @@ silently converted into plausible text. Request/response HTTP semantics and
 future target compatibility are not established by successful import.
 
 Annotations are exact, consecutive labels: `A,A,B,A` produces three groups.
-Empty annotations do not inherit a neighboring label. All timestamps must be
-usable for time ordering; otherwise source order is retained. An unknown prior
+Empty annotations do not inherit a neighboring label. New imports always follow
+`log.entries` array order. A missing or backward start disables inferred idle
+gaps; overlap diagnostics do not reorder the scenario. Old workspaces (1.0/2.0)
+retain their original grouping policy for audit. If that policy gives a
+different order, new JMeter generation requires a fresh import and review of
+any changes; the historical revision is not rewritten. An unknown prior
 interval prevents later inferred idle gaps, conservatively. No requests are
 removed or disabled. No explicit user boundary override exists in this slice.
 
@@ -1637,7 +1773,7 @@ include the development wheels only if needed. In the disconnected environment:
 ```sh
 python -m venv .venv
 # Activate the environment, then:
-python -m pip install --no-index --find-links wheelhouse har2load==0.16.0a1
+python -m pip install --no-index --find-links wheelhouse har2load==0.19.0a1
 # Optional development installation:
 python -m pip install --no-index --find-links wheelhouse -r requirements-dev.txt
 python -m pip install --no-index --no-build-isolation --no-deps -e .

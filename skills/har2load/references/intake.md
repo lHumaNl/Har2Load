@@ -27,10 +27,19 @@ solely because a filename happens to contain "jmeter".
 
 Treat `TF_UC1`, `TF_UC2`, `TF_UC1.1`, `TF_UC1.2` as user-agreed labels, not built-in
 semantics. Ask whether a dotted suffix denotes a variant, a subflow or another
-organizational convention; do not invent a hierarchy. `generate` names fragments
+organizational convention; do not invent a hierarchy. Without an explicit business layout, `generate` names fragments
 per model group. `compose jmeter` takes a generated directory per UC
 and an exact whole-UC fragment label. It does not implement shared sessions or an
 execution schedule. If those are required, discuss a separate manual design.
+
+For “reuse the login from my JMX,” ask for the **local donor file**, intended TF
+and receiving workspace/UC. Return the matching tree node(s) for confirmation
+if a name is ambiguous. Ask whether the donor should replace recorded login
+(which prerequisite exchange IDs?) or run in addition (before which prerequisite,
+or just before business starts?). Confirm the required literal inputs without
+copying credentials into decision notes. Do not assume equal names mean equal
+login behavior. This is [single-TF transfer](jmeter-composition.md#transfer-one-donor-test-fragment),
+not consent to multi-UC sharing, a donor user session, or a live sign-in.
 
 ## Shared-step choice
 

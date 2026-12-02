@@ -123,7 +123,8 @@ def test_unreferenced_header_and_body_maps_point_to_actual_producer() -> None:
     rows = [row for row in build.source_map if row["kind"] == "extractor"]
     assert {row["entity_id"] for row in rows} == {"e1", "unused_header", "unused_body"}
     for row in rows:
-        node = resolve_path(tree, row["locator"]["component_path"])
+        node = resolve_path(tree, row["locator"]["component_path"],
+                            row["locator"]["request_exchange_id"])
         assert node.tag == "JSR223PostProcessor"
         expected = "r2" if row["entity_id"] == "unused_header" else "r1"
         assert config(node)["request"]["id"] == expected

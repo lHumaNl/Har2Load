@@ -3,7 +3,8 @@
 Contents: [Discovery](#locate-the-executable) · [Recipes](#exact-command-recipes) ·
 [Responses](#read-responses-accurately) · [Recovery](#writes-failures-and-resuming)
 
-Baseline: Har2Load **0.16.0a1**, workspace schema 2.0, scenario schema 1.5.
+Baseline: Har2Load **0.19.0a1**, new workspace schema 2.1, default scenario schema 1.5;
+`upgrade_jmeter_layout` explicitly enables 1.6.
 Existing 0.11.0a1/0.12.0a1 workspaces need no migration. The 0.11.0a1 CLI
 cannot compose; 0.12.0a1 can compose but has no `--shared-steps FILE`.
 The skill is external to the Python package; loading it does not install the CLI.
@@ -16,7 +17,7 @@ preparation. If given explicit source-index-to-step assignments for a raw captur
 with `--output NEW.har` to publish a complete annotated copy when authorized.
 The map has `schema_version: "1.0"`, `capture_sha256` (raw bytes), and `steps`,
 each with a `label` and `entries` (zero-based indices in the original HAR array,
-not the sorted summary). Do not overwrite an existing comment or discard entries.
+not a historically timestamp-sorted summary). Do not overwrite an existing comment or discard entries.
 Import the annotated copy into a new workspace; its byte-derived IDs are its own.
 
 To deliver a coloured, decoded Fiddler Classic viewing copy, run
@@ -97,6 +98,16 @@ For a common JMX, use `compose jmeter` with generated directories, **not** a
 workspace or JMX file. See [composition recipes and input limits](jmeter-composition.md#compose-independent-ucs).
 The optional [shared-step plan](jmeter-composition.md#write-and-check-the-plan)
 selects explicit source ranges for composition; the CLI does not discover candidates.
+
+For one local donor TF in an existing declared UC, use `jmx tree DONOR` then
+`jmx dependencies DONOR --donor-sha256 HASH --fragment ID`. Tree continuations
+take `--offset`, `--limit`, `--donor-sha256`; dependency continuations take
+`--offset` with the same donor pin and `--fragment`. Concatenate `json-text`
+fragments from `data.content` before reading the dependency lists. Do not infer
+portability from a tree listing. Use [the pinned transfer plan](jmeter-composition.md#transfer-one-donor-test-fragment)
+with `jmx transfer --workspace WS --donor DONOR --plan FILE` and exactly one of
+`--check` or `--output NEW_DIRECTORY`. Transfer has no `--revision` flag:
+the plan selects the revision. It is not a `generate` or `compose` option.
 
 ## Read responses accurately
 

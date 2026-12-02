@@ -34,6 +34,15 @@ when observed or confirmed; keep unresolved policy in the question column.
 
 ## Handoff
 
+- **Business tree proposal:** [original major step → observed smaller actions →
+  HAR indices, in source order]. Identify the prerequisite prefix separately.
+  Keep the engineer's two choices independent: measured major steps (TC vs SC)
+  and optional named SC substeps. Mark unanswered choices as pending.
+
+- **Redirects, if any:** [source index/status → `Location` / `redirectURL`
+  evidence → later candidate index or gap]. Do not paste token values, infer
+  causality from adjacency, or move intervening requests to group related hops.
+
 - **What could change at load-test time?** [If relevant: prerequisite observed
   during recording → different launch/iteration condition → affected list or
   action → recommended approach and why → decision requested from engineer

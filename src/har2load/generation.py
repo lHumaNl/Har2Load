@@ -56,6 +56,19 @@ def _objects(value: JSONValue) -> list[dict[str, JSONValue]]:
     return cast(list[dict[str, JSONValue]], value)
 
 
+def _variable_label_order(snapshot: WorkspaceSnapshot) -> tuple[str, ...]:
+    """Pinned audit order: updating keeps position; removal and redeclaration starts anew."""
+    ids: dict[str, None] = {}
+    for event in snapshot.history:
+        for operation in _objects(cast(dict[str, JSONValue], event["change"])["operations"]):
+            if operation["op"] == "upsert_variable":
+                record = cast(dict[str, JSONValue], operation["variable"])
+                ids[cast(str, record["id"])] = None
+            elif operation["op"] == "remove_variable":
+                ids.pop(cast(str, operation["id"]))
+    return tuple(ids)
+
+
 def _map_error() -> Har2LoadError:
     return Har2LoadError("GENERATION_MAP_INVALID", "Artifact mapping is inconsistent.", 3)
 
@@ -95,6 +108,7 @@ def _validate_runtime_maps(
 
 def _target(
     name: str, plan: RequestPlan, scenario: dict[str, JSONValue], host_layout: str,
+    include_query: bool, argument_mode: str, har_order: bool,
 ) -> TargetBuild:
     extensions = cast(
         dict[str, JSONValue], scenario.get("target_extensions", TargetExtensions.empty())
@@ -109,16 +123,26 @@ def _target(
         diagnostics.extend(capability_diagnostics(plan.runtime, name))
         diagnostics.extend(source_diagnostics(plan.runtime, name))
         diagnostics.extend(header_diagnostics(plan.runtime, name))
+    if name == "jmeter" and not har_order:
+        diagnostics.append(Diagnostic("JMETER_HAR_ORDER_REQUIRED", "error",
+            "Workspace order differs from HAR order. Import the original HAR into a fresh "
+            "workspace and review changes before JMeter generation.", target=name))
     prepared = replace(plan, diagnostics=tuple(diagnostics))
     if name != "jmeter":
         return LoadRunnerGenerator().generate(prepared)
+    prepared = replace(prepared, jmeter_layout=cast(dict[str, JSONValue] | None,
+                                                     scenario.get("jmeter_layout")))
     enabled = host_layout != "literal"
-    built = JMeterGenerator(host_defaults=enabled).generate(prepared)
+    def render(defaults: bool) -> TargetBuild:
+        return JMeterGenerator(host_defaults=defaults, include_query=include_query,
+                               argument_mode=argument_mode).generate(prepared)
+
+    built = render(enabled)
     refusal = next((d.code for d in built.diagnostics
                     if d.code.startswith("JMETER_HOST_DEFAULTS_")), None)
     if not built.files and host_layout == "auto" and refusal:
         enabled = False
-        built = JMeterGenerator(host_defaults=False).generate(prepared)
+        built = render(False)
     return replace(built, metadata={**built.metadata, "host_layout_requested": host_layout,
                                     "host_layout_fallback": refusal if not enabled else None,
                                     "host_layout": ("defaults" if enabled else "literal")
@@ -128,12 +152,13 @@ def _target(
 def _mappings(builds: tuple[TargetBuild, ...]) -> list[JSONValue]:
     rows: list[JSONValue] = []
     for build in builds:
+        digests = {path: _hash(data) for path, data in build.files.items()}
         for source in build.source_map:
             path = cast(str, source["artifact"])
             if path not in build.files or not _valid_locator({**source, "target": build.target}):
                 raise _map_error()
             rows.append({**source, "target": build.target, "status": "generated",
-                         "artifact_sha256": _hash(build.files[path])})
+                         "artifact_sha256": digests[path]})
     return rows
 
 
@@ -282,11 +307,15 @@ class GenerationBuilder:
         self, snapshot: WorkspaceSnapshot, capture: Capture, grouping: Grouping,
         base_report: ReportArtifact, targets: tuple[str, ...],
         initial_cookies: tuple[str, ...] = (), *, host_layout: str = "auto",
+        include_query: bool = False, argument_mode: str = "auto",
     ) -> GenerationArtifact:
         if (not targets or len(set(targets)) != len(targets)
                 or any(t not in TARGETS for t in targets)):
             raise Har2LoadError("GENERATION_TARGET_INVALID", "Invalid target selection.", 2)
         selected = tuple(target for target in TARGETS if target in targets)
+        if (type(include_query) is not bool or argument_mode not in ("auto", "editable", "raw")
+                or "jmeter" not in selected and (include_query or argument_mode != "auto")):
+            raise Har2LoadError("JMETER_OPTIONS_INVALID", "Invalid JMeter generation options.", 2)
         if host_layout not in ("auto", "defaults", "literal") or (
             "jmeter" not in selected and host_layout != "auto"
         ):
@@ -294,10 +323,14 @@ class GenerationBuilder:
         plan = GenerationPlanner().build(capture, grouping, snapshot.scenario)
         plan = replace(plan, initial_cookies=plan_initial_cookies(capture, initial_cookies))
         runtime = plan.runtime is not None
+        if runtime and "jmeter" in selected and snapshot.scenario.get("jmeter_layout") is not None:
+            plan = replace(plan, jmeter_variable_order=_variable_label_order(snapshot))
         authored = bool(plan.runtime and (plan.runtime.blocks or plan.runtime.helpers))
         profile = (EXTENSION_RUNTIME_PROFILE if authored else RUNTIME_PROFILE if runtime
                    else GENERATION_PROFILE)
-        builds = tuple(_target(target, plan, snapshot.scenario, host_layout) for target in selected)
+        har_order = grouping.ordered_exchange_ids == tuple(ex.id for ex in capture.exchanges)
+        builds = tuple(_target(target, plan, snapshot.scenario, host_layout, include_query,
+                               argument_mode, har_order) for target in selected)
         files = {path: data for build in builds for path, data in build.files.items()}
         if any(not path.startswith(build.target + "/")
                or (path not in _FILES and _INPUT_TABLE.fullmatch(path) is None)
@@ -398,6 +431,12 @@ class GenerationPublisher:
     """Never overwrite: reserve private directory, publish completion manifest last."""
 
     def publish(self, artifact: GenerationArtifact, destination: Path) -> None:
+        self.publish_files(artifact.files, artifact.manifest, destination)
+
+    @staticmethod
+    def publish_files(files: dict[str, bytes], manifest: dict[str, JSONValue],
+                      destination: Path) -> None:
+        """Publish internal, generator-owned paths; never use caller-supplied filenames."""
         try:
             destination.mkdir(mode=0o700)
         except FileExistsError:
@@ -408,13 +447,13 @@ class GenerationPublisher:
                 "GENERATION_WRITE_FAILED", "Cannot create output directory.", 5
             ) from None
         try:
-            for name, data in sorted(artifact.files.items()):
+            for name, data in sorted(files.items()):
                 path = destination.joinpath(*PurePosixPath(name).parts)
                 if path.parent != destination:
                     path.parent.mkdir(mode=0o700, exist_ok=True)
                 ReportPublisher.write_file(path, data)
             ReportPublisher.write_file(
-                destination / "manifest.json", canonical_bytes(artifact.manifest)
+                destination / "manifest.json", canonical_bytes(manifest)
             )
         except OSError:
             raise Har2LoadError("GENERATION_WRITE_FAILED",

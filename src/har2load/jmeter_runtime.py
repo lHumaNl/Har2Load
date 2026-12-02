@@ -228,31 +228,32 @@ def source_maps(plan: RuntimePlan, locations: dict[tuple[str, str], list[str]],
             event, exchange)
         if key not in locations:
             raise RuntimeRejected("JMETER_RUNTIME_PLAN_INVALID")
+        additional = _reset_keys(plan, kind, identifier, locations)
         rows.append({"kind": kind, "entity_id": identifier, "target": "jmeter",
                       "artifact": artifact, "locator": {
                           "component_path": cast(list[JSONValue], locations[key]),
+                          **({"request_exchange_id": key[1]} if key[1] else {}),
                           "element_type": ("JSR223Sampler" if key[0] == "iteration_start" else
                                            "JSR223PreProcessor" if key[0] == "before_request"
                                            else "JSR223PostProcessor"),
                          "script_action": kind, "event": event, "declaration_id": identifier,
-                         "additional_component_paths": _reset_paths(plan, kind, identifier,
-                                                                    locations)}})
+                         "additional_component_paths": [cast(JSONValue, locations[k])
+                                                        for k in additional],
+                         "additional_request_exchange_ids": [k[1] for k in additional]}})
     return rows
 
 
-def _reset_paths(plan: RuntimePlan, kind: str, identifier: str,
-                 locations: dict[tuple[str, str], list[str]]) -> list[JSONValue]:
+def _reset_keys(plan: RuntimePlan, kind: str, identifier: str,
+                locations: dict[tuple[str, str], list[str]]) -> list[tuple[str, str]]:
     if kind != "reset":
         return []
     variable = next(v for v in plan.variables if v["id"] == identifier)
     initializer = cast(dict[str, JSONValue], variable["initialize"])
     source = cast(dict[str, JSONValue], variable["source"])
     if variable["scope"] == "request":
-        return [cast(list[JSONValue], path) for (event, _), path in locations.items()
-                if event == "before_request"]
+        return [key for key in locations if key[0] == "before_request"]
     if source["kind"] == "extracted":
-        key = ("before_request", cast(str, initializer["exchange_id"]))
-        return [cast(list[JSONValue], locations[key])]
+        return [("before_request", cast(str, initializer["exchange_id"]))]
     return []
 
 

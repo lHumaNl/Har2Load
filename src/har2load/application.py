@@ -83,7 +83,7 @@ class Application:
         threshold = timing_number(snapshot.scenario.get("step_gap_seconds"))
         if threshold is None or threshold < 0:
             raise Har2LoadError("SCENARIO_INVALID", "Invalid initial scenario settings.", 3)
-        grouping = self.grouper.group(capture, float(threshold))
+        grouping = self.grouper.group(capture, float(threshold), policy=snapshot.grouping_policy)
         legacy = snapshot.workspace_schema_version == "1.0"
         if legacy != (snapshot.scenario.get("schema_version") == "1.0"):
             raise Har2LoadError("SCENARIO_INVALID", "Scenario and workspace versions differ.", 3)
@@ -194,12 +194,19 @@ class Application:
             "validation-diagnostics", "analysis", "candidates", "analysis-diagnostics",
             "target-extensions", "code-blocks", "helpers", "extension-plan",
             "materialized-requests", "generation-diagnostics", "runtime-plan", "host-plan",
-            "correlation-rules",
+            "correlation-rules", "redirects", "jmeter-layout",
         ):
             if exchange_id is not None:
                 raise Har2LoadError("VIEW_ARGUMENT_CONFLICT", "This section is workspace-scoped.")
             if section == "groups":
                 value = snapshot.scenario["groups"]
+            elif section == "jmeter-layout":
+                value = snapshot.scenario.get("jmeter_layout")
+                metadata = {"contains_sensitive_data": True, "redaction": "off"}
+            elif section == "redirects":
+                from har2load.redirects import redirect_inventory
+                value = redirect_inventory(capture)
+                metadata = {"contains_sensitive_data": True, "redaction": "off"}
             elif section == "correlation-rules":
                 assert correlation_rules is not None
                 evidence = _rule_evidence(capture, grouping, snapshot.scenario, correlation_rules,
@@ -680,10 +687,12 @@ class Application:
         self, workspace: Path, *, output: Path | None = None, revision: int | None = None,
         targets: tuple[str, ...] = ("jmeter", "loadrunner"),
         initial_cookies: tuple[str, ...] = (), host_layout: str = "auto",
+        include_query: bool = False, argument_mode: str = "auto",
     ) -> dict[str, JSONValue]:
         snapshot, capture, grouping = self._load(workspace, revision)
         artifact = self._generation_artifact(
             workspace, snapshot, capture, grouping, targets, initial_cookies, host_layout,
+            include_query, argument_mode,
         )
         if output is not None:
             GenerationPublisher().publish(artifact, output)
@@ -697,7 +706,7 @@ class Application:
         )
         if len(artifact.diagnostics) > 10:
             data = cast(dict[str, JSONValue], result["data"])
-            if initial_cookies or host_layout != "auto":
+            if initial_cookies or host_layout != "auto" or include_query or argument_mode != "auto":
                 # inspect recomputes default options, not this flag-specific artifact set.
                 data["diagnostics_continuation"] = None
                 data["diagnostics_complete_in"] = (
@@ -712,13 +721,14 @@ class Application:
         self, workspace: Path, snapshot: WorkspaceSnapshot, capture: Capture, grouping: Grouping,
         targets: tuple[str, ...],
         initial_cookies: tuple[str, ...] = (), host_layout: str = "auto",
+        include_query: bool = False, argument_mode: str = "auto",
     ) -> GenerationArtifact:
         baseline = (self._load(workspace, snapshot.scenario_revision - 1)[0]
                     if snapshot.scenario_revision > 1 else None)
         return GenerationBuilder().build(
             snapshot, capture, grouping,
             self._report_artifact(snapshot, capture, grouping, baseline), targets, initial_cookies,
-            host_layout=host_layout,
+            host_layout=host_layout, include_query=include_query, argument_mode=argument_mode,
         )
 
 

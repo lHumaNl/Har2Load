@@ -168,6 +168,13 @@ class _Request:
         return {cast(int, _object(binding["location"])["index"]): _scalar(self.value(binding))
                 for binding in self.bindings_for(area)}
 
+    def label_bindings(self, area: str) -> tuple[tuple[int, str], ...]:
+        return tuple(sorted(
+            (cast(int, _object(b["location"])["index"]),
+             cast(str, self.variables[cast(str, b["variable_id"])]["name"]))
+            for b in self.bindings_for(area)
+        ))
+
     def url(self) -> str:
         raw = _text(self.request.get("url"))
         selection = self.views.selection(self.exchange.id, "/request/queryString")
@@ -376,7 +383,9 @@ class _Request:
             _decision(self.decisions, {"kind": "literal_binding_materialized",
                 "binding_id": item["id"], "variable_id": item["variable_id"],
                 "exchange_id": self.exchange.id, "location": item["location"]})
-        return NativeRequest(self.exchange.id, group_id, method, url, headers, body, kind)
+        return NativeRequest(self.exchange.id, group_id, method, url, headers, body, kind,
+                             label_path_bindings=self.label_bindings("request_path"),
+                             label_query_bindings=self.label_bindings("request_query"))
 
 
 class RequestMaterializer:

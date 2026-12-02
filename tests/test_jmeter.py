@@ -146,7 +146,10 @@ def test_url_headers_and_sampler_policy_are_explicit() -> None:
     request = replace(plan().requests[0], url="https://example.invalid:8443/a%2Fb?q=+%2F",
                       headers=(("X-Repeat", "one"), ("x-repeat", "two")))
     root = tree(JMeterGenerator().generate(plan(request)))
-    assert prop(root, "HTTPSampler.path") == "/a%2Fb?q=+%2F"
+    assert prop(root, "HTTPSampler.path") == "/a%2Fb"
+    assert prop(root, "Argument.name") == "q"
+    assert prop(root, "Argument.value") == " /"
+    assert prop(root, "HTTPArgument.always_encode") == "true"
     assert prop(root, "HTTPSampler.domain") == "example.invalid"
     assert prop(root, "HTTPSampler.port") == "8443"
     assert prop(root, "HTTPSampler.protocol") == "https"
@@ -273,7 +276,8 @@ def test_absent_and_empty_body_have_distinct_argument_representation(body: bytes
     ("http://[2001:db8::1]:8080/%2F?a=+&b=%26", "/%2F?a=+&b=%26", "[2001:db8::1]"),
 ])
 def test_query_separator_and_ipv6_are_not_decoded(url: str, path: str, host: str) -> None:
-    root = tree(JMeterGenerator().generate(plan(replace(plan().requests[0], url=url))))
+    root = tree(JMeterGenerator(argument_mode="raw").generate(
+        plan(replace(plan().requests[0], url=url))))
     assert prop(root, "HTTPSampler.path") == path
     assert prop(root, "HTTPSampler.domain") == host
 

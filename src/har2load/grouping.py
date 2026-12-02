@@ -6,8 +6,17 @@ a completely known prior interval prefix, including earlier annotated groups.
 
 from dataclasses import dataclass, field
 from decimal import Decimal
+from itertools import pairwise
 
-from har2load.domain import Capture, Diagnostic, Exchange, Grouping, Har2LoadError, StepGroup
+from har2load.domain import (
+    Capture,
+    Diagnostic,
+    Exchange,
+    Grouping,
+    GroupingPolicy,
+    Har2LoadError,
+    StepGroup,
+)
 from har2load.precision import exact_sum, timing_number
 
 
@@ -144,18 +153,39 @@ def _build_groups(
     return tuple(group.freeze(ordinal) for ordinal, group in enumerate(groups, start=1))
 
 
+def _order(
+    entries: list[_TimedExchange], policy: GroupingPolicy,
+) -> tuple[bool, list[Diagnostic]]:
+    known = all(entry.start is not None for entry in entries)
+    if policy == GroupingPolicy.LEGACY_TIMESTAMP:
+        entries.sort(key=lambda e: (e.start if known and e.start is not None else 0,
+                                    e.exchange.index))
+        return known, []
+    if policy != GroupingPolicy.HAR_INDEX:
+        raise Har2LoadError("GROUPING_POLICY_UNSUPPORTED", "Unsupported grouping policy.", 3)
+    entries.sort(key=lambda e: e.exchange.index)
+    regressions = [
+        _diagnostic(current, "grouping_start_regression",
+                    "Start time precedes the previous entry; idle gaps are not inferred.")
+        for previous, current in pairwise(entries)
+        if (previous.start is not None and current.start is not None
+            and current.start < previous.start)
+    ]
+    return known and not regressions, regressions
+
+
 class StepGrouper:
     """Group capture exchanges without filtering or inferring business semantics."""
 
-    def group(self, capture: Capture, step_gap_seconds: float = 5.0) -> Grouping:
+    def group(
+        self, capture: Capture, step_gap_seconds: float = 5.0, *,
+        policy: GroupingPolicy = GroupingPolicy.HAR_INDEX,
+    ) -> Grouping:
         threshold = _threshold(step_gap_seconds)
         entries = [_timed(exchange) for exchange in capture.exchanges]
-        trustworthy_order = all(entry.start is not None for entry in entries)
-        entries.sort(key=lambda entry: (
-            entry.start if trustworthy_order and entry.start is not None else 0,
-            entry.exchange.index,
-        ))
-        diagnostics = _timing_diagnostics(entries) + _overlap_diagnostics(entries)
+        trustworthy_order, diagnostics = _order(entries, policy)
+        diagnostics.extend(_timing_diagnostics(entries))
+        diagnostics.extend(_overlap_diagnostics(entries))
         return Grouping(
             groups=_build_groups(entries, threshold, trustworthy_order),
             ordered_exchange_ids=tuple(entry.exchange.id for entry in entries),

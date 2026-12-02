@@ -30,9 +30,10 @@ def enabled(plan: RuntimePlan) -> bool:
 
 
 def _row(kind: str, identifier: str, path: list[str], element: str,
-         artifact: str) -> dict[str, JSONValue]:
+         artifact: str, exchange_id: str | None = None) -> dict[str, JSONValue]:
     return {"kind": kind, "entity_id": identifier, "target": "jmeter", "artifact": artifact,
             "locator": {"component_path": cast(list[JSONValue], path), "element_type": element,
+                        **({"request_exchange_id": exchange_id} if exchange_id else {}),
                         "script_action": kind, "declaration_id": identifier}}
 
 
@@ -48,10 +49,11 @@ def source_maps(plan: RuntimePlan, locations: dict[tuple[str, str], list[str]],
         element = ("JSR223PreProcessor" if placement["event"] == "before_request"
                    else "JSR223PostProcessor")
         identifier = cast(str, block["id"])
-        rows.extend(_row(kind, identifier, path, element, artifact)
+        rows.extend(_row(kind, identifier, path, element, artifact, placement["exchange_id"])
                     for kind in ("code_block", "reset_outputs"))
         for helper_id in cast(list[str], block["helper_calls"]):
-            rows.append({**_row("helper_call", identifier, path, element, artifact),
+            rows.append({**_row("helper_call", identifier, path, element, artifact,
+                                placement["exchange_id"]),
                          "helper_id": helper_id, "call_evidence": "declared_not_observed"})
     return rows
 

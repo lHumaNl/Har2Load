@@ -4,13 +4,16 @@ import hashlib
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
-from har2load import __version__
+from har2load import __version__, parameters
 from har2load.domain import Har2LoadError, JSONValue
 from har2load.generation_types import MAX_GENERATED_BYTES
 from har2load.jmeter import ARTIFACT
-from har2load.jmeter_composition import compose_jmx
+from har2load.jmeter_composition import PathBindings, SamplerPolicy, compose_jmx
+from har2load.jmeter_layout import LAYOUT_SCHEMA, validate_layout
 from har2load.presentation import envelope
+from har2load.private_output import inside_input
 from har2load.reporting import ReportPublisher
 from har2load.serialization import canonical_bytes, metadata_object
 from har2load.shared_steps import TF_LABEL, read_shared_plan
@@ -26,6 +29,12 @@ _INPUT_TABLE = re.compile(r"loadrunner/data/input_[0-9a-f]{64}\.dat")
 _PROFILES = {"static_literals_v1": ("generated_static_artifacts", "1", "1.3"),
              "scalar_runtime_v1": ("generated_runtime_artifacts", "5", "1.7")}
 _POLICY = "independent_debug_thread_groups_v1"
+_LITERAL_ONLY_PRODUCERS = ("0.11.0a1", "0.12.0a1", "0.13.0a1")
+_LEGACY_LABEL_PRODUCERS = (*_LITERAL_ONLY_PRODUCERS, "0.14.0a1", "0.15.0a1")
+_PRE_ARGUMENT_PRODUCER = "0.16.0a1"  # Published legacy labels or local endpoint_v1, both raw.
+_BUSINESS_PRODUCERS = ("0.18.0a1", "0.19.0a1")
+_ARGUMENT_PRODUCERS = ("0.17.0a1", *_BUSINESS_PRODUCERS)
+_BUSINESS_POLICY = "business_layout_policy"
 
 
 def _bad() -> Har2LoadError:
@@ -82,6 +91,29 @@ class _Budget:
 class _Source:
     jmx: bytes
     provenance: dict[str, JSONValue]
+    policy: SamplerPolicy
+    path_bindings: PathBindings | None
+    query_bindings: PathBindings | None
+
+
+def _report_bindings(report: dict[str, JSONValue], area: str) -> PathBindings:
+    """Derive static display declarations independently of the bundled JMX."""
+    model = _obj(report.get("parameters"))
+    rows: dict[str, list[tuple[int, str]]] = {}
+    try:
+        variables = parameters._records(model, "variables")
+        names = {cast(str, v["id"]): cast(str, v["name"]) for v in variables}
+        if len(variables) != len(names) or len(variables) != len(set(names.values())):
+            raise _bad()
+        for binding in parameters._records(model, "bindings"):
+            loc = _obj(binding["location"])
+            if loc["area"] == area:
+                name = names[cast(str, binding["variable_id"])]
+                rows.setdefault(cast(str, binding["exchange_id"]), []).append(
+                    (cast(int, loc["index"]), name))
+    except (Har2LoadError, KeyError, TypeError, ValueError):
+        raise _bad() from None
+    return {exchange: tuple(sorted(pairs)) for exchange, pairs in rows.items()}
 
 
 def _metadata(data: bytes) -> dict[str, JSONValue]:
@@ -89,6 +121,22 @@ def _metadata(data: bytes) -> dict[str, JSONValue]:
         return metadata_object(data)
     except Har2LoadError:
         raise _bad() from None
+
+
+def _sampler_policy(target: dict[str, JSONValue], producer: JSONValue) -> SamplerPolicy:
+    legacy = "sampler_label_policy" not in target
+    labels = target.get("sampler_label_policy")
+    if not legacy and labels not in ("endpoint_v1", "endpoint_query_v1"):
+        raise _bad()
+    modern = producer in _ARGUMENT_PRODUCERS
+    if (("jmeter_argument_mode" in target) != modern or modern and legacy
+            or not legacy and producer in _LEGACY_LABEL_PRODUCERS
+            or not modern and labels == "endpoint_query_v1"):
+        raise _bad()
+    mode = target.get("jmeter_argument_mode", "raw")
+    if mode not in ("auto", "editable", "raw"):
+        raise _bad()
+    return SamplerPolicy(legacy, labels == "endpoint_query_v1", cast(str, mode))
 
 
 def _verify_targets(manifest: dict[str, JSONValue], report: dict[str, JSONValue],
@@ -108,6 +156,8 @@ def _verify_targets(manifest: dict[str, JSONValue], report: dict[str, JSONValue]
                 raise _bad()
             continue
         target = _obj(targets[name])
+        if "jmeter_layout" in target or (name != "jmeter" and _BUSINESS_POLICY in target):
+            raise _bad()
         paths = sorted(p for p in native if p.startswith(name + "/"))
         if (target != recorded[name] or target.get("status") not in ("generated", "blocked")
                 or target.get("files") != paths
@@ -118,16 +168,77 @@ def _verify_targets(manifest: dict[str, JSONValue], report: dict[str, JSONValue]
         raise _bad()
 
 
-def _source(label: str, root: Path, budget: _Budget) -> _Source:
+def _check_layout_locations(manifest: dict[str, JSONValue], report: dict[str, JSONValue]) -> None:
+    # Check metadata envelopes, not arbitrary private data.
+    forbidden = ("jmeter_layout", _BUSINESS_POLICY)
+    if _BUSINESS_POLICY in report or any(
+        isinstance(section, dict) and any(key in section for key in forbidden)
+        for section in (manifest, report.get("generation"), report.get("scenario"))
+    ):
+        raise _bad()
+
+
+def _validate_layout_history(report: dict[str, JSONValue], history: dict[str, JSONValue]) -> None:
+    if history.keys() != {"before", "after", "changed"}:
+        raise _bad()
+    before, after = history["before"], history["after"]
+    if (history["changed"] is not (before != after)
+            or ("jmeter_layout" in report) != (after is not None)
+            or report.get("jmeter_layout") != after):
+        raise _bad()
+    ids = _obj(report.get("scenario")).get("ordered_exchange_ids")
+    if not isinstance(ids, list) or not all(isinstance(item, str) for item in ids):
+        raise _bad()
+    try:
+        # All revisions use the same immutable exchanges, including the cleared before-image.
+        for declaration in (before, after):
+            if declaration is not None:
+                validate_layout(declaration, cast(list[str], ids))
+    except Har2LoadError:
+        raise _bad() from None
+
+
+def _require_ordinary_layout(target: dict[str, JSONValue], report: dict[str, JSONValue]) -> None:
+    diff = report.get("diff")
+    marked = _BUSINESS_POLICY in target
+    has_history = isinstance(diff, dict) and "jmeter_layout" in diff
+    if report.get("scenario_schema_version") != LAYOUT_SCHEMA:
+        if marked or has_history or "jmeter_layout" in report:
+            raise _bad()
+        return  # Historical schemas never published a layout diff.
+    if report["producer_version"] not in _BUSINESS_PRODUCERS or not has_history:
+        raise _bad()
+    _validate_layout_history(report, _obj(_obj(diff)["jmeter_layout"]))
+    if marked != ("jmeter_layout" in report):
+        raise _bad()
+    if not marked:
+        return
+    if target[_BUSINESS_POLICY] != "declared_uc_v1":
+        raise _bad()
+    raise Har2LoadError("COMPOSE_BUSINESS_LAYOUT_UNSUPPORTED",
+                        "Cannot compose declared UC layouts. Use the source bundle.", 3)
+
+
+def _profile_contract(profile: JSONValue, manifest: dict[str, JSONValue]) -> tuple[str, str, str]:
+    if isinstance(profile, str) and profile in _PROFILES:
+        return _PROFILES[profile]
+    targets = manifest.get("targets")
+    if profile == "authored_scalar_runtime_v1" and isinstance(targets, dict):
+        target = targets.get("jmeter")
+        if isinstance(target, dict) and _BUSINESS_POLICY in target:
+            # Inspect only to diagnose the explicit layout. Never compose authored artifacts.
+            return "generated_runtime_artifacts", "4", "1.7"
+    raise Har2LoadError("COMPOSE_PROFILE_UNSUPPORTED",
+                        "Expected generated static or bounded scalar JMeter artifacts.", 3)
+
+
+def _source(label: str, root: Path, budget: _Budget, *, sharing: bool) -> _Source:
     if root.is_symlink() or root.is_junction() or not root.is_dir():
         raise _bad()
     raw_manifest = budget.read(root, "manifest.json", 1024 * 1024)
     manifest = _metadata(raw_manifest)
     profile = manifest.get("profile")
-    if not isinstance(profile, str) or profile not in _PROFILES:
-        raise Har2LoadError("COMPOSE_PROFILE_UNSUPPORTED",
-                            "Expected generated static or bounded scalar JMeter artifacts.", 3)
-    kind, version, schema = _PROFILES[profile]
+    kind, version, schema = _profile_contract(profile, manifest)
     files = _obj(manifest.get("files"))
     capture = _digest(manifest.get("capture_sha256"))
     revision = manifest.get("scenario_revision")
@@ -156,10 +267,11 @@ def _source(label: str, root: Path, budget: _Budget) -> _Source:
     generation = _obj(report.get("generation"))
     native = {k: v for k, v in files.items() if k not in ("report.json", "report.md")}
     _verify_targets(manifest, report, generation.get("requested_targets"), native)
+    _check_layout_locations(manifest, report)
     if (files["report.json"] != manifest.get("report_sha256")
             or report.get("report_schema_version") != schema
             or report.get("producer_version") not in (
-                "0.11.0a1", "0.12.0a1", "0.13.0a1", "0.14.0a1", "0.15.0a1", __version__)
+                *_LEGACY_LABEL_PRODUCERS, _PRE_ARGUMENT_PRODUCER, *_ARGUMENT_PRODUCERS)
             or report["producer_version"] != generation.get("producer_version")
             or generation.get("profile") != profile or generation.get("profile_version") != version
             or generation.get("native_artifact_digests") != native
@@ -167,10 +279,16 @@ def _source(label: str, root: Path, budget: _Budget) -> _Source:
             or any(manifest[k] != report.get(k) for k in (
                 "workspace_id", "scenario_revision", "model_sha256", "capture_sha256"))):
         raise _bad()
-    modern = report["producer_version"] in ("0.14.0a1", "0.15.0a1", __version__)
+    _require_ordinary_layout(target, report)
+    policy = _sampler_policy(target, report["producer_version"])
+    modern = report["producer_version"] not in _LITERAL_ONLY_PRODUCERS
     if (modern and target.get("host_layout") not in ("defaults", "literal")
             or not modern and "host_layout" in target):
         raise _bad()
+    static = profile == "static_literals_v1"
+    bindings = (_report_bindings(report, "request_path")
+                if static and (sharing or not policy.legacy) else None)
+    query = _report_bindings(report, "request_query") if static and policy.include_query else None
     return _Source(retained[ARTIFACT], {
         "label": label, "workspace_id": manifest["workspace_id"], "scenario_revision": revision,
         "model_sha256": model, "capture_sha256": capture, "report_sha256": files["report.json"],
@@ -180,7 +298,7 @@ def _source(label: str, root: Path, budget: _Budget) -> _Source:
         "source_jmeter_status": target["status"],
         "source_host_layout": target.get("host_layout", "literal"),
         "recorded_extraction_status": _obj(report.get("statuses")).get("captured_extraction"),
-    })
+    }, policy, bindings, query)
 
 
 def _publish(destination: Path, files: dict[str, bytes], manifest: bytes) -> None:
@@ -216,10 +334,7 @@ def compose_jmeter(sources: list[tuple[str, Path]], output: Path | None, *,
         raise Har2LoadError("COMPOSE_LABEL_INVALID", "Expected distinct safe TF_ labels.", 2)
     if output is not None:
         try:
-            dest = output.resolve()
-            ancestors = [p for p in (dest, *dest.parents) if p.exists()]
-            if any(path.exists() and (dest.is_relative_to(path.resolve()) or
-                    any(p.samefile(path) for p in ancestors)) for _, path in sources):
+            if inside_input(output, (path for _, path in sources)):
                 raise Har2LoadError("COMPOSE_OUTPUT_IN_SOURCE",
                                     "Output must be outside all inputs.", 3)
         except (OSError, RuntimeError):
@@ -228,7 +343,7 @@ def compose_jmeter(sources: list[tuple[str, Path]], output: Path | None, *,
     verified = []
     for index, (label, path) in enumerate(sources, 1):
         try:
-            verified.append(_source(label, path, budget))
+            verified.append(_source(label, path, budget, sharing=shared_steps is not None))
         except Har2LoadError as error:
             raise Har2LoadError(error.code, f"UC input #{index}: {error}", 3) from None
     inputs = [(label, uc.jmx) for label, uc in zip(labels, verified, strict=True)]
@@ -241,16 +356,24 @@ def compose_jmeter(sources: list[tuple[str, Path]], output: Path | None, *,
     fallback = None
     layouts = tuple(u.provenance["source_host_layout"] == "defaults" for u in verified)
     scalars = tuple(u.provenance["profile"] == "scalar_runtime_v1" for u in verified)
+    policies = tuple(u.policy for u in verified)
+    bindings = tuple(u.path_bindings for u in verified)
+    query = tuple(u.query_bindings for u in verified)
     blocks = sharing.blocks if sharing else ()
+
+    def render(defaults: bool) -> bytes:
+        return compose_jmx(inputs, shared_steps=blocks, host_defaults=defaults,
+                           source_layouts=layouts, source_scalars=scalars,
+                           source_policies=policies, source_path_bindings=bindings,
+                           source_query_bindings=query)
+
     try:
-        jmx = compose_jmx(inputs, shared_steps=blocks, host_defaults=enabled,
-                          source_layouts=layouts, source_scalars=scalars)
+        jmx = render(enabled)
     except Har2LoadError as error:
         if host_layout != "auto" or not error.code.startswith("COMPOSE_HOST_DEFAULTS_"):
             raise
         enabled, fallback = False, error.code
-        jmx = compose_jmx(inputs, shared_steps=blocks, host_defaults=False,
-                          source_layouts=layouts, source_scalars=scalars)
+        jmx = render(False)
     report: dict[str, JSONValue] = {
         "schema_version": "1.0", "producer_version": __version__, "policy": _POLICY,
         "sources": [uc.provenance for uc in verified], "jmx_sha256": _hash(jmx),

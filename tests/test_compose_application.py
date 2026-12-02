@@ -5,12 +5,16 @@ import json
 import os
 import shlex
 import subprocess
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
 
 from har2load.application import Application
 from har2load.cli import main
+from har2load.jmeter import ARTIFACT, JMeterGenerator
+from tests.test_parameter_application import changes, setup
+from tests.test_parameters import binding, variable
 
 
 def digest(raw):
@@ -21,12 +25,12 @@ def hashes(root):
     return {p.relative_to(root): digest(p.read_bytes()) for p in root.rglob("*") if p.is_file()}
 
 
-def make_bundle(root, name, target="jmeter"):
+def make_bundle(root, name, target="jmeter", *, query=""):
     app = Application()
     source, ws, bundle = (root / (name + suffix) for suffix in (".har", "-ws", "-gen"))
     source.write_text(json.dumps({"log": {"entries": [{
-        "request": {"method": "GET", "url": "https://synthetic.invalid/PRIVATE_" + name},
-        "response": {"status": 200}}]}}))
+        "request": {"method": "GET", "url": "https://synthetic.invalid/PRIVATE_" + name + query},
+        "response": {"status": 200, "content": {"mimeType": "text/plain", "text": "ok"}}}]}}))
     app.import_capture(source, ws)
     targets = ("jmeter", "loadrunner") if target == "both" else (target,)
     assert app.generate(ws, output=bundle, targets=targets)["status"] != "error"
@@ -40,6 +44,267 @@ def invoke(capsys, a, b, *options, code=0, labels=("TF_UC1", "TF_UC1.1")):
     assert "PRIVATE_" not in public and str(a) not in public
     assert actual == code, public
     return json.loads(public)
+
+
+def force_policy(patch: pytest.MonkeyPatch, **options: object) -> None:
+    patch.setattr("har2load.generation.JMeterGenerator",
+                  lambda **kw: JMeterGenerator(**(kw | options)))
+
+
+def legacy_bundle(root: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    with monkeypatch.context() as patch:
+        force_policy(patch, legacy_sampler_labels=True, argument_mode="raw")
+        return old_producer(make_bundle(root, "legacy"))
+
+
+def old_producer(bundle: Path) -> Path:
+    manifest = json.loads((bundle / "manifest.json").read_bytes())
+    report = json.loads((bundle / "report.json").read_bytes())
+    report["producer_version"] = report["generation"]["producer_version"] = "0.16.0a1"
+    repin(bundle, manifest, report)
+    return bundle
+
+
+def change_label_policy(bundle: Path, policy: object, *, remove: bool = False) -> None:
+    manifest_path, report_path = bundle / "manifest.json", bundle / "report.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    report = json.loads(report_path.read_bytes())
+    for metadata in (manifest, report):
+        target = metadata["targets"]["jmeter"]
+        if remove:
+            target.pop("sampler_label_policy")
+            target.pop("jmeter_argument_mode", None)
+        else:
+            target["sampler_label_policy"] = policy
+    repin(bundle, manifest, report)
+
+
+def repin(bundle: Path, manifest: dict, report: dict) -> None:
+    report_path, manifest_path = bundle / "report.json", bundle / "manifest.json"
+    report_path.write_text(json.dumps(report))
+    manifest["report_sha256"] = manifest["files"]["report.json"] = digest(report_path.read_bytes())
+    manifest_path.write_text(json.dumps(manifest))
+
+
+def test_historical_producer_cannot_claim_endpoint_policy(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    a, b = make_bundle(tmp_path, "first"), make_bundle(tmp_path, "repinned")
+    manifest = json.loads((b / "manifest.json").read_bytes())
+    report = json.loads((b / "report.json").read_bytes())
+    report["producer_version"] = report["generation"]["producer_version"] = "0.15.0a1"
+    repin(b, manifest, report)
+    error = invoke(capsys, a, b, "--check", code=3)["diagnostics"][0]
+    assert error["code"] == "COMPOSE_BUNDLE_INVALID" and "UC input #2" in error["message"]
+
+
+def static_binding_bundles(root: Path) -> tuple[Path, Path, Path]:
+    app, workspace, producer, _ = setup(root)
+    bundles = tuple(root / name for name in ("plain", "named", "renamed"))
+    app.generate(workspace, targets=("jmeter",), output=bundles[0])
+    record = variable(name="item", source={"kind": "literal", "value": "create"})
+    location = binding(exchange_id=producer, location={"area": "request_path", "index": 0})
+    operations = [{"op": "upsert_variable", "variable": record},
+                  {"op": "upsert_binding", "binding": location}]
+    app.changes_apply(workspace, changes(root, producer, operations))
+    app.generate(workspace, targets=("jmeter",), output=bundles[1])
+    operations = [{"op": "upsert_variable", "variable": {**record, "name": "other"}}]
+    app.changes_apply(workspace, changes(root, producer, operations, "rename", 2))
+    app.generate(workspace, targets=("jmeter",), output=bundles[2])
+    return bundles
+
+
+@pytest.mark.parametrize("legacy_first", [False, True])
+def test_shared_step_checks_legacy_folded_binding_in_pinned_report(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+    legacy_first: bool,
+) -> None:
+    old_dir, new_dir = tmp_path / "old", tmp_path / "new"
+    old_dir.mkdir()
+    new_dir.mkdir()
+    with monkeypatch.context() as patch:
+        force_policy(patch, legacy_sampler_labels=True, argument_mode="raw")
+        _, bound, _ = static_binding_bundles(old_dir)
+        old_producer(bound)
+    plain, _, _ = static_binding_bundles(new_dir)
+    inputs = (bound, plain) if legacy_first else (plain, bound)
+    invoke(capsys, *inputs, "--check")
+    uses = []
+    for label, src in zip(("TF_UC1", "TF_UC1.1"), inputs, strict=True):
+        first = ET.parse(src / ARTIFACT).find(".//TestFragmentController")
+        group = first.findtext("stringProp[@name='TestPlan.comments']")
+        uses.append({"uc": label, "groups": [group],
+                     "manifest_sha256": digest((src / "manifest.json").read_bytes())})
+    proposal = tmp_path / "share.json"
+    proposal.write_text(json.dumps({"schema_version": "1.0", "blocks": [{
+        "name": "TF_Common", "decision": "user_confirmed", "reason": "Synthetic trial",
+        "uses": uses}]}))
+    result = invoke(capsys, *inputs, "--shared-steps", proposal, "--check", code=3)
+    assert result["diagnostics"][0]["code"] == "COMPOSE_SHARED_MISMATCH"
+
+
+@pytest.mark.parametrize("recipient,donor", [(0, 1), (1, 0), (1, 2)])
+def test_reject_rehashed_jmx_with_added_removed_or_renamed_folded_bindings(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], recipient: int, donor: int,
+) -> None:
+    bundles = static_binding_bundles(tmp_path)
+    source, valid = bundles[recipient], bundles[donor]
+    invoke(capsys, valid, source, "--check")
+    manifest = json.loads((source / "manifest.json").read_bytes())
+    report = json.loads((source / "report.json").read_bytes())
+    replacement = (valid / ARTIFACT).read_bytes()  # Canonical metadata AND corresponding testname.
+    assert replacement != (source / ARTIFACT).read_bytes()
+    (source / ARTIFACT).write_bytes(replacement)
+    sha = manifest["files"][ARTIFACT] = digest(replacement)
+    report["generation"]["native_artifact_digests"][ARTIFACT] = sha
+    for row in report["source_map"]:
+        if row.get("artifact") == ARTIFACT:
+            row["artifact_sha256"] = sha
+    repin(source, manifest, report)
+    error = invoke(capsys, valid, source, "--check", code=3)["diagnostics"][0]
+    assert error["code"] == "COMPOSE_JMX_INVALID" and "UC input #2" in error["message"]
+
+
+def test_mixed_bundle_composition_preserves_source_provenance(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    a, b = legacy_bundle(tmp_path, monkeypatch), make_bundle(tmp_path, "new")
+    before = [hashes(a), hashes(b)]
+    output = tmp_path / "combined"
+    invoke(capsys, a, b, "--output", output)
+    sources = json.loads((output / "composition.json").read_bytes())["sources"]
+    for source, original in zip(sources, before, strict=True):
+        assert source["manifest_sha256"] == original[Path("manifest.json")]
+        assert source["jmx_sha256"] == original[Path("jmeter/scenario.jmx")]
+    assert before == [hashes(a), hashes(b)]
+
+
+@pytest.mark.parametrize("legacy,policy,remove,code", [
+    (True, "endpoint_v1", False, "COMPOSE_JMX_INVALID"),
+    (False, None, True, "COMPOSE_BUNDLE_INVALID"),
+    (False, None, False, "COMPOSE_BUNDLE_INVALID"),
+    (False, "unknown", False, "COMPOSE_BUNDLE_INVALID"),
+])
+def test_bundle_policy_is_mandatory_evidence_not_a_hint(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+    legacy: bool, policy: str | None, remove: bool, code: str,
+) -> None:
+    a = make_bundle(tmp_path, "first")
+    b = legacy_bundle(tmp_path, monkeypatch) if legacy else make_bundle(tmp_path, "second")
+    change_label_policy(b, policy, remove=remove)
+    dest = tmp_path / "blocked"
+    error = invoke(capsys, a, b, "--output", dest, code=3)["diagnostics"][0]
+    assert error["code"] == code and "UC input #2" in error["message"]
+    assert not dest.exists()
+
+
+@pytest.mark.parametrize("claim,code", [("raw", "COMPOSE_JMX_INVALID"),
+                                        (None, "COMPOSE_BUNDLE_INVALID"),
+                                        ("foreign", "COMPOSE_BUNDLE_INVALID")])
+def test_argument_mode_must_regenerate_source_tree(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], claim: str | None, code: str,
+) -> None:
+    a = make_bundle(tmp_path, "first")
+    b = make_bundle(tmp_path, "rows", query="?x=one&x=two")
+    manifest = json.loads((b / "manifest.json").read_bytes())
+    report = json.loads((b / "report.json").read_bytes())
+    for data in (manifest, report):
+        data["targets"]["jmeter"]["jmeter_argument_mode"] = claim
+    repin(b, manifest, report)
+    assert invoke(capsys, a, b, "--check", code=3)["diagnostics"][0]["code"] == code
+
+
+def test_pre_argument_endpoint_bundle_reads_as_raw(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    a = make_bundle(tmp_path, "first")
+    with monkeypatch.context() as patch:
+        force_policy(patch, argument_mode="raw")
+        b = make_bundle(tmp_path, "old_endpoint", query="?x=one&x=two")
+    manifest = json.loads((b / "manifest.json").read_bytes())
+    report = json.loads((b / "report.json").read_bytes())
+    for data in (manifest, report):
+        del data["targets"]["jmeter"]["jmeter_argument_mode"]
+    repin(b, manifest, report)
+    old_producer(b)
+    invoke(capsys, a, b, "--check")
+
+
+@pytest.mark.parametrize("actual,claim", [("auto", "editable"), ("editable", "auto")])
+def test_noncanonical_argument_spelling_distinguishes_declared_modes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+    actual: str, claim: str,
+) -> None:
+    a = make_bundle(tmp_path, "first")
+    with monkeypatch.context() as patch:
+        force_policy(patch, argument_mode=actual, include_query=True)
+        b = make_bundle(tmp_path, "noncanonical", query="?k=%41")
+    invoke(capsys, a, b, "--check")
+    manifest = json.loads((b / "manifest.json").read_bytes())
+    report = json.loads((b / "report.json").read_bytes())
+    for data in (report, manifest):
+        data["targets"]["jmeter"]["jmeter_argument_mode"] = claim
+    repin(b, manifest, report)
+    error = invoke(capsys, a, b, "--check", code=3)["diagnostics"][0]
+    assert error["code"] == "COMPOSE_JMX_INVALID"
+
+
+def test_query_policy_must_match_label_and_pinned_static_bindings(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    a = make_bundle(tmp_path, "source", query="?key=PRIVATE_QUERY")
+    b, ws, app = tmp_path / "bound", tmp_path / "source-ws", Application()
+    exchange = app.summary(ws)["data"]["entries"][0]["id"]
+    record = variable(name="chosen", source={"kind": "literal", "value": "PRIVATE_QUERY"})
+    location = binding(exchange_id=exchange, location={"area": "request_query", "index": 0})
+    operations = [{"op": "upsert_variable", "variable": record},
+                  {"op": "upsert_binding", "binding": location}]
+    app.changes_apply(ws, changes(tmp_path, exchange, operations))
+    with monkeypatch.context() as patch:
+        force_policy(patch, include_query=True)
+        app.generate(ws, output=b, targets=("jmeter",))
+    invoke(capsys, a, b, "--check")
+    manifest = json.loads((b / "manifest.json").read_bytes())
+    report = json.loads((b / "report.json").read_bytes())
+    report["parameters"]["variables"][0]["name"] = "different"
+    repin(b, manifest, report)
+    error = invoke(capsys, a, b, "--check", code=3)["diagnostics"][0]
+    assert error["code"] == "COMPOSE_JMX_INVALID"
+
+
+@pytest.mark.parametrize("policy,mode", [("endpoint_query_v1", None), ("endpoint_v1", "raw"),
+                                         ("endpoint_v1", "auto"), (None, "editable")])
+def test_016_producer_cannot_claim_new_features(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], policy: str | None, mode: str | None,
+) -> None:
+    a, b = make_bundle(tmp_path, "first"), old_producer(make_bundle(tmp_path, "old"))
+    manifest = json.loads((b / "manifest.json").read_bytes())
+    report = json.loads((b / "report.json").read_bytes())
+    for data in (report, manifest):
+        target = data["targets"]["jmeter"]
+        for key, value in (("sampler_label_policy", policy), ("jmeter_argument_mode", mode)):
+            if value is None:
+                del target[key]
+            else:
+                target[key] = value
+    repin(b, manifest, report)
+    error = invoke(capsys, a, b, "--check", code=3)["diagnostics"][0]
+    assert error["code"] == "COMPOSE_BUNDLE_INVALID"
+
+
+@pytest.mark.parametrize("visible", [True, False])
+def test_query_visibility_claim_does_not_fall_back_to_other_endpoint_policy(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+    visible: bool,
+) -> None:
+    a = make_bundle(tmp_path, "first")
+    with monkeypatch.context() as patch:
+        force_policy(patch, include_query=visible)
+        b = make_bundle(tmp_path, "second", query="?k=PRIVATE_VALUE")
+    invoke(capsys, a, b, "--check")
+    change_label_policy(b, "endpoint_v1" if visible else "endpoint_query_v1")
+    error = invoke(capsys, a, b, "--check", code=3)["diagnostics"][0]
+    assert error["code"] == "COMPOSE_JMX_INVALID"
 
 
 def test_cli_composition_is_deterministic_private_and_manifest_last(tmp_path, capsys, monkeypatch):

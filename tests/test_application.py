@@ -118,7 +118,7 @@ def test_summary_page_range_validation(tmp_path, offset, limit):
         Application().summary(tmp_path, offset=offset, limit=limit)
 
 
-def test_bad_duration_does_not_discard_valid_ordering_timestamp(tmp_path):
+def test_backwards_timestamps_and_bad_duration_preserve_har_entry_order(tmp_path):
     source = capture(tmp_path, count=3, comment="")
     raw = json.loads(source.read_text())
     entries = raw["log"]["entries"]
@@ -129,7 +129,7 @@ def test_bad_duration_does_not_discard_valid_ordering_timestamp(tmp_path):
     workspace = tmp_path / "w"
     app.import_capture(source, workspace)
     result = app.summary(workspace)
-    assert [item["source_index"] for item in result["data"]["entries"]] == [2, 1, 0]
+    assert [item["source_index"] for item in result["data"]["entries"]] == [0, 1, 2]
     assert result["data"]["group_count"] == 1  # unknown interval prevents later gaps
 
 

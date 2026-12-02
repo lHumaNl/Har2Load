@@ -7,10 +7,16 @@ values as read-only. Original bytes, rather than reserialized JSON, are archival
 
 from dataclasses import dataclass, field
 from decimal import Decimal
+from enum import StrEnum
 from typing import Literal
 
 type JSONValue = None | bool | int | float | Decimal | str | list[JSONValue] | dict[str, JSONValue]
 type Availability = Literal["present", "empty", "unavailable", "invalid"]
+
+
+class GroupingPolicy(StrEnum):
+    HAR_INDEX = "har_entry_index_v1"
+    LEGACY_TIMESTAMP = "legacy_timestamp_v1"
 
 
 @dataclass(frozen=True)

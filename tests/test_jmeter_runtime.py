@@ -174,13 +174,15 @@ def correlation(dialect: str = "json_path_subset_v1", scope: str = "iteration") 
                                    requests=(producer, consumer)))
 
 
-def resolve_path(tree: ET.Element, path: list[str]) -> ET.Element:
+def resolve_path(tree: ET.Element, path: list[str], exchange_id: str | None = None) -> ET.Element:
     branch = tree.find("hashTree")
     element = tree
     for name in path:
         assert branch is not None
         children = list(branch)
-        matches = [i for i in range(0, len(children), 2) if children[i].get("testname") == name]
+        matches = [i for i in range(0, len(children), 2) if children[i].get("testname") == name
+                   and (not exchange_id or children[i].tag != "HTTPSamplerProxy"
+                        or prop(children[i], "TestPlan.comments") == exchange_id)]
         assert len(matches) == 1
         element, branch = children[matches[0]:matches[0] + 2]
     return element
@@ -195,7 +197,7 @@ def assert_runtime_maps(build: TargetBuild) -> None:
     for row in rows:
         locator = row["locator"]
         assert isinstance(locator, dict)
-        node = resolve_path(tree, locator["component_path"])
+        node = resolve_path(tree, locator["component_path"], locator.get("request_exchange_id"))
         assert node.tag.startswith("JSR223")
         assert locator["element_type"] == node.tag
         assert row["artifact"] == ARTIFACT and row["target"] == "jmeter"
@@ -375,7 +377,45 @@ def test_request_scope_resets_map_every_preprocessor_but_initializer_is_request_
     assert len(reset["locator"]["additional_component_paths"]) == 2
     initializer = next(row for row in result.source_map if row["kind"] == "initialize")
     path = initializer["locator"]["component_path"]
-    assert path[-2] == "HTTP_2_r2" and path[-1] == "Runtime before_request"
+    assert path[-2:] == ["POST a", "Runtime before_request"]
+    assert initializer["locator"]["request_exchange_id"] == "r2"
+    assert reset["locator"]["additional_request_exchange_ids"] == ["r1", "r2"]
+
+
+def test_identical_http_labels_keep_independent_request_and_binding_maps() -> None:
+    candidate = correlation()
+    build = JMeterGenerator().generate(candidate)
+    tree = ET.fromstring(build.files[ARTIFACT])
+    assert build.metadata["sampler_label_policy"] == "endpoint_v1"
+    requests = [r for r in build.source_map if r["kind"] == "request"]
+    assert len(requests) == 2
+    for row in requests:
+        loc = row["locator"]
+        assert loc["component_path"][-1] == "POST a"
+        assert loc["request_exchange_id"] == row["entity_id"]
+        assert prop(resolve_path(tree, loc["component_path"], loc["request_exchange_id"]),
+                    "TestPlan.comments") == row["entity_id"]
+    binding = next(r for r in build.source_map if r["kind"] == "binding")["locator"]
+    assert binding["request_exchange_id"] == "r2"
+
+
+@pytest.mark.parametrize("defaults", [False, True])
+def test_bound_label_changes_no_executable_http_or_runtime_property(defaults: bool) -> None:
+    candidate = correlation()
+    assert candidate.runtime is not None
+    r1, r2 = candidate.runtime.requests
+    url = RuntimeTemplate(("https://example.invalid/tasks/", RuntimeSlot("b2", "v1", "path"),
+                           "?query=original"))
+    candidate = replace(candidate, runtime=replace(candidate.runtime,
+                        requests=(r1, replace(r2, url=url))))
+    new = ET.fromstring(JMeterGenerator(host_defaults=defaults).generate(candidate).files[ARTIFACT])
+    old = ET.fromstring(JMeterGenerator(host_defaults=defaults, legacy_sampler_labels=True)
+                        .generate(candidate).files[ARTIFACT])
+    http = list(new.iter("HTTPSamplerProxy"))
+    assert [s.get("testname") for s in http] == ["POST a", "POST tasks/_token_"]
+    for now, previous in zip(http, old.iter("HTTPSamplerProxy"), strict=True):
+        now.set("testname", previous.attrib["testname"])
+    assert ET.tostring(new) == ET.tostring(old)
 
 
 @pytest.mark.parametrize("number,allowed", [

@@ -1,4 +1,5 @@
 import json
+import xml.etree.ElementTree as ET
 from copy import deepcopy
 from decimal import Decimal
 
@@ -6,6 +7,7 @@ import pytest
 
 from har2load.grouping import StepGrouper
 from har2load.importer import HarImporter
+from har2load.jmeter import ARTIFACT, JMeterGenerator
 from har2load.materialization import RequestMaterializer
 from har2load.scenario import ScenarioEditor
 
@@ -108,7 +110,15 @@ def test_query_binding_changes_only_selected_occurrence_not_other_encodings():
 def test_path_literal_is_one_encoded_segment():
     values = fixture({"url": "https://example.invalid/a//c%2f/?q=+"})
     literal(values[2], values[0], "request_path", "x/y?z", index=1)
-    assert build(values).requests[0].url == "https://example.invalid/a/x%2Fy%3Fz/c%2f/?q=+"
+    plan = build(values)
+    assert plan.requests[0].url == "https://example.invalid/a/x%2Fy%3Fz/c%2f/?q=+"
+    sampler = ET.fromstring(JMeterGenerator().generate(plan).files[ARTIFACT]).find(
+        ".//HTTPSamplerProxy")
+    assert sampler.get("testname") == "a/_value_/c%2f/"
+    assert sampler.findtext("stringProp[@name='HTTPSampler.path']") == "/a/x%2Fy%3Fz/c%2f/"
+    arg = sampler.find(".//elementProp[@elementType='HTTPArgument']")
+    assert arg.findtext("stringProp[@name='Argument.name']") == "q"
+    assert arg.findtext("stringProp[@name='Argument.value']") == " "
 
 
 def test_selected_query_and_params_forms_remain_separate():

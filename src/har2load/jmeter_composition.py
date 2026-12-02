@@ -1,4 +1,4 @@
-"""Compose trusted 0.11 generator artifacts offline; not an importer for arbitrary JMX.
+"""Compose trusted generator artifacts offline; not an importer for arbitrary JMX.
 
 Recover only the generator's data declarations and require a full structural round trip
 before moving anything. This checks even configuration that would otherwise be discarded
@@ -10,6 +10,7 @@ import json
 import re
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator
+from dataclasses import dataclass, replace
 from decimal import Decimal, DecimalException
 from typing import Any, Never
 from xml.parsers import expat
@@ -19,6 +20,8 @@ from har2load import jmeter_hosts as hosts
 from har2load.cookies import NativeCookie
 from har2load.domain import Har2LoadError, JSONValue
 from har2load.generation_types import MAX_GENERATED_BYTES, NativeGroup, NativeRequest, RequestPlan
+from har2load.jmeter_arguments import recover_arguments
+from har2load.jmeter_labels import FOLDED_BINDINGS, FOLDED_QUERY_BINDINGS, decode_bindings
 from har2load.jmeter_shared_steps import Caller, add_parameters, lower_shared_steps
 from har2load.runtime_types import RuntimePlan, RuntimeRequest, RuntimeSlot, RuntimeTemplate
 from har2load.shared_steps import TF_LABEL, SharedBlock
@@ -27,7 +30,7 @@ _INVALID = "COMPOSE_JMX_INVALID"
 _LIMIT = "COMPOSE_LIMIT"
 _AUTHORED = "COMPOSE_AUTHORED_UNSUPPORTED"
 _MIN_UCS, _MAX_UCS = 2, 16
-_DEPTH, _NODES = 48, 128_000  # Per document, before appending the offending element.
+_DEPTH = 48
 _REGISTRY = re.compile(re.escape(jmeter_extensions.REGISTRY_PREFIX) + "[a-f0-9]{64}")
 _COMMENTS = "TestPlan.comments"
 _SECONDARY = re.compile(r"\$\{(host(?:[2-9]|[1-9][0-9]+))\}")
@@ -35,6 +38,35 @@ _ESCAPES = re.compile(r"\\\\|\\(?=\$\{)")
 _DATA_ERRORS = (expat.ExpatError, ET.ParseError, KeyError, ValueError, TypeError, AttributeError,
                 IndexError, RecursionError, OverflowError, DecimalException)
 type _Pair = tuple[ET.Element, ET.Element]
+type _Flags = tuple[bool, ...] | None
+type PathBindings = dict[str, tuple[tuple[int, str], ...]]
+type _BindingClaims = tuple[PathBindings | None, ...] | None
+
+
+@dataclass(frozen=True)
+class SamplerPolicy:
+    legacy: bool
+    include_query: bool
+    argument_mode: str
+
+    def generate(self, plan: RequestPlan, defaults: bool) -> bytes | None:
+        _require(type(self.legacy) is bool and type(self.include_query) is bool
+                 and self.argument_mode in ("auto", "editable", "raw")
+                 and (not self.legacy or not self.include_query and self.argument_mode == "raw"))
+        generator = jmeter.JMeterGenerator(
+            host_defaults=defaults, legacy_sampler_labels=self.legacy,
+            include_query=self.include_query, argument_mode=self.argument_mode)
+        return generator.generate(plan).files.get(jmeter.ARTIFACT)
+
+
+@dataclass(frozen=True)
+class _Claims:
+    defaults: bool | None
+    scalar: bool | None
+    legacy_labels: bool | None
+    path_bindings: PathBindings | None
+    query_bindings: PathBindings | None
+    policy: SamplerPolicy | None
 
 
 def _reject(code: str = _INVALID) -> Never:
@@ -57,7 +89,7 @@ def _xml_builder(parser: expat.XMLParserType) -> ET.TreeBuilder:
     def start(tag: str, attrs: dict[str, str]) -> None:
         nonlocal count, depth
         count, depth = count + 1, depth + 1
-        _require(depth <= _DEPTH and count <= _NODES, _LIMIT)
+        _require(depth <= _DEPTH and count <= jmeter.MAX_DOCUMENT_NODES, _LIMIT)
         builder.start(tag, attrs)
 
     def end(tag: str) -> None:
@@ -145,6 +177,11 @@ def _static_domain(node: ET.Element, aliases: dict[str, str] | None) -> str:
     return spelling
 
 
+def _folded(node: ET.Element, key: str) -> tuple[tuple[int, str], ...]:
+    text = node.findtext(f"stringProp[@name='{key}']")
+    return () if text is None else decode_bindings(text)
+
+
 def _native_request(node: ET.Element, branch: ET.Element, group: str, runtime: bool,
                     aliases: dict[str, str] | None
                     ) -> NativeRequest:
@@ -155,13 +192,16 @@ def _native_request(node: ET.Element, branch: ET.Element, group: str, runtime: b
         return NativeRequest(identifier, group, method, "https://example.invalid/",
                              (("Content-Type", "text/plain"),))
     port = _prop(node, "HTTPSampler.port")
+    query, body = recover_arguments(node)
     address = (_prop(node, "HTTPSampler.protocol") + "://" + _static_domain(node, aliases)
                + (":" + port if port else "") + _prop(node, "HTTPSampler.path"))
+    if query is not None:
+        address += "?" + query
     headers = tuple((_prop(h, "Header.name"), _prop(h, "Header.value"))
                     for h in branch.findall(".//elementProp[@elementType='Header']"))
-    body = node.find(".//elementProp[@elementType='HTTPArgument']")
-    return NativeRequest(identifier, group, method, address, headers,
-                         None if body is None else _prop(body, "Argument.value").encode())
+    return NativeRequest(identifier, group, method, address, headers, body,
+                         label_path_bindings=_folded(node, FOLDED_BINDINGS),
+                         label_query_bindings=_folded(node, FOLDED_QUERY_BINDINGS))
 
 
 def _steps(root: ET.Element, runtime: bool, defaults: bool
@@ -254,25 +294,68 @@ def _runtime(root: ET.Element, host_defaults: bool) -> RuntimePlan | None:
                        extension_namespace=key.removeprefix(jmeter_extensions.REGISTRY_PREFIX))
 
 
-def _verify(root: ET.Element, expected: bool | None,
-            scalar: bool | None) -> tuple[ET.Element, RequestPlan]:
-    defaults = root[0][1][0].tag == "ConfigTestElement"
-    _require(expected is None or defaults is expected)
-    runtime = _runtime(root, defaults)
-    _require(scalar is None or (runtime is not None) is scalar)
+def _recover_plan(root: ET.Element, runtime: RuntimePlan | None, defaults: bool) -> RequestPlan:
     groups, lists = zip(*_steps(root, runtime is not None, defaults), strict=True)
     requests = tuple(r for step in lists for r in step)
     cookies = tuple(_cookie(c) for c in root.findall(".//elementProp[@elementType='Cookie']"))
-    plan = RequestPlan(requests, groups, runtime=runtime, initial_cookies=cookies)
-    result = jmeter.JMeterGenerator(host_defaults=defaults).generate(plan)
-    _require(result.status == "generated" and
-             _same(root, ET.fromstring(result.files[jmeter.ARTIFACT])))
-    if defaults:
-        # Move only plain, regenerated generator components after full input verification.
-        legacy = jmeter.JMeterGenerator().generate(plan)
-        _require(legacy.status == "generated")
-        root = ET.fromstring(legacy.files[jmeter.ARTIFACT])
-    return root, plan
+    return RequestPlan(requests, groups, runtime=runtime, initial_cookies=cookies)
+
+
+def _policies(root: ET.Element, claim: _Claims) -> Iterator[SamplerPolicy]:
+    if claim.policy is not None:
+        yield claim.policy  # A bundle declaration is not a hint. Never try another policy.
+        return
+    # Unmarked raw trees never need Parameters-tab lowering. A marked tree may
+    # need editable mode to reproduce noncanonical escapes. Verify whole trees only.
+    named = root.find(".//HTTPSamplerProxy/elementProp[@guiclass='HTTPArgumentsPanel']") is not None
+    if claim.legacy_labels is not True:
+        for mode in ("auto", "editable") if named else ("raw",):
+            for query in (False, True):
+                yield SamplerPolicy(False, query, mode)
+    if not named and claim.legacy_labels is not False:
+        yield SamplerPolicy(True, False, "raw")
+
+
+def _round_trip(root: ET.Element, plan: RequestPlan, defaults: bool, claims: _Claims
+                ) -> tuple[ET.Element, bool]:
+    for policy in _policies(root, claims):
+        data = policy.generate(plan, defaults)
+        if data is None or not _same(root, ET.fromstring(data)):
+            continue
+        if not defaults:
+            return root, policy.include_query
+        # Normalize the layout only; retain the sampler labels of this verified source.
+        plain = policy.generate(plan, False)
+        if plain is None:
+            _reject()
+        return ET.fromstring(plain), policy.include_query
+    _reject()
+
+
+def _verify(root: ET.Element, claims: _Claims) -> tuple[ET.Element, RequestPlan, bool]:
+    defaults = root[0][1][0].tag == "ConfigTestElement"
+    _require(claims.defaults is None or defaults is claims.defaults)
+    runtime = _runtime(root, defaults)
+    _require(claims.scalar is None or (runtime is not None) is claims.scalar)
+    plan = _recover_plan(root, runtime, defaults)
+    legacy = claims.policy.legacy if claims.policy else claims.legacy_labels
+    if claims.path_bindings is not None and not legacy:
+        _require(claims.path_bindings == {r.id: r.label_path_bindings for r in plan.requests
+                                          if r.label_path_bindings})
+    if claims.query_bindings is not None:
+        _require(claims.query_bindings == {r.id: r.label_query_bindings for r in plan.requests
+                                           if r.label_query_bindings})
+    root, query = _round_trip(root, plan, defaults, claims)
+    if legacy and claims.path_bindings:
+        plan = _legacy_plan(plan, claims.path_bindings)
+    return root, plan, query
+
+
+def _legacy_plan(plan: RequestPlan, folded: PathBindings) -> RequestPlan:
+    # After verifying untouched historical XML, recover pinned report intent for sharing.
+    _require(plan.runtime is None and folded.keys() <= {r.id for r in plan.requests})
+    return replace(plan, requests=tuple(
+        replace(r, label_path_bindings=folded.get(r.id, ())) for r in plan.requests))
 
 
 def _input_name(label: str, key: str) -> str:
@@ -310,7 +393,7 @@ def _debug(debug: ET.Element, cookie: _Pair, plan: ET.Element, label: str) -> No
     debug.extend((module, children, *modules[-1]))
 
 
-def _uc(root: ET.Element, label: str, output: ET.Element, plan: RequestPlan) -> Caller:
+def _uc(root: ET.Element, label: str, output: ET.Element, plan: RequestPlan, query: bool) -> Caller:
     _relocate_keys(root, label)
     cookie, (group, debug), *steps, _ = _pairs(root[0][1])
     group.set("testname", "DebugTG_" + label)
@@ -322,14 +405,14 @@ def _uc(root: ET.Element, label: str, output: ET.Element, plan: RequestPlan) -> 
         fragment.tag = "GenericController"
         fragment.attrib.update(testclass=fragment.tag, guiclass="LogicControllerGui")
         wrapped.extend((fragment, contents))
-    return Caller(plan, wrapped, debug)
+    return Caller(plan, wrapped, debug, query)
 
 
 def _append_input(ordinal: int, label: str, data: bytes, output: ET.Element,
-                  expected: bool | None, scalar: bool | None) -> tuple[ET.Element, Caller]:
+                  claims: _Claims) -> tuple[ET.Element, Caller]:
     try:
-        root, plan = _verify(_parse(data), expected, scalar)
-        return root, _uc(root, label, output, plan)
+        root, plan, query = _verify(_parse(data), claims)
+        return root, _uc(root, label, output, plan, query)
     except Har2LoadError as error:
         code = error.code if error.code.startswith("COMPOSE_") else _INVALID
     except (jmeter._Rejected, jmeter_runtime.RuntimeRejected):
@@ -339,23 +422,31 @@ def _append_input(ordinal: int, label: str, data: bytes, output: ET.Element,
     raise Har2LoadError(code, f"JMeter composition is blocked for UC input #{ordinal}.", 3)
 
 
+def _claims(count: int, layouts: _Flags, scalars: _Flags, legacy_labels: _Flags,
+            bindings: _BindingClaims, query: _BindingClaims,
+            policies: tuple[SamplerPolicy, ...] | None) -> Iterator[_Claims]:
+    def expand(flags: _Flags) -> tuple[bool | None, ...]:
+        if flags is None:
+            return (None,) * count
+        _require(len(flags) == count and all(type(v) is bool for v in flags))
+        return flags
+
+    _require(all(rows is None or len(rows) == count for rows in (bindings, query, policies)))
+    _require(legacy_labels is None or policies is None)
+    return map(_Claims, expand(layouts), expand(scalars), expand(legacy_labels),
+               bindings or (None,) * count, query or (None,) * count, policies or (None,) * count)
+
+
 def _compose(inputs: list[tuple[str, bytes]], blocks: tuple[SharedBlock, ...],
-             host_defaults: bool, source_layouts: tuple[bool, ...] | None,
-             source_scalars: tuple[bool, ...] | None) -> bytes:
-    _require(_MIN_UCS <= len(inputs) <= _MAX_UCS)
+             host_defaults: bool, claims: Iterator[_Claims]) -> bytes:
     _require(all(isinstance(data, bytes) for _, data in inputs))
     _require(sum(len(data) for _, data in inputs) <= MAX_GENERATED_BYTES, _LIMIT)
     _require(all(TF_LABEL.fullmatch(s) for s, _ in inputs) and
              len({s.lower() for s, _ in inputs}) == len(inputs))
-    for claims in (source_layouts, source_scalars):
-        _require(claims is None or (len(claims) == len(inputs) and all(type(v) is bool
-                                                                      for v in claims)))
     output = ET.Element("hashTree")
     callers: dict[str, Caller] = {}
-    for ordinal, (label, data) in enumerate(inputs, 1):
-        expected = None if source_layouts is None else source_layouts[ordinal - 1]
-        scalar = None if source_scalars is None else source_scalars[ordinal - 1]
-        root, caller = _append_input(ordinal, label, data, output, expected, scalar)
+    for ordinal, ((label, data), claim) in enumerate(zip(inputs, claims, strict=True), 1):
+        root, caller = _append_input(ordinal, label, data, output, claim)
         if blocks or host_defaults:
             callers[label] = caller
     return _finish(root, output, callers, blocks, host_defaults)
@@ -383,11 +474,17 @@ def _finish(root: ET.Element, output: ET.Element, callers: dict[str, Caller],
 
 
 def compose_jmx(inputs: list[tuple[str, bytes]], *, shared_steps: tuple[SharedBlock, ...] = (),
-                host_defaults: bool = False, source_layouts: tuple[bool, ...] | None = None,
-                source_scalars: tuple[bool, ...] | None = None) -> bytes:
+                host_defaults: bool = False, source_layouts: _Flags = None,
+                source_scalars: _Flags = None, source_legacy_labels: _Flags = None,
+                source_path_bindings: _BindingClaims = None,
+                source_query_bindings: _BindingClaims = None,
+                source_policies: tuple[SamplerPolicy, ...] | None = None) -> bytes:
     """Return a complete private JMX or a value-free exit-3 error; performs no I/O."""
     try:
-        return _compose(inputs, shared_steps, host_defaults, source_layouts, source_scalars)
+        _require(_MIN_UCS <= len(inputs) <= _MAX_UCS)
+        claims = _claims(len(inputs), source_layouts, source_scalars, source_legacy_labels,
+                         source_path_bindings, source_query_bindings, source_policies)
+        return _compose(inputs, shared_steps, host_defaults, claims)
     except hosts.HostLayoutRejected as error:
         _reject(str(error).replace("JMETER_", "COMPOSE_", 1))
     except Har2LoadError as error:

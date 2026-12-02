@@ -52,6 +52,10 @@ def _diff(
         ),
         "note": "Model comparison, not an assertion that a previous report was published.",
     }
+    if "jmeter_layout" in current or "jmeter_layout" in before_model:
+        old_layout, new_layout = before_model.get("jmeter_layout"), current.get("jmeter_layout")
+        result["jmeter_layout"] = {"changed": old_layout != new_layout,
+                                   "before": old_layout, "after": new_layout}
     for kind in ("variables", "extractors", "bindings", "blocks", "helpers"):
         old = {cast(str, item["id"]): item for item in _objects(before[kind])}
         new = {cast(str, item["id"]): item for item in _objects(after[kind])}
@@ -402,6 +406,8 @@ class ReportBuilder:
                 "No independent review is implied by this automatically generated report.",
             ],
         }
+        if snapshot.scenario.get("jmeter_layout") is not None:
+            document["jmeter_layout"] = snapshot.scenario["jmeter_layout"]
         return self.render(document)
 
     def render(self, document: dict[str, JSONValue]) -> ReportArtifact:

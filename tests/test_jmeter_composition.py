@@ -1,6 +1,7 @@
 """Offline contract tests using synthetic, generator-produced 0.11 plans."""
 
 import base64
+import hashlib
 import json
 import socket
 import subprocess
@@ -15,7 +16,9 @@ from har2load.domain import Har2LoadError
 from har2load.generation_types import NativeGroup, NativeRequest, RequestPlan
 from har2load.jmeter import ARTIFACT, JMeterGenerator
 from har2load.jmeter_composition import compose_jmx
+from har2load.jmeter_labels import FOLDED_BINDINGS
 from har2load.jmeter_sources import literal_input
+from har2load.shared_steps import SharedBlock, StepUse
 from tests.test_jmeter import plan as static
 from tests.test_jmeter_cookies import same_name_seeds
 from tests.test_jmeter_extensions import authored
@@ -116,6 +119,131 @@ def rejected(data: bytes) -> Har2LoadError:
     assert error.value.code.startswith("COMPOSE_") and error.value.exit_code == 3
     assert "PRIVATE" not in str(error.value)
     return error.value
+
+
+@pytest.mark.parametrize("candidate,defaults,historical_sha256", [
+    (static(), False, "bbf85684cc04701ed41342fa297f423c86c1be6d5a1ded6373d22216dbb67e83"),
+    (static(), True, "9727e34133163e2a376158037784c21dae69e64a19d2ed4555d046fbc7fe7fff"),
+    (plan(), False, "353d0cd120c4d6ce915a8fbd1250c43930faf0b0ed3cf437b3f0797b62d78032"),
+    (plan(), True, "c80752fc428b7d4cddcdfa37bcd83dbebb5ce414788d560b0367d5847ed727d2"),
+])
+def test_compose_preserves_verified_labels_across_layout_conversion(
+    candidate: RequestPlan, defaults: bool, historical_sha256: str,
+) -> None:
+    old = JMeterGenerator(host_defaults=defaults, legacy_sampler_labels=True,
+                          argument_mode="raw").generate(candidate)
+    new = JMeterGenerator(host_defaults=defaults).generate(candidate)
+    # Pinned from the pre-endpoint-label generator, not the current round-trip implementation.
+    assert hashlib.sha256(old.files[ARTIFACT]).hexdigest() == historical_sha256
+    inputs = [(FIRST, old.files[ARTIFACT]), (SECOND, new.files[ARTIFACT])]
+    result = ET.fromstring(compose_jmx(inputs, host_defaults=not defaults))
+    new_label = ET.fromstring(new.files[ARTIFACT]).find(".//HTTPSamplerProxy").attrib["testname"]
+    assert new_label != "HTTP_1_r1"
+    assert [s.attrib["testname"] for s in result.iter("HTTPSamplerProxy")] == [
+        "HTTP_1_r1", new_label]
+
+
+@pytest.mark.parametrize("mode", ["auto", "editable", "raw"])
+@pytest.mark.parametrize("include_query", [False, True])
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_raw_round_trip_preserves_argument_rows_labels_and_body(
+    mode: str, include_query: bool, method: str,
+) -> None:
+    pairs = "x=first&x=second"
+    request = NativeRequest("r1", "g1", method, "https://example.invalid/path",
+                            (("Content-Type", "application/x-www-form-urlencoded"),))
+    request = (replace(request, url=request.url + "?" + pairs) if method == "GET" else
+               replace(request, body=pairs.encode(), body_kind="form"))
+    artifact = JMeterGenerator(argument_mode=mode, include_query=include_query
+                               ).generate(static(request)).files[ARTIFACT]
+    original = ET.fromstring(artifact).find(".//HTTPSamplerProxy")
+    combined = compose_jmx([(FIRST, artifact), (SECOND, artifact)])
+    assert original is not None
+    assert [ET.tostring(s) for s in ET.fromstring(combined).iter("HTTPSamplerProxy")] == [
+        ET.tostring(original)] * 2
+
+
+@pytest.mark.parametrize("tamper", ["value", "order", "marker", "unchanged"])
+def test_noncanonical_editable_rows_must_agree_with_original_source(tamper: str) -> None:
+    request = replace(static().requests[0], url="https://example.invalid/path?x=%41&x=b")
+    data = JMeterGenerator(argument_mode="editable", include_query=True).generate(
+        static(request)).files[ARTIFACT]
+    root = ET.fromstring(data)
+    if tamper == "unchanged":
+        assert compose_jmx([(FIRST, data), (SECOND, data)])
+        return
+    sampler = root.find(".//HTTPSamplerProxy")
+    rows = sampler.find("elementProp[@guiclass='HTTPArgumentsPanel']/collectionProp")
+    if tamper == "value":
+        rows[0].find("stringProp[@name='Argument.value']").text = "PRIVATE_EDIT"
+    elif tamper == "order":
+        rows[:] = list(reversed(rows))
+    else:
+        sampler.remove(sampler.find("stringProp[@name='Har2Load.original_query_b64_v1']"))
+    assert rejected(ET.tostring(root)).code == "COMPOSE_JMX_INVALID"
+
+
+def test_raw_composer_does_not_infer_argument_policy_per_sampler() -> None:
+    first = replace(static().requests[0], url="https://example.invalid/path?x=one")
+    second = replace(first, id="r2")
+    group = replace(static().groups[0], exchange_ids=(first.id, second.id))
+    model = RequestPlan((first, second), (group,))
+    raw = ET.fromstring(JMeterGenerator(argument_mode="raw").generate(model).files[ARTIFACT])
+    named = ET.fromstring(JMeterGenerator().generate(model).files[ARTIFACT])
+    before = raw.find(".//HTTPSamplerProxy")
+    parent = next(node for node in raw.iter("hashTree") if before in list(node))
+    parent[list(parent).index(before)] = named.find(".//HTTPSamplerProxy")
+    assert rejected(ET.tostring(raw)).code == "COMPOSE_JMX_INVALID"
+
+
+@pytest.mark.parametrize("label", ["HTTP_2_r2", "HTTP_3_r2", "PRIVATE"])
+def test_raw_round_trip_rejects_mixed_and_forged_sampler_labels(label: str) -> None:
+    one = static()
+    two = replace(one.requests[0], id="r2")
+    candidate = replace(one, requests=(*one.requests, two),
+                        groups=(replace(one.groups[0], exchange_ids=("r1", "r2")),))
+    tree = ET.fromstring(generated(candidate))
+    samplers = tree.findall(".//HTTPSamplerProxy")
+    samplers[1].set("testname", label)
+    assert rejected(ET.tostring(tree)).code == "COMPOSE_JMX_INVALID"
+
+
+@pytest.mark.parametrize("legacy_first", [True, False])
+def test_shared_step_uses_verified_representative_labels(legacy_first: bool) -> None:
+    model = correlation()
+    inputs = [(label, JMeterGenerator(host_defaults=True, legacy_sampler_labels=legacy,
+                                      argument_mode="raw" if legacy else "auto")
+               .generate(model).files[ARTIFACT])
+              for label, legacy in ((FIRST, legacy_first), (SECOND, not legacy_first))]
+    expected = [n.attrib["testname"] for n in ET.fromstring(inputs[0][1]).iter("HTTPSamplerProxy")]
+    uses = tuple(StepUse(label, "a" * 64, ("g1",)) for label, _ in inputs)
+    sharing = (SharedBlock("TF_Common", uses),)
+    tree = ET.fromstring(compose_jmx(inputs, shared_steps=sharing, host_defaults=True))
+    assert [n.attrib["testname"] for n in tree.iter("HTTPSamplerProxy")] == expected
+    assert [prop(n, "TestPlan.comments") for n in tree.iter("HTTPSamplerProxy")] == ["r1", "r2"]
+
+
+@pytest.mark.parametrize("other", [(), ((0, "alternate"),)])
+def test_static_shared_steps_require_identical_folded_binding_declarations(
+    other: tuple[tuple[int, str], ...],
+) -> None:
+    request = static().requests[0]
+    inputs = [(label, generated(static(replace(request, label_path_bindings=bindings))))
+              for label, bindings in ((FIRST, ((0, "item"),)), (SECOND, other))]
+    uses = tuple(StepUse(label, "a" * 64, ("g1",)) for label, _ in inputs)
+    with pytest.raises(Har2LoadError) as err:
+        compose_jmx(inputs, shared_steps=(SharedBlock("TF_Common", uses),))
+    assert err.value.code == "COMPOSE_SHARED_MISMATCH"
+
+
+@pytest.mark.parametrize("metadata", ['[[0,"bad name"]]', '[[0, "item"]]', '[[0,"alternate"]]'])
+def test_raw_folded_metadata_must_be_valid_canonical_and_match_the_label(metadata: str) -> None:
+    request = replace(static().requests[0], label_path_bindings=((0, "item"),))
+    tree = ET.fromstring(generated(static(request)))
+    field = tree.find(f".//HTTPSamplerProxy/stringProp[@name='{FOLDED_BINDINGS}']")
+    assert field is not None
+    field.text = metadata
+    assert rejected(ET.tostring(tree)).code == "COMPOSE_JMX_INVALID"
 
 
 @pytest.mark.parametrize("prefix", [b"<!DOCTYPE x>", b'<!DOCTYPE x [<!ENTITY x "PRIVATE">]>',

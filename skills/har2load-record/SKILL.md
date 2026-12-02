@@ -89,8 +89,11 @@ intercept resources, warm the cache, or disable images/scripts/analytics. Drive
 the real UI. Use separate private output directories for different attempts.
 
 In the clean run, recheck the discovered triggers and number the distinct
-network-backed actions. Keep local-only UI work in the route ledger. Mark the actual browser
-requests linked to that action; do not classify all traffic in its time window
+network-backed actions. Keep local-only UI work in the route ledger. Record the
+action that starts the business UC separately from prerequisites such as signing
+in or navigating to its page. If uncertain, propose the boundary and ask the
+engineer. This distinction is not permission to omit prerequisite traffic. Mark
+the browser requests linked to each action; do not classify all traffic in its time window
 as caused by it. For display, label all traffic within the step, including
 heartbeats; keep that map separate from causal marks. An automatic status poll
 remains part of the initiating action. If the user must click “Check status” to

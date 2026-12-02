@@ -5,7 +5,7 @@ from typing import cast
 
 import pytest
 
-from har2load.domain import Capture, Diagnostic, Exchange, Har2LoadError, JSONValue
+from har2load.domain import Capture, Diagnostic, Exchange, GroupingPolicy, Har2LoadError, JSONValue
 from har2load.grouping import StepGrouper
 
 
@@ -84,10 +84,32 @@ def test_non_object_raw_entry_does_not_crash(raw: JSONValue) -> None:
     assert result.groups[0].name == "Step_001"
 
 
-def test_ordering_uses_timestamp_then_source_index() -> None:
+def test_ordering_uses_original_index_even_when_capture_tuple_and_timestamps_disagree() -> None:
     result = StepGrouper().group(capture(exchange(2, 0, 1), exchange(0, 2, 3), exchange(1, 0, 1)))
-    assert result.ordered_exchange_ids == ("ex_1", "ex_2", "ex_0")
-    assert result.groups[0].id == "grp_ex_1"
+    assert result.ordered_exchange_ids == ("ex_0", "ex_1", "ex_2")
+    assert result.groups[0].id == "grp_ex_0"
+
+
+def test_late_backwards_start_disables_all_gaps_but_not_annotation_boundaries() -> None:
+    result = StepGrouper().group(capture(
+        exchange(0, 0, 1), exchange(1, 50, 51), exchange(2, 10, 11, " A "),
+        exchange(3, 100, 101), exchange(4, 200, 201),
+    ))
+    assert [group.exchange_ids for group in result.groups] == [
+        ("ex_0", "ex_1"), ("ex_2",), ("ex_3", "ex_4"),
+    ]
+    assert [group.name for group in result.groups] == ["Step_001", " A ", "Step_003"]
+    assert any(item.code == "grouping_start_regression" and item.entity_id == "ex_2"
+               for item in result.diagnostics)
+
+
+def test_legacy_missing_start_keeps_original_fallback_groups_and_diagnostics() -> None:
+    source = capture(exchange(0, 100, 101), exchange(1, 0, 1), exchange(2, None, None))
+    result = StepGrouper().group(source, policy=GroupingPolicy.LEGACY_TIMESTAMP)
+    assert result.ordered_exchange_ids == result.groups[0].exchange_ids == ("ex_0", "ex_1", "ex_2")
+    assert [item.code for item in result.diagnostics] == [
+        "grouping_order_fallback", "grouping_timing_unavailable",
+    ]
 
 
 def test_running_maximum_end_prevents_false_gap() -> None:
@@ -212,9 +234,9 @@ def test_missing_comment_key_is_unannotated() -> None:
     assert result.groups[0].name == "Step_001"
 
 
-def test_missing_end_does_not_prevent_timestamp_sorting() -> None:
+def test_missing_end_does_not_change_source_order() -> None:
     result = StepGrouper().group(capture(exchange(0, 10, None), exchange(1, 0, 1)))
-    assert result.ordered_exchange_ids == ("ex_1", "ex_0")
+    assert result.ordered_exchange_ids == ("ex_0", "ex_1")
     assert not any(item.code == "grouping_order_fallback" for item in result.diagnostics)
 
 

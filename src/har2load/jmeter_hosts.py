@@ -128,10 +128,14 @@ def _scalar_fields(tree: ET.Element, runtime: RuntimePlan) -> None:
         _property(sampler, DOMAIN, authority.original)
         _property(sampler, "HTTPSampler.protocol", scheme)
         _property(sampler, "HTTPSampler.port", authority.port)
-    for pre in tree.iter("JSR223PreProcessor"):
-        script = pre.find("stringProp[@name='script']")
-        assert script is not None
-        script.text = jmeter_runtime.HOST_DEFAULTS_SCRIPT
+    # Only request preparation materializes an address. Never rewrite the
+    # iteration initializer under a Flow Control Action.
+    for branch in tree.iter("hashTree"):
+        for node, children in zip(branch[::2], branch[1::2], strict=True):
+            if node.tag == "HTTPSamplerProxy":
+                script = children.find("JSR223PreProcessor/stringProp[@name='script']")
+                assert script is not None
+                script.text = jmeter_runtime.HOST_DEFAULTS_SCRIPT
 
 
 def _rows(tree: ET.Element, model: RequestPlan) -> Iterable[tuple[ET.Element, str]]:

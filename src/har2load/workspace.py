@@ -20,7 +20,7 @@ from typing import cast
 from uuid import uuid4
 
 from har2load import __version__
-from har2load.domain import Har2LoadError, JSONValue
+from har2load.domain import GroupingPolicy, Har2LoadError, JSONValue
 from har2load.serialization import canonical_bytes, metadata_object
 
 LOGGER = logging.getLogger(__name__)
@@ -28,6 +28,10 @@ MAX_CAPTURE_BYTES = 64 * 1024 * 1024
 MAX_METADATA_BYTES = 16 * 1024 * 1024
 MAX_HISTORY_BYTES = 64 * 1024 * 1024
 MAX_REVISIONS = 1000
+# Same revision layout as 2.0, but a distinct format pins the import grouping
+# policy. The producer version is not an import marker: edits update that field.
+_HAR_INDEX_FORMAT = "2.1"
+_REVISION_FORMATS = ("2.0", _HAR_INDEX_FORMAT)
 _MANIFEST_KEYS = {
     "schema_version", "workspace_id", "scenario_revision", "capture_sha256",
     "scenario_sha256", "producer_version",
@@ -75,12 +79,20 @@ class WorkspaceSnapshot:
     capture_sha256: str
     raw_bytes: bytes
     scenario: dict[str, JSONValue]
-    workspace_schema_version: str = "2.0"
+    workspace_schema_version: str = _HAR_INDEX_FORMAT
     initial_scenario_sha256: str = ""
     head_sha256: str | None = None
     history: tuple[dict[str, JSONValue], ...] = ()
     latest_revision: int = 1
     initial_scenario: dict[str, JSONValue] | None = None
+
+    @property
+    def grouping_policy(self) -> GroupingPolicy:
+        if self.workspace_schema_version == _HAR_INDEX_FORMAT:
+            return GroupingPolicy.HAR_INDEX
+        if self.workspace_schema_version in ("1.0", "2.0"):
+            return GroupingPolicy.LEGACY_TIMESTAMP
+        raise _invalid()
 
 
 @dataclass(frozen=True)
@@ -141,7 +153,7 @@ class WorkspaceStore:
         digest = hashlib.sha256(raw_bytes).hexdigest()
         workspace_id = f"ws_{digest}"
         manifest: dict[str, JSONValue] = {
-            "schema_version": "2.0",
+            "schema_version": _HAR_INDEX_FORMAT,
             "workspace_id": workspace_id,
             "scenario_revision": 1,
             "capture_sha256": digest,
@@ -208,12 +220,12 @@ class WorkspaceStore:
             raise Har2LoadError("WORKSPACE_UNSAFE_PATH", "Linked workspace roots are rejected.", 3)
         manifest = metadata_object(read_limited(path / "manifest.json", 8192, private=True))
         version = manifest.get("schema_version")
-        if version not in ("1.0", "2.0"):
+        if version not in ("1.0", *_REVISION_FORMATS):
             raise Har2LoadError(
                 "WORKSPACE_VERSION_UNSUPPORTED", "Unsupported workspace version.", 3
             )
         expected = _MANIFEST_KEYS | (
-            {"initial_scenario_sha256", "head_sha256"} if version == "2.0" else set()
+            {"initial_scenario_sha256", "head_sha256"} if version in _REVISION_FORMATS else set()
         )
         if set(manifest) != expected:
             raise Har2LoadError("WORKSPACE_INVALID", "Invalid workspace manifest fields.", 3)
@@ -227,7 +239,7 @@ class WorkspaceStore:
                 ("0.1.0a1",) if version == "1.0" else (
                     "0.2.0a1", "0.3.0a1", "0.4.0a1", "0.5.0a1", "0.6.0a1", "0.7.0a1",
                     "0.8.0a1", "0.9.0a1", "0.10.0a1", "0.11.0a1", "0.12.0a1", "0.13.0a1",
-                    "0.14.0a1", "0.15.0a1", __version__
+                    "0.14.0a1", "0.15.0a1", "0.16.0a1", "0.17.0a1", "0.18.0a1", __version__
                 )
             )
             or manifest.get("redaction") != "off"
@@ -237,7 +249,7 @@ class WorkspaceStore:
             raise _invalid()
         if version == "1.0" and manifest["scenario_revision"] != 1:
             raise _invalid()
-        if version == "2.0" and (
+        if version in _REVISION_FORMATS and (
             not _valid_digest(manifest["initial_scenario_sha256"])
             or (manifest["scenario_revision"] == 1 and manifest["head_sha256"] is not None)
             or (manifest["scenario_revision"] != 1 and not _valid_digest(manifest["head_sha256"]))
@@ -348,7 +360,7 @@ class WorkspaceStore:
     @staticmethod
     def check_change(snapshot: WorkspaceSnapshot, change: dict[str, JSONValue]) -> int | None:
         """Check idempotence BEFORE rejecting an old base revision."""
-        if snapshot.workspace_schema_version != "2.0":
+        if snapshot.workspace_schema_version not in _REVISION_FORMATS:
             raise Har2LoadError(
                 "WORKSPACE_READ_ONLY", "Legacy workspace is read-only; re-import into a new one.", 3
             )

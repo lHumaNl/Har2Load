@@ -107,3 +107,33 @@ Schema upgrades are explicit: 1.1→1.2 `upgrade_parameters`, 1.2→1.3
 `upgrade_extensions`, 1.3→1.4 `upgrade_extension_runtime`, 1.4→1.5
 `upgrade_native_inputs`. Inspect first and use only needed, approved audited
 operations. Do not opt old code into wrappers or invent initial values as an upgrade.
+
+## JMeter business layout
+
+Starting at 1.5, include `{"op":"upgrade_jmeter_layout"}` once, then
+`{"op":"set_jmeter_layout","layout": ...}` in the same or a later changeset.
+Keep the normal base revision, rationale, author and source evidence.
+Example layout (substitute stable IDs from the pinned workspace):
+
+```json
+{"uc_id":"UC1.3","name":"CreateBooking","prerequisites":["LOGIN_ID"],"steps":[
+  {"id":"fill","name":"FillData","controller":"TC","exchange_ids":["ROOM_ID"],
+   "substeps":[{"id":"select","name":"SelectRoom","exchange_ids":["ROOM_ID"]}]},
+  {"id":"save","name":"SaveBooking","controller":"SC","exchange_ids":["SAVE_ID"],"substeps":[]}
+]}
+```
+
+The order is prerequisites, then the original scenario's major steps. Their lists
+must cover the entire HAR exactly once; each nonempty substep list partitions its
+parent, not a second execution. Preserve local-only actions with empty lists if
+appropriate. Use unique stable node IDs; names and step IDs are ASCII identifiers,
+not captured text. The outer UC transaction always remains. `changes validate`
+before apply; verify `inspect --section jmeter-layout --workspace WS --revision REV`,
+then inspect the generated artifact. To remove the layout explicitly, set
+`"layout":null` in a new revision. Do not clear an approved layout as a workaround.
+
+To substitute a local donor TF for recorded login in a **derived JMX**, keep
+the recorded exchanges in this declaration. The [JMX-07 transfer plan](jmeter-composition.md#transfer-one-donor-test-fragment)
+selects prerequisite exchange IDs from this pinned layout; it is not a changeset
+and does not migrate the workspace. Do not remove modeled producers or bindings
+to force a replacement. A donor HTTP call is not a modeled extractor.
