@@ -12,8 +12,10 @@ The skill is external to the Python package; loading it does not install the CLI
 ## Locate the executable
 
 An existing HAR remains sufficient: do not open a browser as part of offline
-preparation. If given explicit source-index-to-step assignments for a raw capture,
-`annotate INPUT.har --steps steps.json --check` validates them; replace `--check`
+preparation. If `har2load-record finish` already published `annotated.har`,
+use its manifest path; do not annotate it again. **Optional custom workflow:**
+for an existing raw HAR and a hand-authored map of explicit assignments,
+`har2load annotate INPUT.har --steps custom-steps.json --check` validates the map; replace `--check`
 with `--output NEW.har` to publish a complete annotated copy when authorized.
 The map has `schema_version: "1.0"`, `capture_sha256` (raw bytes), and `steps`,
 each with a `label` and `entries` (zero-based indices in the original HAR array,

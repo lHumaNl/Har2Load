@@ -1,18 +1,31 @@
 # Capture notes — [UC / attempt]
 
-- **Run:** [date, clean run status; separate any discovery-only observations]
+- **Run:** [date, attempt, stock MCP or explicit fallback, finish/abort
+  status; separate ordinary Playwright discovery from observations in the clean
+  recorded context. Do not include session handles.]
 - **Evidence:** `raw.har` — SHA-256 `[hash of finalized file bytes]`. All `entries[i]`
   below use the **zero-based** `log.entries` array in that exact file.
 - **Derived input, if used:** [filename, SHA-256, source→derived index map or
   exclusion diff; identify which file each non-raw reference points to].
 - **Goal and completion:** [expected result; what actually appeared in the UI;
   what the traffic corroborates; what remains unverified].
+- **Finish gate:** [last action; terminal UI and asynchronous results; finite
+  requests drained, last required body verified, observation cutoff/deadline;
+  streams, failures or pending work; graceful close confirmed? Offline raw
+  body-check status, gap count and original indices. No payloads.]
+- **Display assignments:** [map filename and digest, policy, assigned/unassigned
+  counts; note prelude, ambiguous or conflicting rows using original indices.
+  Interactive labels reflect the active step at request start, not a causal claim.]
 
 ## Route and choices
 
 | Step | UI observed: trigger, options available for this object, actual choice | Expected → observed outcome | HAR verified: related entries or no distinct request observed |
 |---|---|---|---|
 | [number · action] | [describe meaningful choices and constraints; use safe aliases for private values] | [visible change or missing evidence] | [producer/consumer indices; distinguish a user click from auto-polling] |
+
+For a visual interaction, identify the control and resulting screen state, not
+replay coordinates. If the result was not seen, say so. A screenshot from
+discovery or a successful tool call is not a clean-run observation.
 
 ## Parameterization leads
 

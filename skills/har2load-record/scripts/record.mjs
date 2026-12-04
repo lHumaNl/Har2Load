@@ -171,9 +171,10 @@ async function readCapture(path) {
   check(info.isFile() && info.size <= MAX_CAPTURE);
   const raw = await readFile(path);
   check(raw.length === info.size);
-  const entries = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw)).log.entries;
+  const document = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw));
+  const entries = document.log.entries;
   check(Array.isArray(entries) && entries.length <= MAX_REQUESTS);
-  return { capture_sha256: digest(raw), entries, size: raw.length };
+  return { capture_sha256: digest(raw), entries, document, size: raw.length };
 }
 
 function checkRenderedSize(size, entries, steps) {
@@ -209,9 +210,17 @@ async function prepare(dir, path, journal) {
 
 async function publish(dir, journal, result) {
   await writeFile(join(dir, 'journal.json'), json({ steps: [...journal.steps.values()] }), PRIVATE_FILE);
+  await publishManifest(dir, result);
+}
+
+async function publishManifest(dir, result, signal) {
   // The final name is either absent or complete, even if a write fails.
   const pending = join(dir, '.manifest.pending');
+  signal?.throwIfAborted();
   await writeFile(pending, json(result), PRIVATE_FILE);
+  signal?.throwIfAborted();
+  // Dispatching this atomic link is the commit point. Later cancellation is not rollback:
+  // if the reply is lost, verify manifest.json and its digests in the private directory.
   await link(pending, join(dir, 'manifest.json'));
   await unlink(pending).catch(() => {}); // Publication already succeeded.
 }
@@ -239,4 +248,14 @@ export async function recordUC({ browser, directory, run }) {
   await publish(dir, journal, result).catch(() => { throw new Error('Recorder publication incomplete.'); });
   if (result.status === 'failed') throw new Error('Recording failed; preserve the partial directory.');
   return result;
+}
+
+// Shared limits and HAR identity primitives, not a second causal-mark API.
+export { MiB, MAX_STEPS, MAX_REQUESTS, PRIVATE_FILE, check, digest, json, validLabel,
+  indexTraffic, reconciled, readCapture, checkRenderedSize, publishManifest };
+
+// Keep the legacy standalone callback helper usable without loading the interactive module.
+export async function startSession(options) {
+  const session = await import('./session.mjs');
+  return session.startSession(options);
 }

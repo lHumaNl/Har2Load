@@ -12,6 +12,11 @@ language. Do not require the user to run `import` before invoking this skill.
 ## Choose the mode and read the relevant references
 
 - **Prepare** by default when asked to turn HAR recordings into artifacts.
+- **Recorder handoff:** use the verified `annotated.har` identified by
+  `har2load-record finish`. Its built-in JS annotator already applied the step
+  labels. Do not write another map or run Python annotation as a routine step.
+  For custom labels on an existing HAR, the optional offline Python command
+  `har2load annotate` accepts a separately authored step map; see [cli.md](references/cli.md).
 - **Review only** when asked to inspect/critique existing work: follow
   [review.md](references/review.md); do not import, apply, generate outputs or edit files.
 - Read [intake.md](references/intake.md) before interpreting multiple recordings.

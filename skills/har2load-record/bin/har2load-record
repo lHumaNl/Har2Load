@@ -1,0 +1,6 @@
+#!/usr/bin/env node
+// Keep this extensionless executable usable from PATH or through a symlink.
+import('../scripts/recorder-cli.mjs').then(({ main }) => main(process.argv.slice(2))).catch(() => {
+  process.stdout.write('{"error":"CLI_FAILED"}\n');
+  process.exitCode = 2;
+});

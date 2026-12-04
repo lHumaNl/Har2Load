@@ -4,23 +4,52 @@
    mapping, tool version, completion evidence and hashes inside the approved
    private storage. Preserve distinct attempts. Do not include account values,
    bodies or session-bearing URLs in filenames, comments or status messages.
-2. **Keep two maps.** Preserve the recorder's `steps.json` and any reviewed causal
-   assignments: these describe which requests the action triggered. For the full
-   Fiddler review create a separate `display-steps.json` of the same schema.
-   Label **every request started in a step's display interval**, including CSS,
-   analytics and idle `/ping`. Use the recorded starts of consecutive steps as
-   boundaries; the last extends through the end of the run. Use request start,
-   not response finish. Keep an explicitly separate idle/prelude interval distinct;
-   if boundaries are unknown or clocks disagree, ask rather than inventing them.
-   Use original zero-based `log.entries` indices. A display label is neither
-   causal evidence nor an instruction to keep a request in the load model.
-3. **Check the display map before handoff.** `display-steps.json` is bound to the SHA-256 of the
-   exact HAR bytes. Version `1.0` has `capture_sha256` and `steps` (each with one
+2. **Identify what `steps.json` means for this attempt.**
+   - **Stock MCP (default):** Use locally recorded step boundaries and the raw
+     HAR's original indices/start times. The numbers in an MCP network list
+     are not HAR indices. `har2load-record finish --id "$REC"` publishes the
+     CLI manifest and identifies the raw, map and annotated paths. Never
+     edit the step log, invent missing assignments, or overwrite old files.
+   - **Older adapter artifacts only:** With `assignment_policy: request_start_display_v1`,
+     `steps.json` **is the display map**. It labels matched requests by the step
+     active when they started, including CSS, analytics and idle `/ping`. It does
+     not mark causal requests. Review the unassigned indices in `journal.json`,
+     including ambiguous matches and traffic before the first step; retain those
+     rows unchanged. Do not assign by adjacency or response completion time.
+   - **Legacy `recordUC` fallback:** Its `steps.json` contains explicit request
+     marks, not display intervals. Preserve it; if a colour-coded review is needed,
+     prepare a separate `display-steps.json` for requests whose start interval is
+     supported by the evidence. Keep prelude traffic distinct; leave unknowns open.
+   - **All modes:** Use original zero-based `log.entries` indices. Put reviewed
+     causal evidence in `capture-notes.md`; a display label alone neither proves
+     causality nor selects traffic to keep in a load model.
+3. **Verify publication before handoff.** For stock MCP, verify the [finish
+   gate](capture.md#finish-gate-observe--drain--close--verify), raw SHA-256,
+   body audit and UC coverage. An absent expected transaction cannot be
+   detected by a body-only audit. For older adapter captures, require a
+   final `manifest.json`; verify its `capture_sha256`, `steps_sha256`,
+   `journal_sha256` and `annotated_sha256` against the files. An interactive
+   `review_required` result with no assignments has neither map nor annotated
+   file: verify the available digests and leave attribution open. Check status and
+   counts; `review_required` needs reconciliation and `recorded` is not business
+   acceptance. Abort, missing manifest, or partial files: preserve the attempt
+   as incomplete. Do not overwrite or finish it manually as if the recorder succeeded.
+
+   The display map binds to the SHA-256 of the exact raw HAR bytes.
+   Version `1.0` has `capture_sha256` and `steps` (each with one
    `label` and `entries`). Use the same label on all assigned records of one step;
    do not append confidence, colour or resource type to `entry.comment`. `annotate`
    in Har2Load 0.15+ preserves all entries, refuses stale pins/conflicting comments
-   and does not filter. Use a verified executable; if not installed report the
-   raw/map handoff and the missing capability rather than rewriting the original.
+   and does not filter. The recorder implements the same byte-preserving
+   annotation locally; it does not call the Python command.
+
+   For an optional independent check when Python Har2Load is installed, use
+   `har2load annotate raw.har --steps steps.json --check` with the paths from the
+   finish manifest to compare the preview digest with the **existing** `annotated.har`.
+   Do not require this Python check for a normal recorder handoff.
+   For **custom offline annotation** of an existing raw HAR, you may hand-author
+   `display-steps.json` using the schema above and explicit assignments. Use a
+   new output path (never replace the recorder's copy). For example:
 
    ```sh
    har2load annotate raw.har --steps display-steps.json --check

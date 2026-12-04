@@ -192,14 +192,30 @@ means the output exists. Verify its hash against `--check` and inspect the priva
 directory before cleanup. Annotation is not a workspace import preflight: import
 also has separate model and metadata limits.
 
-To **record a new** browser UC rather than annotate an existing capture, use the
-separate [har2load-record skill](skills/har2load-record/SKILL.md). It guides browser
-discovery, a fresh full-HAR context, explicit step marking, and critic handoff.
-The recording agent writes a private `capture-notes.md` beside the raw capture:
-observed UI choices, HAR-pinned field references, parameterization suggestions
-and decisions still needed. The CLI does not generate or require these notes.
-Its optional Node/Playwright helper is distributed with that skill, not the Python
-wheel. Offline preparation never implicitly starts this workflow.
+To **record a new browser UC**, use the separate [har2load-record skill](skills/har2load-record/SKILL.md).
+Use one ordinary Playwright MCP with vision, a fresh context and an embedded
+HAR started before navigation. The skill includes a local POSIX CLI (not part
+of the Python wheel). `har2load-record hook-path` prints the absolute filename
+for the existing MCP's `--init-page` option. Read `ctx_…` from the fresh blank page;
+`har2load-record contexts` lists live contexts available to claim. Run
+`har2load-record start --context "$CTX" "Scenario" --step "First step"`,
+then `step --id "$REC" "Next step"` **before** its action. `list` recovers the
+IDs and current step labels of concurrent recordings. At the
+end, leave the browser open while outstanding requests finish, acknowledge
+`har2load-record prepare-close --id "$REC"` and immediately close it
+gracefully to flush the HAR, then run `har2load-record finish --id "$REC"`
+to audit the saved `raw.har` and write the annotated copy using its built-in
+JS annotator. No Python installation is needed for this workflow. The
+standalone Python `har2load annotate` above remains available for existing HARs.
+A visible success
+or HTTP 200 alone is not a finish signal. See the [setup, finish gate and timeout policy](skills/har2load-record/references/capture.md).
+
+On finish, review the private full HAR, its digest-pinned display map and the
+annotated copy where available. A step label says when a request **started**,
+not which click caused it; ambiguous requests stay in the HAR. The recording agent
+writes `capture-notes.md` beside it with the observed UI result, corroborating HAR
+entries and open questions. The local body checker ships with the skill, not the
+`0.19.0a1` Python wheel. Offline preparation never starts a browser or authorizes a live run.
 
 ### Optional Fiddler Classic review copy
 

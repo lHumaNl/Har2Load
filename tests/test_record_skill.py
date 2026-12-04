@@ -11,8 +11,14 @@ ROOT = Path(__file__).resolve().parents[1] / "skills" / "har2load-record"
 
 def test_record_skill_package_is_self_contained():
     expected = {"SKILL.md", "references/capture.md", "references/review.md", "scripts/record.mjs",
+                "scripts/session.mjs", "scripts/check-bodies.mjs", "bin/har2load-record",
+                "scripts/context-hook.cjs", "scripts/context-rpc.mjs", "scripts/registry.mjs",
+                "scripts/recorder-cli.mjs", "scripts/finish-recording.mjs",
+                "scripts/annotation.mjs", "scripts/body-audit.mjs",
                 "references/capture-notes-template.md"}
-    assert {p.relative_to(ROOT).as_posix() for p in ROOT.rglob("*") if p.is_file()} == expected
+    files = {p.relative_to(ROOT).as_posix() for p in ROOT.rglob("*")
+             if p.is_file() and p.name != ".DS_Store"}  # Finder metadata is not packaged.
+    assert files == expected
     index = (ROOT / "SKILL.md").read_text()
     assert index.startswith("---\nname: har2load-record\ndescription: ")
     for target in re.findall(r"\]\(([^)]+)\)", index):
