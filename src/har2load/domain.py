@@ -89,6 +89,7 @@ class Har2LoadError(Exception):
     def __init__(
         self, code: str, message: str, exit_code: int = 2, *,
         workspace_id: str | None = None, scenario_revision: int | None = None,
+        entity_id: str | None = None, location: str | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
@@ -96,3 +97,5 @@ class Har2LoadError(Exception):
         # Safe snapshot context, captured at rejection rather than reread later.
         self.workspace_id = workspace_id
         self.scenario_revision = scenario_revision
+        self.entity_id = entity_id
+        self.location = location

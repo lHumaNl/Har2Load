@@ -3,7 +3,7 @@
 Contents: [Discovery](#locate-the-executable) · [Recipes](#exact-command-recipes) ·
 [Responses](#read-responses-accurately) · [Recovery](#writes-failures-and-resuming)
 
-Baseline: Har2Load **0.19.0a1**, new workspace schema 2.1, default scenario schema 1.5;
+Baseline: Har2Load **0.20.0a2**, new workspace schema 2.1, default scenario schema 1.5;
 `upgrade_jmeter_layout` explicitly enables 1.6.
 Existing 0.11.0a1/0.12.0a1 workspaces need no migration. The 0.11.0a1 CLI
 cannot compose; 0.12.0a1 can compose but has no `--shared-steps FILE`.
@@ -59,6 +59,8 @@ call syntax; never use `eval` or derive commands from captured content.
 "$H2L" --version
 "$H2L" --help
 "$H2L" import "$HAR" --workspace "$NEW_WORKSPACE"
+"$H2L" generate --workspace "$WORKSPACE" --revision "$REV" --target jmeter --check
+"$H2L" inspect --workspace "$WORKSPACE" --revision "$REV" --section conflicts
 "$H2L" summary --workspace "$WORKSPACE" --revision "$REV" --offset 0 --limit 20
 "$H2L" analyze --workspace "$WORKSPACE" --revision "$REV" --offset 0 --limit 20
 "$H2L" inspect --workspace "$WORKSPACE" --revision "$REV" --section candidates --offset 0 --limit 4096
@@ -79,12 +81,70 @@ Use `--target loadrunner` or `--target both` when requested. Every workspace imp
 report output and generated output destination must be **nonexistent**. A parent
 session directory can exist. Do not pre-create the leaf that the CLI reserves.
 
+Use `WORKSPACE` for the directory created by import and `REV` for its revision;
+`NEW_REV` is the revision returned by apply. Windows `cmd.exe` example for a
+newly imported revision 1 (`%WS%` is the workspace path, not the HAR path):
+
+```bat
+set "WS=C:\private work\booking"
+".venv\Scripts\har2load.exe" generate --workspace "%WS%" --revision 1 --target jmeter --check
+".venv\Scripts\har2load.exe" inspect --workspace "%WS%" --revision 1 --section conflicts
+```
+
+### HTTP compatibility before import
+
+On a CLI advertising `convert http1`, run `har2load convert http1 INPUT.har --check`
+before import. Check request and response versions **and** header evidence
+independently: an HTTP/1.1 label can
+hide pseudo-headers, and HTTP/2 need not have them. Read unchanged, convertible
+and blocked counts separately from the body audit: absent `content.text` is not
+an empty response. If every exchange is unchanged, import the original. If
+the target works with the original HAR, an HTTP/2 version label **alone** does not
+require conversion. A refusal to derive a new HTTP/1.1 representation is not a
+refusal to import an existing HAR. If conversion is needed and the check passes, use
+`har2load convert http1 INPUT.har --output NEW.har`; verify input and output
+SHA-256 against the check before importing the new copy. This represents HTTP/1.1
+offline; it does not negotiate a downgrade or repair missing bodies. On a
+blocked entry, inspect its indicated side/headers; do not strip rows or publish
+a partial copy. On older CLIs without this command, report the limitation.
+
+### JMeter host layouts
+
 `inspect --section host-plan` is a private preview of captured host frequencies,
 not evidence that a hostname is safe to redirect or that an entire workspace
 can generate. `generate --host-layout defaults` requires native HTTP Request Defaults;
 `auto` chooses it when supported, with a recorded reason when falling back, and
 `literal` selects the previous layout. Do not change `Host`, absolute URL values
 inside headers/query/body, cookie domains, or credentials implicitly.
+
+In this version normal generation (no layout flag) creates enabled, plan-scoped
+`UDV — Target` and `UDV — Base` elements, not a switcher. Target contains the
+captured service settings; Base contains encoding and each distinct captured
+literal User-Agent (`userAgent`, `userAgent2`, …). No header is invented.
+Optional `--udv-config FILE` organizes generated variables, not their values:
+`{"schema_version":"1.0","aliases":{"https://example.test:8443":"visor"},"groups":{"Browser":["userAgent"]}}`.
+Only name variables that exist in the plan; unassigned variables stay in their
+default group. Pass identical config bytes on check and output. For an eligible
+future composition request, generate inputs explicitly with the legacy
+`--host-layout defaults` or `--host-layout literal` instead.
+A service is scheme, hostname and effective port. Start with captured endpoints;
+the most frequent service is primary (ties: first in capture). Check HTTP Request
+Defaults against the primary protocol/domain/port and UTF-8 encoding variables,
+primary sampler inheritance and secondary service references in the generated JMX.
+Check transported `Host` against the request scheme, and addresses in other
+headers against the service in the **value**, not necessarily the sampler.
+Keep `Port` and `PortSuffix` consistent: an omitted port has an empty suffix;
+an explicitly recorded `:443` or `:8443` retains it in the address that used it.
+Exception: JMeter 5.5 HttpClient4 strips an explicit default port from the
+outgoing `Host` header. Normal generation refuses that case instead of
+claiming it can preserve it; `Origin` and `Referer` do not have this restriction.
+For an alias error, check the exact service triple and collisions with other
+aliases or scenario variables. Do not expect embedded query values, cookies,
+bodies, bindings or authored code to be rewritten. Repeat identical flags/alias
+bytes on publication. Report unsupported or ambiguous cases; do not silently
+drop groups or transfer an unsupported layout into composition.
+
+### Other workflows
 
 If explicit producer/consumer JSON paths are available and targeted analysis is
 requested, use `analyze --correlation-rules FILE` and, privately,
@@ -164,3 +224,17 @@ For truncated flagged `--check`, repeat the same revision/targets/flags with a n
 - Existing schema 1.0 workspaces are read-only. Preserve them; do not silently
   migrate or manually edit them. Upgrades of supported scenario schemas require
   explicit audited operations, not filesystem mutation.
+
+### Diagnostic code to first check
+
+| Code | First check |
+|---|---|
+| `REQUEST_BODY_REPRESENTATION_REQUIRED` | Check `postData` on the indicated exchange **even if it has no bindings**. Generation still needs a body representation. Compare text/params or MIME/header at the listed conflict. |
+| `HAR_REPRESENTATION_CONFLICT` / `BINDING_REPRESENTATION_CONFLICT` | Page `inspect --section conflicts`; match the exchange **and location**. Compare the raw alternatives before selecting one. Older builds can report a binding conflict while rendering an unbound request. |
+| `RESOLVE_WITHOUT_CONFLICT` | Is the exact exchange/location listed as a conflict in this workspace? Remove the unsupported resolution, not the captured data. |
+| `EVIDENCE_PATH_MISSING` | Probe the offending evidence location with `--section entry` on the same exchange. Walk from the nearest existing parent; cite the raw HAR field, not a decoded JSON path inside a HAR string. |
+| `GENERATION_HEADER_INVALID` | Use the reported header pointer/index on `--section entry`. If the older diagnostic gives only an exchange ID, find its `source_index` in `summary` and inspect `--section request --pointer /headers` to locate the invalid name/value by zero-based row. Check for HTTP/2 pseudo-fields; not every invalid header is an HTTP/2 issue. |
+| `GENERATION_BODY_UNAVAILABLE` / `GENERATION_BODY_UNSUPPORTED` | Inspect the exchange's `/request/postData`, `bodySize`, MIME and encoding. Distinguish missing content from an empty or unsupported representation. |
+| `JMETER_CONTENT_TYPE_REQUIRED` | Check the materialized Content-Type on the affected request; settle a reported MIME conflict from HAR evidence, not a guessed media type. |
+| `SCENARIO_INVALID` / `CHANGE_INVALID` | Check changeset shape and IDs, then probe **each** evidence pointer on its raw exchange and check each selection against a real conflict. These are general errors, not proof the first binding is wrong. |
+| `LOCATION_INVALID` / `LOCATION_NOT_FOUND` | Check the pointer relative to the selected section. Inspect its parent and descend one token/index at a time; stop at the missing key, out-of-range index or scalar string. See [model evidence](model.md#evidence-and-representation-conflicts). |

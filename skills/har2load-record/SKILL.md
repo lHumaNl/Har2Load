@@ -108,7 +108,10 @@ remains part of the initiating action. If the user must click “Check status”
 request the result, record that interaction as its own step, not as automatic polling.
 Keep expected and observed results in the private ledger with
 no raw credentials. Stop on a materially different route. Wait for the business
-completion condition. **Do not close at the last click, visible confirmation
+completion condition. For a UC that sets a business field, note the expected
+field and object before submission; check the submitted field and what the
+resulting response, readback or specific UI display actually confirms.
+**Do not close at the last click, visible confirmation
 or HTTP 200.** Keep recording while finite requests finish; verify the late
 responses, run `har2load-record prepare-close --id "$REC"`, immediately
 close the recorded context gracefully through its MCP, then run

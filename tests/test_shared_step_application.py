@@ -31,7 +31,8 @@ def make_inputs(tmp_path, *, different_region=False):
         source.write_text(json.dumps({"log": {"entries": entries}}))
         ws, out = tmp_path / ("ws" + label), tmp_path / label
         app.import_capture(source, ws)
-        assert app.generate(ws, output=out, targets=("jmeter",))["status"] != "error"
+        result = app.generate(ws, output=out, targets=("jmeter",), host_layout="defaults")
+        assert result["status"] != "error"
         report = json.loads((out / "report.json").read_bytes())
         ids = [g["id"] for g in report["scenario"]["groups"]]
         assert len(ids) == 4

@@ -8,8 +8,10 @@
    --id "$REC"` identifies the raw, map and annotated paths. A `steps.json`
    assignment uses the step active at request start and a zero-based index
    in the original `log.entries`, not the number in an MCP network list.
-   This includes background traffic; keep causal evidence in `capture-notes.md`.
-   Leave ambiguous rows unchanged. Never edit the step log or overwrite old files.
+   This is an **interval mark**, not a causal mark. In `capture-notes.md`, cite
+   the trigger and matching request/response field or downstream use for a
+   **causal link**. Keep the display label on in-window background traffic
+   without attributing it to the click. Never edit the step log or overwrite old files.
 3. **Verify publication before handoff.** Verify the [finish
    gate](capture.md#finish-gate-observe--drain--close--verify), raw SHA-256,
    body audit and UC coverage. An absent expected transaction cannot be
@@ -84,6 +86,12 @@
    timing validation). Retain recorded timings as evidence, not recorder think-time
    to copy into a load scenario. Check upload → consumer dependencies, terminal business
    evidence vs merely successful HTTP, importability, exclusions and ambiguity.
+   For a field-setting UC, compare the selected input with the field in the
+   final write and the same object's final field in a response/readback or UI.
+   Cite the exact HAR digest, entry index and field path, or identify the UI
+   observation separately. A queued job, successful save status or success
+   banner alone does not prove that field persisted. If only submission was
+   observed, hand off “sent; final field not confirmed”, not a passing field check.
    If authorized to visit the stand, use a separate new session; check the
    observed UI/result, don't repeat a mutation or cleanup on the strength of
    inspection permission. Return `ready for handoff`, `incomplete capture`, or

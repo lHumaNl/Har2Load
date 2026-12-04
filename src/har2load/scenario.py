@@ -211,8 +211,12 @@ class _Source:
         return exchange
 
     def conflict(self, value: dict[str, JSONValue]) -> Exchange:
-        _require(_key(value) in self.keys)
-        return self.exchange(value.get("exchange_id"))
+        exchange = self.exchange(value.get("exchange_id"))
+        if _key(value) not in self.keys:
+            raise Har2LoadError("RESOLVE_WITHOUT_CONFLICT",
+                                "Select an existing conflict from inspect --section conflicts.", 3,
+                                entity_id=exchange.id, location=_text(value["location"]))
+        return exchange
 
     def order(self, value: JSONValue) -> tuple[int, str]:
         item = _object(value)
@@ -328,7 +332,13 @@ def _evidence(document: dict[str, JSONValue], source: _Source) -> None:
     for item in _array(document["evidence"]):
         reference = _object(item)
         exchange = source.exchange(reference["exchange_id"])
-        _lookup(exchange.raw, _pointer(reference["location"]))
+        pointer = _pointer(reference["location"])
+        try:
+            _lookup(exchange.raw, pointer)
+        except Har2LoadError:
+            raise Har2LoadError("EVIDENCE_PATH_MISSING",
+                                "Evidence pointer does not exist in this original HAR entry.", 3,
+                                entity_id=exchange.id, location=pointer) from None
 
 
 def _rename(scenario: dict[str, JSONValue], operation: dict[str, JSONValue]) -> None:

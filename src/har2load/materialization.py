@@ -155,6 +155,7 @@ class _Request:
         self.views, self.exchange = views, exchange
         self.request = _object(_object(exchange.raw).get("request"))
         self.bindings, self.variables, self.decisions = bindings, variables, decisions
+        self.bound_header_positions: list[int] = []
 
     def bindings_for(self, area: str) -> list[dict[str, JSONValue]]:
         return [binding for binding in self.bindings
@@ -304,22 +305,40 @@ class _Request:
             raise _bad("GENERATION_LIMIT")
         pairs: list[tuple[str, str]] = []
         size = 0
-        for item in headers:
-            name = _text(item.get("name"))
+        for index, item in enumerate(headers):
+            try:
+                name = _text(item.get("name"))
+            except Har2LoadError:
+                raise Har2LoadError("GENERATION_HEADER_INVALID",
+                                    "Expected a supported header name string.", 3,
+                                    location=f"/request/headers/{index}/name") from None
             # Keep the original index but never interpret or transport discarded cookie data.
-            value = "" if name.lower() == "cookie" else _text(item.get("value"))
-            if (not _TOKEN.fullmatch(name) or not value.isascii()
+            try:
+                value = "" if name.lower() == "cookie" else _text(item.get("value"))
+            except Har2LoadError:
+                raise Har2LoadError("GENERATION_HEADER_INVALID",
+                                    "Expected a supported header value string.", 3,
+                                    location=f"/request/headers/{index}/value") from None
+            if not _TOKEN.fullmatch(name):
+                message = ("HTTP pseudo-header is not an HTTP/1 field; run convert http1 --check."
+                           if name.startswith(":") else "Header name is not an HTTP token.")
+                raise Har2LoadError("GENERATION_HEADER_INVALID", message, 3,
+                                    location=f"/request/headers/{index}/name")
+            if (not value.isascii()
                     or any(ord(c) < 32 and c != "\t" or ord(c) == 127 for c in value)):
-                raise _bad("GENERATION_HEADER_INVALID")
+                raise Har2LoadError("GENERATION_HEADER_INVALID",
+                                    "Header value is not supported ASCII field text.", 3,
+                                    location=f"/request/headers/{index}/value")
             size += len(name) + len(value)
             if size > MAX_TEXT_BYTES:
                 raise _bad("GENERATION_LIMIT")
             pairs.append((name, value))
-        managed = _MANAGED | {token.strip().lower() for name, value in pairs
-                               if name.lower() == "connection" for token in value.split(",")}
+        nominated = {token.strip().lower() for name, value in pairs
+                     if name.lower() == "connection" for token in value.split(",")}
+        managed = _MANAGED | nominated
         replacements = self.indexed("request_header")
         choice = self.views.selection(self.exchange.id, "/request/postData/mimeType")
-        result = []
+        result: list[tuple[str, str]] = []
         for index, (name, original) in enumerate(pairs):
             lower = name.lower()
             if lower == "cookie":
@@ -337,6 +356,8 @@ class _Request:
                     raise _bad("GENERATION_MANAGED_HEADER_BINDING")
                 _decision(self.decisions, {"kind": "managed_header_omitted",
                     "exchange_id": self.exchange.id, "index": index, "name": name,
+                    **({"connection_nominated": True} if lower in nominated else {}),
+                    **({"retained_before": len(result)} if lower == "host" else {}),
                     "policy": "managed_headers_v1"})
                 continue
             if lower == "content-type" and choice and (
@@ -346,9 +367,13 @@ class _Request:
             value = replacements.get(index, original)
             if (not value.isascii()
                     or any(ord(c) < 32 and c != "\t" or ord(c) == 127 for c in value)):
-                raise _bad("GENERATION_HEADER_INVALID")
+                raise Har2LoadError("GENERATION_HEADER_INVALID",
+                                    "Materialized header value is not supported ASCII.", 3,
+                                    location=f"/request/headers/{index}/value")
             if lower == "content-encoding" and value.lower() != "identity":
                 raise _bad("GENERATION_BODY_UNSUPPORTED")
+            if index in replacements:
+                self.bound_header_positions.append(len(result))
             result.append((name, value))
         content_types = [value for name, value in result if name.lower() == "content-type"]
         if len(content_types) > 1:
@@ -385,7 +410,8 @@ class _Request:
                 "exchange_id": self.exchange.id, "location": item["location"]})
         return NativeRequest(self.exchange.id, group_id, method, url, headers, body, kind,
                              label_path_bindings=self.label_bindings("request_path"),
-                             label_query_bindings=self.label_bindings("request_query"))
+                             label_query_bindings=self.label_bindings("request_query"),
+                             bound_header_positions=tuple(self.bound_header_positions))
 
 
 class RequestMaterializer:
@@ -415,7 +441,8 @@ class RequestMaterializer:
         try:
             BindingLocations().validate(parameters, capture, selections)
         except Har2LoadError as error:
-            return RequestPlan((), groups, (Diagnostic(error.code, "error", str(error)),))
+            return RequestPlan((), groups, (Diagnostic(error.code, "error", str(error),
+                                                       error.entity_id, error.location),))
         views = SourceViews(capture, selections)
         group_ids = {entity: group.id for group in groups for entity in group.exchange_ids}
         bindings = _objects(parameters["bindings"])
@@ -443,7 +470,15 @@ class RequestMaterializer:
                     raise _bad("GENERATION_LIMIT")
                 requests.append(request)
             except Har2LoadError as error:
-                diagnostics.append(Diagnostic(error.code, "error", str(error), entity_id=entity))
+                if (error.code == "BINDING_REPRESENTATION_CONFLICT" and error.location in
+                        ("/request/postData/params", "/request/postData/mimeType")):
+                    diagnostics.append(Diagnostic("REQUEST_BODY_REPRESENTATION_REQUIRED", "error",
+                        "Select the request-body representation even when no field is bound; "
+                        "inspect --section conflicts lists the recorded options.",
+                        entity_id=entity, location=error.location))
+                else:
+                    diagnostics.append(Diagnostic(error.code, "error", str(error),
+                                                  entity_id=entity, location=error.location))
                 if error.code == "GENERATION_LIMIT":
                     break
         try:

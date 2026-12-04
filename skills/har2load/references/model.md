@@ -53,6 +53,47 @@ operation: author actual variables/extractors/bindings. Do not invent `accept_ca
 Group renaming uses `{"op":"rename_group","group_id":"GROUP_ID","name":"Agreed label"}`;
 it does not reorder requests, create a new UC container or merge workspaces.
 
+## Evidence and representation conflicts
+
+`evidence[].location` is an RFC 6901 pointer into **one original HAR entry**
+identified by `exchange_id`. For a JSON request carried in `postData.text`,
+cite `/request/postData/text`; that field is a string in the HAR.
+`/request/postData/text/token` does not exist just because the string decodes
+to an object with `token`. The **binding** may use `/token` in the selected
+parsed JSON view. Test evidence with `inspect --exchange ID --section entry
+--pointer /request/postData/text` at the pinned workspace/revision. Do not
+prefix the pointer with `/log/entries/N` or substitute an analyzer/report path.
+
+Use `resolve_representation` only for an unresolved `(exchange_id, location)`
+listed by `inspect --section conflicts`. For `/request/postData/params`, compare
+the recorded `text` against the ordered `params`: consider the MIME, repeated
+names, encoding and the intended submission before choosing `text` or `params`.
+For example, if the captured text is confirmed as the submitted form, use
+`{"op":"resolve_representation","exchange_id":"ID","location":"/request/postData/params","representation":"text"}`.
+The conflict location identifies the disagreement; the evidence can point
+to the text that justifies the choice. This matters even without a binding:
+generation must render that request too. For a MIME conflict, a `header`
+selection needs the **absolute zero-based index** of the chosen `Content-Type`
+in the corresponding raw headers array. Do not add blanket resolutions for
+all bodies. If the alternatives imply different requests and neither is
+substantiated, leave the conflict open and ask which was intended.
+
+## Remap after reimport
+
+HTTP/1 conversion keeps entry order, but removing pseudo-headers can move an
+ordinary header within `/request/headers`. Verify the original header **name,
+occurrence and meaning** before reusing a header-index binding or evidence pointer.
+
+Keep the old workspace and history. In the **new** workspace, map `source_index`
+(zero-based original entry position, not display order) to the new exchange ID
+from `summary`; use a verified old-to-new index map if entries were filtered.
+Check method, path, business step and producer/consumer field for each mapping.
+Even an order-preserving HTTP/1 conversion can change header indices. Recheck
+group IDs, header/binding positions, evidence pointers and which conflicts still
+exist. Create new audited changesets against the new base revision; run
+`changes validate` before apply. Never replay an old change by replacing the
+workspace path or globally substituting IDs.
+
 ## Selectors, types and bindings
 
 - Body JSON: `area: response_body`, selector

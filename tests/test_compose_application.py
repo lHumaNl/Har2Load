@@ -33,7 +33,7 @@ def make_bundle(root, name, target="jmeter", *, query=""):
         "response": {"status": 200, "content": {"mimeType": "text/plain", "text": "ok"}}}]}}))
     app.import_capture(source, ws)
     targets = ("jmeter", "loadrunner") if target == "both" else (target,)
-    assert app.generate(ws, output=bundle, targets=targets)["status"] != "error"
+    assert app.generate(ws, output=bundle, targets=targets, host_layout="auto")["status"] != "error"
     return bundle
 
 
@@ -101,16 +101,16 @@ def test_historical_producer_cannot_claim_endpoint_policy(
 def static_binding_bundles(root: Path) -> tuple[Path, Path, Path]:
     app, workspace, producer, _ = setup(root)
     bundles = tuple(root / name for name in ("plain", "named", "renamed"))
-    app.generate(workspace, targets=("jmeter",), output=bundles[0])
+    app.generate(workspace, targets=("jmeter",), output=bundles[0], host_layout="defaults")
     record = variable(name="item", source={"kind": "literal", "value": "create"})
     location = binding(exchange_id=producer, location={"area": "request_path", "index": 0})
     operations = [{"op": "upsert_variable", "variable": record},
                   {"op": "upsert_binding", "binding": location}]
     app.changes_apply(workspace, changes(root, producer, operations))
-    app.generate(workspace, targets=("jmeter",), output=bundles[1])
+    app.generate(workspace, targets=("jmeter",), output=bundles[1], host_layout="defaults")
     operations = [{"op": "upsert_variable", "variable": {**record, "name": "other"}}]
     app.changes_apply(workspace, changes(root, producer, operations, "rename", 2))
-    app.generate(workspace, targets=("jmeter",), output=bundles[2])
+    app.generate(workspace, targets=("jmeter",), output=bundles[2], host_layout="defaults")
     return bundles
 
 
@@ -262,7 +262,7 @@ def test_query_policy_must_match_label_and_pinned_static_bindings(
     app.changes_apply(ws, changes(tmp_path, exchange, operations))
     with monkeypatch.context() as patch:
         force_policy(patch, include_query=True)
-        app.generate(ws, output=b, targets=("jmeter",))
+        app.generate(ws, output=b, targets=("jmeter",), host_layout="defaults")
     invoke(capsys, a, b, "--check")
     manifest = json.loads((b / "manifest.json").read_bytes())
     report = json.loads((b / "report.json").read_bytes())
@@ -413,7 +413,8 @@ def test_genuine_partial_accepted_but_aggregate_status_must_be_consistent(tmp_pa
 
     app, ws, producer, _ = setup(tmp_path, host_only=True)
     a = tmp_path / "partial"
-    result = app.generate(ws, output=a, initial_cookies=(producer + ":/response/cookies/0",))
+    result = app.generate(ws, output=a, initial_cookies=(producer + ":/response/cookies/0",),
+                          host_layout="defaults")
     assert result["data"]["generation_status"] == "partial"
     b = make_bundle(tmp_path, "other")
     dest = tmp_path / "composed"

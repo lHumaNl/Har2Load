@@ -32,7 +32,7 @@ _POLICY = "independent_debug_thread_groups_v1"
 _LITERAL_ONLY_PRODUCERS = ("0.11.0a1", "0.12.0a1", "0.13.0a1")
 _LEGACY_LABEL_PRODUCERS = (*_LITERAL_ONLY_PRODUCERS, "0.14.0a1", "0.15.0a1")
 _PRE_ARGUMENT_PRODUCER = "0.16.0a1"  # Published legacy labels or local endpoint_v1, both raw.
-_BUSINESS_PRODUCERS = ("0.18.0a1", "0.19.0a1")
+_BUSINESS_PRODUCERS = ("0.18.0a1", "0.19.0a1", "0.20.0a1", "0.20.0a2")
 _ARGUMENT_PRODUCERS = ("0.17.0a1", *_BUSINESS_PRODUCERS)
 _BUSINESS_POLICY = "business_layout_policy"
 
@@ -282,6 +282,11 @@ def _source(label: str, root: Path, budget: _Budget, *, sharing: bool) -> _Sourc
     _require_ordinary_layout(target, report)
     policy = _sampler_policy(target, report["producer_version"])
     modern = report["producer_version"] not in _LITERAL_ONLY_PRODUCERS
+    if target.get("host_layout") in ("environment", "grouped_udv"):
+        raise Har2LoadError(
+            "COMPOSE_ENVIRONMENT_UNSUPPORTED",
+            "Grouped host variables are not supported by composition. Regenerate the source UC "
+            "with --host-layout defaults or --host-layout literal in a new directory.", 3)
     if (modern and target.get("host_layout") not in ("defaults", "literal")
             or not modern and "host_layout" in target):
         raise _bad()

@@ -686,13 +686,14 @@ class Application:
     def generate(
         self, workspace: Path, *, output: Path | None = None, revision: int | None = None,
         targets: tuple[str, ...] = ("jmeter", "loadrunner"),
-        initial_cookies: tuple[str, ...] = (), host_layout: str = "auto",
+        initial_cookies: tuple[str, ...] = (), host_layout: str | None = None,
         include_query: bool = False, argument_mode: str = "auto",
+        udv_config: Path | None = None,
     ) -> dict[str, JSONValue]:
         snapshot, capture, grouping = self._load(workspace, revision)
         artifact = self._generation_artifact(
             workspace, snapshot, capture, grouping, targets, initial_cookies, host_layout,
-            include_query, argument_mode,
+            include_query, argument_mode, udv_config,
         )
         if output is not None:
             GenerationPublisher().publish(artifact, output)
@@ -706,7 +707,8 @@ class Application:
         )
         if len(artifact.diagnostics) > 10:
             data = cast(dict[str, JSONValue], result["data"])
-            if initial_cookies or host_layout != "auto" or include_query or argument_mode != "auto":
+            if (initial_cookies or host_layout is not None or udv_config is not None
+                    or include_query or argument_mode != "auto"):
                 # inspect recomputes default options, not this flag-specific artifact set.
                 data["diagnostics_continuation"] = None
                 data["diagnostics_complete_in"] = (
@@ -720,8 +722,9 @@ class Application:
     def _generation_artifact(
         self, workspace: Path, snapshot: WorkspaceSnapshot, capture: Capture, grouping: Grouping,
         targets: tuple[str, ...],
-        initial_cookies: tuple[str, ...] = (), host_layout: str = "auto",
+        initial_cookies: tuple[str, ...] = (), host_layout: str | None = None,
         include_query: bool = False, argument_mode: str = "auto",
+        udv_config: Path | None = None,
     ) -> GenerationArtifact:
         baseline = (self._load(workspace, snapshot.scenario_revision - 1)[0]
                     if snapshot.scenario_revision > 1 else None)
@@ -729,11 +732,13 @@ class Application:
             snapshot, capture, grouping,
             self._report_artifact(snapshot, capture, grouping, baseline), targets, initial_cookies,
             host_layout=host_layout, include_query=include_query, argument_mode=argument_mode,
+            udv_config=udv_config,
         )
 
 
 def error_response(operation: str, error: Har2LoadError) -> dict[str, JSONValue]:
     return envelope(
-        operation, {}, diagnostics=(Diagnostic(error.code, "error", str(error)),), error=True,
+        operation, {}, diagnostics=(Diagnostic(error.code, "error", str(error),
+                                                error.entity_id, error.location),), error=True,
         workspace_id=error.workspace_id, scenario_revision=error.scenario_revision,
     )

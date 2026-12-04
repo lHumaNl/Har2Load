@@ -90,9 +90,14 @@ Keep the full recording; only an agreed derived load subset omits requests.
   return the supporting evidence, recommended option and question instead.
   For async operations trace the returned identifier to
   the status checks and identify the project-defined terminal success condition.
-  If it was not observed, say “not confirmed”, even for HTTP 200. Attribute any
-  supplied JTL to the exact JMX digest using run provenance; a similar filename
-  or a README for a different version is not evidence for the delivered plan.
+  For a required final field (e.g. a chosen manager), trace the selected value
+  to the final write and check the same object's returned field, subsequent
+  readback or specific UI display. Cite entry/field and distinguish “sent” from
+  “persisted”; a generic success banner proves neither field equality nor a
+  particular stored value. If it was not observed, say “not confirmed”, even
+  for HTTP 200. Attribute any supplied JTL to the exact JMX digest using run
+  provenance; a similar filename or another version's README is not evidence
+  for the delivered plan.
 
 For an NT (load-test) deliverable omit delays copied from recording timestamps.
 Har2Load generation does not emit these timers. In an authorized adaptation of

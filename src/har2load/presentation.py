@@ -16,7 +16,9 @@ def record(value: Diagnostic) -> dict[str, JSONValue]:
 
 def validate_range(offset: int, limit: int, maximum: int) -> None:
     if type(offset) is not int or type(limit) is not int or offset < 0 or not 1 <= limit <= maximum:
-        raise Har2LoadError("VIEW_RANGE_INVALID", "Invalid view offset or limit.")
+        unit = "characters" if maximum == MAX_FRAGMENT_CHARACTERS else "entries"
+        raise Har2LoadError("VIEW_RANGE_INVALID",
+                            f"Use a nonnegative offset and a limit of 1 to {maximum} {unit}.")
 
 
 def resolve_pointer(value: JSONValue, pointer: str) -> JSONValue:

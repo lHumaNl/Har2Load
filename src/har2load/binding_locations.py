@@ -162,7 +162,9 @@ class SourceViews:
     def selection(self, entity_id: str, location: str) -> dict[str, JSONValue] | None:
         result = self.selections.get((entity_id, location))
         if result is None and (entity_id, location) in self.conflicts:
-            raise _bad("BINDING_REPRESENTATION_CONFLICT")
+            raise Har2LoadError("BINDING_REPRESENTATION_CONFLICT",
+                                "Select an available source via inspect --section conflicts.", 3,
+                                entity_id=entity_id, location=location)
         return result
 
     def body(self, entity_id: str, side: str) -> Body:

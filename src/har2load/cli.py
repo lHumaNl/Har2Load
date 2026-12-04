@@ -50,6 +50,13 @@ def parser() -> argparse.ArgumentParser:
     destination = transfer.add_mutually_exclusive_group(required=True)
     destination.add_argument("--check", action="store_true", help="Preview without writes")
     destination.add_argument("--output", type=Path, help="Publish into a new private directory")
+    convert = commands.add_parser("convert", help="Inspect or derive a private protocol view")
+    http1 = convert.add_subparsers(dest="format", required=True).add_parser(
+        "http1", help="Check HTTP/2 versions and pseudo-headers; derive a new HTTP/1.1 HAR")
+    http1.add_argument("source", type=Path)
+    converted = http1.add_mutually_exclusive_group(required=True)
+    converted.add_argument("--check", action="store_true", help="Inspect without writes")
+    converted.add_argument("--output", type=Path, help="Publish a complete new HAR")
     exporting = commands.add_parser("export", help="Export a private offline review copy")
     saz = exporting.add_subparsers(dest="format", required=True).add_parser(
         "saz", help="Create a decoded, step-coloured Fiddler Classic archive")
@@ -161,8 +168,11 @@ def parser() -> argparse.ArgumentParser:
                              help="Use one generated JMeter bundle; specify 2 to 16 labeled UCs")
     compose_jmx.add_argument("--shared-steps", action="append", type=Path, metavar="FILE",
                              help="Explicit pinned plan of shared step groups; default: no reuse")
-    for command in (generate, compose_jmx):
-        command.add_argument("--host-layout", choices=("auto", "defaults", "literal"),
+    generate.add_argument("--host-layout", choices=("auto", "defaults", "literal"),
+                          help="Use a historical host layout instead of grouped UDV")
+    generate.add_argument("--udv-config", "--service-aliases", type=Path, metavar="FILE",
+                          help="Optional JSON: name services and group generated variables")
+    compose_jmx.add_argument("--host-layout", choices=("auto", "defaults", "literal"),
                              default="auto", help="JMeter domain layout (default: auto)")
     output = compose_jmx.add_mutually_exclusive_group(required=True)
     output.add_argument("--check", action="store_true", help="Validate and render without writes")
@@ -195,6 +205,13 @@ def main(argv: list[str] | None = None) -> int:
                 result = transfer_fragment(app, args.workspace, args.donor, args.plan, args.output)
                 if result["status"] == "error":
                     exit_code = 3
+        elif operation == "convert":
+            from har2load.http1_convert import convert_http1
+
+            operation = "convert.http1"
+            result = convert_http1(args.source, args.output)
+            if result["status"] == "error":
+                exit_code = 3
         elif operation == "export":
             from har2load.saz_export import export_saz
 
@@ -237,7 +254,7 @@ def main(argv: list[str] | None = None) -> int:
                 targets=("jmeter", "loadrunner") if args.target == "both" else (args.target,),
                 initial_cookies=tuple(args.initial_cookie),
                 host_layout=args.host_layout, include_query=args.sampler_label_query,
-                argument_mode=args.jmeter_arguments,
+                argument_mode=args.jmeter_arguments, udv_config=args.udv_config,
             )
             if result["status"] == "error":
                 exit_code = 3

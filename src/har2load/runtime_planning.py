@@ -255,5 +255,5 @@ class GenerationPlanner:
             return replace(base, runtime=runtime, decisions=base.decisions + decisions)
         except Har2LoadError as error:
             return replace(base, diagnostics=base.diagnostics + (
-                Diagnostic(error.code, "error", str(error)),),
+                Diagnostic(error.code, "error", str(error), error.entity_id, error.location),),
                 runtime=empty_runtime)

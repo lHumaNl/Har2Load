@@ -11,7 +11,9 @@ language. Do not require the user to run `import` before invoking this skill.
 
 ## Choose the mode and read the relevant references
 
-- **Prepare** by default when asked to turn HAR recordings into artifacts.
+- **Prepare offline** when given a HAR or workspace. If the task is to **make a
+  new recording**, use `har2load-record` with an authorized browser scope first;
+  a request for a JMX is not permission to visit the site.
 - **Recorder handoff:** use the verified `annotated.har` identified by
   `har2load-record finish`. Its built-in JS annotator already applied the step
   labels. Do not write another map or run Python annotation as a routine step.
@@ -21,8 +23,8 @@ language. Do not require the user to run `import` before invoking this skill.
   [review.md](references/review.md); do not import, apply, generate outputs or edit files.
 - Read [intake.md](references/intake.md) before interpreting multiple recordings.
 - Read [cli.md](references/cli.md) before invoking the tool; it defines discovery,
-  commands, continuation and recovery for the 0.19.0a1 baseline. Rule-based
-  correlation is a separate opt-in analysis; host defaults are a generation layout.
+  commands, continuation and recovery for 0.20.0a2, including how to check HTTP/1 compatibility
+  before import and how to organize the generated JMeter variables.
 - Read [model.md](references/model.md) before authoring a changeset.
 - For a Fiddler review file, use `export saz` on the annotated HAR as described in
   [cli.md](references/cli.md). It needs no workspace. In review-only mode do not
@@ -69,6 +71,15 @@ resolved tool and input-to-workspace mapping there. Preserve each original HAR;
 import each selected recording into its own **new, nonexistent** workspace.
 Bounded inspection imports may precede clarification if necessary, but do not
 silently choose UC grouping, a primary recording or a final artifact layout.
+For a JMeter UC, immediately run `generate --target jmeter --check` and
+`inspect --section conflicts` at the imported revision, **before parameterization**.
+These answer different questions: can the current requests render, and where do
+recorded representations disagree? Check every affected exchange, even without
+bindings. Use the [diagnostic table](references/cli.md#diagnostic-code-to-first-check).
+Generate an ordinary JMX without host-layout flags. The `Target` UDV holds
+captured service addresses and `Base` holds encoding and captured User-Agent
+values. Do not configure another stand. If the engineer wants meaningful names
+or a different grouping, use the same `--udv-config FILE` on check and publication.
 
 Keep a private decision record with: input/workspace/capture identity, UC label,
 primary versus supporting recording, target(s), decision rationale and open questions.
@@ -85,6 +96,9 @@ a different file. If the pin or map is missing or stale, set those references
 aside and verify independently. Trace proposed producer/consumer fields, distinguish
 UI observations from HAR facts, and keep unconfirmed choices open. An existing HAR
 without notes remains valid input: proceed offline and do not invent UI history.
+Any new HAR digest (including annotation or HTTP/1 conversion) needs a new
+workspace. [Remap the evidence](references/model.md#remap-after-reimport)
+before reauthoring changes; the previous audit still describes the old bytes.
 
 Start with `summary`, `analyze`, and narrowly scoped `inspect`; page through returned
 continuations with their exact revision and offsets. Do not load every HAR body
@@ -209,14 +223,16 @@ review checklist from [review.md](references/review.md). If an independent revie
 is available/requested, give it read-only scope; this skill does not require a
 particular agent framework, hidden approval stage or automatic load execution.
 
-Run `generate --check` for the requested target(s), then publish into a new output
-directory. Check status/diagnostics, manifest completion and every file digest.
+Repeat `generate --check` **after parameterization** for the requested target(s)
+at the new revision. Publish eligible targets with the same options into a new
+output directory. Check status/diagnostics, manifest completion and every file digest.
 Preserve partial outputs on failure; never overwrite them or call partial success
 a complete release. When initial-cookie flags were used, inspect that generation's
 report, not a default-only recomputation without the flags.
 
 For a requested common JMX, use `compose jmeter` after generating eligible UCs
-independently. Confirm the labels and that separate debug users match the intent.
+independently with `--host-layout defaults` or `literal` explicitly: the composer
+does not merge grouped-UDV plans. Confirm the labels and separate debug users.
 If the user opted in, follow the [candidate review and plan procedure](references/jmeter-composition.md#select-shared-steps).
 Show every candidate, include only explained high-confidence or explicitly confirmed
 matches, and leave rejected or unanswered ranges separate. Use `--shared-steps FILE`
@@ -232,7 +248,12 @@ Report:
 - shared-step choice and, if enabled, dispositions and reasons for both reused and separate steps;
 - workspace, pinned revision and generated output paths;
 - which correlations/transformations were added and why, without secret values;
-- recorded checks, target generation status and blocked/unsupported items;
+- formal model validity and recorded checks (including unavailable evidence);
+- generation status per target and revision: checked only, published or blocked;
+- for JMeter, actual host placement in the delivered JMX (inherited defaults,
+  service variables or literals, including remaining captured header addresses);
+- required runtime inputs by name/source, missing provisioning and any authored
+  code/helpers whose behavior has not been tested;
 - separate native execution status (`not_run` unless separately authorized and proved);
 - for donor transfer: donor and target pins, selected node, placement, blocker
   codes or checked/published file hashes; never include credential values in notes;

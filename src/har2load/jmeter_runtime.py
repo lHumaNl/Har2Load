@@ -257,6 +257,21 @@ def _reset_keys(plan: RuntimePlan, kind: str, identifier: str,
     return []
 
 
+DEFAULT_ASSEMBLY = r'''def assemble = {
+    // Install only after every field renders; never send partial or stale requests.
+    def url = render(cfg.request.url)
+    def manager = new HeaderManager()
+    cfg.request.headers.each { pair -> manager.add(new Header(pair[0], render(pair[1]))) }
+    def body = cfg.request.body == null ? null : render(cfg.request.body)
+    sampler.setArguments(new Arguments())
+    sampler.removeProperty('HTTPSampler.header_manager')
+    sampler.setHeaderManager(manager)
+    sampler.setPostBodyRaw(body != null)
+    if (body != null) sampler.addNonEncodedArgument('', body, '')
+    // Full URL avoids GET/DELETE query parsing. Assigned strings are not expressions.
+    sampler.setPath(url)
+}'''
+
 # Programmatic StringProperty assignments bypass pre-run function compilation.
 # Runtime declarations use base64 JSON; initial input strings use literal-encoded UDV.
 SCRIPT = r'''import groovy.json.JsonSlurper
@@ -435,20 +450,7 @@ def render = { template ->
     }
     output.toString()
 }
-def assemble = {
-    // Install only after every field renders; never send partial or stale requests.
-    def url = render(cfg.request.url)
-    def manager = new HeaderManager()
-    cfg.request.headers.each { pair -> manager.add(new Header(pair[0], render(pair[1]))) }
-    def body = cfg.request.body == null ? null : render(cfg.request.body)
-    sampler.setArguments(new Arguments())
-    sampler.removeProperty('HTTPSampler.header_manager')
-    sampler.setHeaderManager(manager)
-    sampler.setPostBodyRaw(body != null)
-    if (body != null) sampler.addNonEncodedArgument('', body, '')
-    // Full URL avoids GET/DELETE query parsing. Assigned strings are not expressions.
-    sampler.setPath(url)
-}
+__HAR2LOAD_ASSEMBLY__
 __HAR2LOAD_EXTENSIONS__
 if (cfg.event == 'iteration_start') {
     if (!state.started) { event('session_start'); state.started = true }
@@ -472,7 +474,8 @@ return null
 '''.lstrip().replace('__HAR2LOAD_EXTENSIONS__', extensions.RUNTIME_SCRIPT).replace(
     '__HAR2LOAD_INPUT_SNAPSHOT__', sources.SNAPSHOT_SCRIPT).replace(
     '__HAR2LOAD_SOURCES__', sources.RUNTIME_SCRIPT).replace(
-    '__HAR2LOAD_RESPONSE__', response.RUNTIME_SCRIPT)
+    '__HAR2LOAD_RESPONSE__', response.RUNTIME_SCRIPT).replace('__HAR2LOAD_ASSEMBLY__',
+                                                              DEFAULT_ASSEMBLY)
 
 # Separate before-request script only. Full URL assignment keeps JMeter from parsing
 # GET/DELETE query arguments. Never resolve the destination or evaluate captured text.

@@ -1,4 +1,4 @@
-"""Attach the existing fused runtime to an explicitly authored JMeter tree."""
+"""Place the fused runtime in declared business trees and historical JMeter trees."""
 
 import xml.etree.ElementTree as ET
 from collections import defaultdict
@@ -9,7 +9,8 @@ from har2load import jmeter_extensions as extensions
 from har2load import jmeter_runtime as runtime
 from har2load.domain import JSONValue
 from har2load.extension_runtime import declarations
-from har2load.runtime_types import RuntimePlan
+from har2load.generation_types import RequestPlan
+from har2load.runtime_types import RUNTIME_PROFILE, RuntimePlan
 
 type _Row = dict[str, JSONValue]
 type _Key = tuple[str, str]
@@ -28,6 +29,81 @@ _EVENTS = {
 _TYPE_NAMES = {_PRE: "JSR223 PreProcessor", _POST: "JSR223 PostProcessor"}
 _COLLISION = "JMETER_BUSINESS_RUNTIME_NAME_COLLISION"
 _INVALID = "JMETER_RUNTIME_PLAN_INVALID"
+
+
+def thread_group(parent: ET.Element, *, setup: bool = False) -> ET.Element:
+    group, subtree = jmeter._component(parent, "SetupThreadGroup" if setup else "ThreadGroup",
+                                       "SetupThreadGroupGui" if setup else "ThreadGroupGui",
+                                       extensions.SETUP_GROUP if setup else "DebugTG")
+    jmeter._property(group, "ThreadGroup.on_sample_error", "continue")
+    jmeter._property(group, "ThreadGroup.num_threads", "1")
+    jmeter._property(group, "ThreadGroup.ramp_time", "0")
+    jmeter._property(group, "ThreadGroup.scheduler", False)
+    loop = ET.SubElement(group, "elementProp", name="ThreadGroup.main_controller",
+                         elementType="LoopController", guiclass="LoopControlPanel",
+                         testclass="LoopController", testname="LC_Debug", enabled="true")
+    jmeter._property(loop, "LoopController.continue_forever", False)
+    jmeter._property(loop, "LoopController.loops", "1", "intProp")
+    return subtree
+
+
+def _jsr223(parent: ET.Element, kind: str, name: str, config: str,
+            script: str = runtime.SCRIPT) -> ET.Element:
+    node, _ = jmeter._component(parent, kind, "TestBeanGUI", name)
+    for key, value in (("scriptLanguage", "groovy"), ("filename", ""),
+                       ("cacheKey", RUNTIME_PROFILE), ("parameters", config), ("script", script)):
+        jmeter._property(node, key, value)
+    return node
+
+
+def _extension_setup(root: ET.Element, plan: RuntimePlan, configs: _Configs,
+                     locations: _Names) -> None:
+    if not extensions.enabled(plan):
+        return
+    temporary = ET.Element("hashTree")
+    branch = thread_group(temporary, setup=True)
+    _jsr223(branch, "JSR223Sampler", extensions.SETUP_NAME, configs[extensions.SETUP_EVENT, ""],
+            extensions.SETUP_SCRIPT)
+    parent = root.find("./hashTree/hashTree")
+    assert parent is not None
+    parent[0:0] = list(temporary)
+    locations[extensions.SETUP_EVENT, ""] = [
+        jmeter.PLAN_NAME, extensions.SETUP_GROUP, extensions.SETUP_NAME]
+
+
+def _legacy_processors(branch: ET.Element, request_id: str, path: list[str], configs: _Configs,
+                       locations: _Names) -> None:
+    for event, kind in (("before_request", _PRE), ("after_response", _POST)):
+        node = _jsr223(branch, kind, "Runtime " + event, configs[event, request_id])
+        locations[event, request_id] = [*path, node.attrib["testname"]]
+
+
+def _legacy(root: ET.Element, plan: RuntimePlan, configs: _Configs, maps: list[_Row]) -> None:
+    branches = {node: tree for branch in root.iter("hashTree")
+                for node, tree in zip(branch[::2], branch[1::2], strict=True)}
+    debug = branches[next(root.iter("ThreadGroup"))]
+    temporary = ET.Element("hashTree")
+    init = _jsr223(temporary, "JSR223Sampler", "Runtime iteration", configs[_ITERATION])
+    debug[0:0] = list(temporary)
+    locations = {_ITERATION: [jmeter.PLAN_NAME, "DebugTG", init.attrib["testname"]]}
+    _extension_setup(root, plan, configs, locations)
+    requests = {row["entity_id"]: cast(_Row, row["locator"]) for row in maps
+                if row["kind"] == "request"}
+    for sampler in root.iter("HTTPSamplerProxy"):
+        identifier = sampler.findtext("stringProp[@name='TestPlan.comments']")
+        assert identifier is not None
+        path = cast(list[str], requests[identifier]["component_path"])
+        _legacy_processors(branches[sampler], identifier, path, configs, locations)
+    maps.extend(runtime.source_maps(plan, locations, jmeter.ARTIFACT))
+    maps.extend(extensions.source_maps(plan, locations, jmeter.ARTIFACT))
+
+
+def attach_plan(root: ET.Element, plan: RequestPlan, configs: _Configs, maps: list[_Row]) -> None:
+    assert plan.runtime is not None
+    if plan.jmeter_layout is None:
+        _legacy(root, plan.runtime, configs, maps)
+    else:
+        attach(root, plan.runtime, configs, maps, variable_order=plan.jmeter_variable_order)
 
 
 def _placement(record: JSONValue) -> _Key:
@@ -77,7 +153,7 @@ def _processor(branch: ET.Element, key: _Key, configs: _Configs, outputs: _Names
         raise runtime.RuntimeRejected(_COLLISION)
     label = f"{','.join(names)} <<< {_TYPE_NAMES[kind]}" if names else fallback
     _check_name(branch, label)
-    jmeter._jsr223(branch, kind, label, configs[key])
+    _jsr223(branch, kind, label, configs[key])
     return label
 
 
@@ -121,7 +197,7 @@ def attach(root: ET.Element, plan: RuntimePlan, configs: _Configs, maps: list[_R
     outputs = _output_names(plan, variable_order=variable_order)
     path = _iteration(branches[group], configs, outputs)
     locations = {_ITERATION: [jmeter.PLAN_NAME, group.attrib["testname"], *path]}
-    jmeter._extension_setup(root, plan, configs, locations)
+    _extension_setup(root, plan, configs, locations)
     _requests(branches, maps, configs, outputs, locations)
     for row in runtime.source_maps(plan, locations, jmeter.ARTIFACT):
         locator = cast(_Row, row["locator"])

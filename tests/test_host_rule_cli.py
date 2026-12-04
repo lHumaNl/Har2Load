@@ -45,10 +45,11 @@ def test_private_host_inventory_counts_hosts_not_origins(tmp_path, capsys):
     assert data["references_rewritten"] is False
 
 
-def test_default_layout_uses_jmeter_defaults_and_secondary_udv(tmp_path, capsys):
+def test_legacy_defaults_layout_uses_hostname_ranking(tmp_path, capsys):
     ws = setup(tmp_path, capsys)
     dest = tmp_path / "jmx"
-    r = invoke(capsys, "generate", "--workspace", ws, "--target", "jmeter", "--output", dest)
+    r = invoke(capsys, "generate", "--workspace", ws, "--target", "jmeter",
+               "--host-layout", "defaults", "--output", dest)
     assert "a.invalid" not in json.dumps(r)
     x = ET.parse(dest / "jmeter/scenario.jmx")
     defaults = x.find(".//ConfigTestElement")
@@ -155,7 +156,8 @@ def test_declared_source_layout_must_match_even_when_auto_can_fall_back(tmp_path
     ws = setup(tmp_path, capsys)
     a, b = tmp_path / "a", tmp_path / "b"
     for dst in (a, b):
-        invoke(capsys, "generate", "--workspace", ws, "--target", "jmeter", "--output", dst)
+        invoke(capsys, "generate", "--workspace", ws, "--target", "jmeter",
+               "--host-layout", "defaults", "--output", dst)
     # These are synthetic trusted-looking bundles, not an authenticity check:
     # reconcile the report/manifest digests, but deliberately lie about the stored JMX layout.
     report, manifest = (json.loads((a / f).read_bytes()) for f in ("report.json", "manifest.json"))
@@ -180,7 +182,8 @@ def test_auto_fallback_is_visible_and_explicit_defaults_never_downgrade(tmp_path
     base = ["generate", "--workspace", ws, "--target", "jmeter"]
     a, b = tmp_path / "a", tmp_path / "b"
     for dst in (a, b):
-        data = invoke(capsys, *base, "--output", dst)["data"]["targets"]["jmeter"]
+        data = invoke(capsys, *base, "--host-layout", "auto", "--output", dst)["data"]["targets"][
+            "jmeter"]
         assert data["host_layout"] == "literal"
         assert data["host_layout_fallback"] == "JMETER_HOST_DEFAULTS_AUTHORITY_UNSUPPORTED"
     strict = invoke(capsys, *base, "--host-layout", "defaults", "--check", code=3)
@@ -200,7 +203,8 @@ def test_xml_must_match_reported_execution_profile(tmp_path, capsys, declared_sc
     _, scalar = scalar_workspace(root)
     bundles = [tmp_path / "static-input", tmp_path / "scalar-input"]
     for ws, out in zip((static, scalar), bundles, strict=True):
-        invoke(capsys, "generate", "--workspace", ws, "--target", "jmeter", "--output", out)
+        invoke(capsys, "generate", "--workspace", ws, "--target", "jmeter",
+               "--host-layout", "defaults", "--output", out)
     target, other = bundles[declared_scalar], bundles[not declared_scalar]
     path = "jmeter/scenario.jmx"
     replaced = (other / path).read_bytes()

@@ -130,7 +130,7 @@ def _application(out, port):
     assert published["status"] == "ok", published["diagnostics"]
     assert published["scenario_revision"] == 2
     target = published["data"]["targets"]["jmeter"]
-    assert (target["host_layout_requested"], target["host_layout"]) == ("auto", "defaults")
+    assert (target["host_layout_requested"], target["host_layout"]) == ("grouped_udv", "grouped_udv")
     original = bundle / ARTIFACT
     manifest = json.loads((bundle / "manifest.json").read_bytes())
     assert manifest["files"][ARTIFACT] == _digest(original)
@@ -297,7 +297,7 @@ def _verify(out, port, events):
 
 @pytest.mark.skipif(os.environ.get("HAR2LOAD_BUSINESS_LOOPBACK") != "1",
                     reason="Requires separate explicit sandbox loopback fixture opt-in")
-@pytest.mark.parametrize("generate", [_direct, _application], ids=["direct-literal", "public-auto"])
+@pytest.mark.parametrize("generate", [_direct, _application], ids=["direct-literal", "public-udv"])
 def test_business_layout_two_iterations(tmp_path, generate):
     out = tmp_path.resolve()
     events = []
@@ -321,7 +321,7 @@ def test_business_layout_two_iterations(tmp_path, generate):
     timings = _verify(out, port, events)
     _write_json(out / "verification.json", {
         "status": "pass", "fixture": "one synthetic user; one allowed loopback port",
-        "generation": "public revision 2; auto -> defaults" if generate is _application
+        "generation": "public revision 2; grouped UDV" if generate is _application
                       else "direct RequestPlan; literal",
         "original": str(original.relative_to(out)),
         "post_outputs_in_declared_model_order": post_outputs,

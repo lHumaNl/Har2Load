@@ -50,10 +50,10 @@ def test_017_and_018_ordinary_bundles_preserve_verified_output(
     make_bundle(tmp_path, "static", query="?key=%41&key=two")
     static, scalar = tmp_path / "editable", tmp_path / "scalar"
     Application().generate(tmp_path / "static-ws", output=static, targets=("jmeter",),
-                           include_query=True, argument_mode="editable")
+                           include_query=True, argument_mode="editable", host_layout="defaults")
     app, ws, first, last = setup(tmp_path)
     app.changes_apply(ws, changes(tmp_path, first, declarations(first, last)))
-    app.generate(ws, output=scalar, targets=("jmeter",))
+    app.generate(ws, output=scalar, targets=("jmeter",), host_layout="defaults")
     expected = invoke(capsys, static, scalar, "--check")["data"]["files"][ARTIFACT]
     for bundle, version in ((static, OLD), (scalar, NEW)):
         manifest, report = metadata(bundle)
@@ -73,7 +73,7 @@ def test_explicit_declaration_is_never_an_ordinary_tree_hint(
     if authored:
         app, ws = authored_setup(tmp_path)
         candidate = tmp_path / "authored"
-        app.generate(ws, output=candidate, targets=("jmeter",))
+        app.generate(ws, output=candidate, targets=("jmeter",), host_layout="literal")
         code = invoke(capsys, first, candidate, "--check", code=3)["diagnostics"][0]["code"]
         assert code == "COMPOSE_PROFILE_UNSUPPORTED"
     else:
@@ -155,7 +155,7 @@ def test_layout_metadata_in_wrong_envelope_is_not_ignored(
 def declared_bundle(root: Path, scalar: bool, *, pin_initial: bool = False) -> Path:
     app, ws, first, last = setup(root)
     if pin_initial:
-        app.generate(ws, output=root / "initial", targets=("jmeter",))
+        app.generate(ws, output=root / "initial", targets=("jmeter",), host_layout="defaults")
     version = app.store.load(ws).scenario["schema_version"]
     operations: list[dict[str, Any]] = [{"op": "upgrade_jmeter_layout"}] if version == "1.5" else []
     operations.append({"op": "set_jmeter_layout", "layout": layout([first, last])})
@@ -163,7 +163,7 @@ def declared_bundle(root: Path, scalar: bool, *, pin_initial: bool = False) -> P
         operations.extend(declarations(first, last))
     app.changes_apply(ws, changes(root, first, operations))
     out = root / "declared"
-    app.generate(ws, output=out, targets=("jmeter",))
+    app.generate(ws, output=out, targets=("jmeter",), host_layout="defaults")
     return out
 
 
@@ -194,7 +194,7 @@ def revised_bundle(root: Path, *, clear: bool, pin_initial: bool = False) -> Pat
     operations = [{"op": "set_jmeter_layout", "layout": revised}]
     edit = changes(root, first, operations, "revise", previous["scenario_revision"])
     app.changes_apply(ws, edit)
-    app.generate(ws, output=output, targets=("jmeter",))
+    app.generate(ws, output=output, targets=("jmeter",), host_layout="defaults")
     return output
 
 
@@ -207,7 +207,8 @@ def test_cleared_layout_is_history_not_current_geometry(
     assert POLICY not in manifest["targets"]["jmeter"] and report.get("jmeter_layout") is None
     assert report["diff"]["jmeter_layout"]["before"] == previous["jmeter_layout"]
     pinned = tmp_path / "before-upgrade"
-    Application().generate(tmp_path / "w", revision=1, output=pinned, targets=("jmeter",))
+    Application().generate(tmp_path / "w", revision=1, output=pinned, targets=("jmeter",),
+                           host_layout="defaults")
     _, historic = metadata(pinned)
     assert historic["scenario_schema_version"] == "1.5" and "jmeter_layout" not in historic["diff"]
     original = hashes(tmp_path / "initial")

@@ -430,6 +430,24 @@ class ReportBuilder:
         output = _Output()
         for line in lines:
             output.line(line)
+        if "generation" in document:
+            statuses = cast(dict[str, JSONValue], document["statuses"])
+            targets = cast(dict[str, JSONValue], document["targets"])
+            output.line("\n## Preparation handoff\n")
+            output.line(f"Model: {statuses['model_contract']}; recorded extraction: "
+                        f"{statuses['captured_extraction']}; authored code semantics: "
+                        f"{statuses['code_semantics']}. Native validation/execution: not run.")
+            for name in ("jmeter", "loadrunner"):
+                target = cast(dict[str, JSONValue], targets[name])
+                output.line(f"- {name}: {target['status']}"
+                            + (f"; host layout: {target['host_layout']}"
+                               if name == "jmeter" and "host_layout" in target else "")
+                            + (f"; fallback: {target['host_layout_fallback']}"
+                               if target.get("host_layout_fallback") else ""))
+            keys = sorted({cast(str, cast(dict[str, JSONValue], item["declaration"])["key"])
+                           for item in _objects(document["external_inputs"])})
+            output.line("\nExternal input keys (names only; confirm before execution):")
+            output.line("    " + canonical_bytes(cast(JSONValue, keys)).decode("ascii"))
         for key, value in document.items():
             for line in ("", "## " + key.replace("_", " ").title(), ""):
                 output.line(line)

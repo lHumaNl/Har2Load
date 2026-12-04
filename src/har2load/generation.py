@@ -30,6 +30,7 @@ from har2load.runtime_types import (
     RUNTIME_STATUS_POLICY,
 )
 from har2load.serialization import canonical_bytes
+from har2load.service_aliases import UdvConfig, load_config
 from har2load.workspace import WorkspaceSnapshot
 
 TARGETS = ("jmeter", "loadrunner")
@@ -54,6 +55,47 @@ def _hash(data: bytes) -> str:
 
 def _objects(value: JSONValue) -> list[dict[str, JSONValue]]:
     return cast(list[dict[str, JSONValue]], value)
+
+
+def _host_decision(row: JSONValue) -> bool:
+    return (isinstance(row, dict) and row.get("kind") == "managed_header_omitted"
+            and cast(str, row["name"]).lower() == "host")
+
+
+def _environment_plan(plan: RequestPlan, capture: Capture, scenario: dict[str, JSONValue]
+                      ) -> RequestPlan:
+    """Reintroduce only transport Host fields eligible for environment lowering."""
+    hosts: dict[str, list[str]] = {}
+    placement: dict[str, tuple[str, int]] = {}
+    exchanges = {ex.id: ex for ex in capture.exchanges}
+    for row in plan.decisions:
+        if not isinstance(row, dict) or not _host_decision(row) or row.get("connection_nominated"):
+            continue
+        entity = cast(str, row["exchange_id"])
+        request = cast(dict[str, JSONValue], cast(dict[str, JSONValue],
+                                                  exchanges[entity].raw)["request"])
+        header = _objects(request["headers"])[cast(int, row["index"])]
+        hosts.setdefault(entity, []).append(cast(str, header["value"]))
+        placement[entity] = cast(str, header["name"]), cast(int, row["retained_before"])
+    parameters = cast(dict[str, JSONValue], scenario.get("parameters", {}))
+    names = frozenset(cast(str, row["name"]) for row in _objects(parameters.get("variables", [])))
+    return replace(plan, jmeter_captured_hosts={k: tuple(v) for k, v in hosts.items()},
+                   jmeter_reserved_names=names, jmeter_host_placement=placement)
+
+
+def _decisions(plan: RequestPlan, builds: tuple[TargetBuild, ...], environment: bool
+               ) -> list[JSONValue]:
+    result: list[JSONValue] = []
+    for row in plan.decisions:
+        if environment and isinstance(row, dict) and _host_decision(row):
+            disposition: dict[str, JSONValue] = {
+                b.target: ("not_generated" if not b.files else "connection_nominated_omitted"
+                           if row.get("connection_nominated") else "environment_header"
+                           if b.target == "jmeter" else "native_managed") for b in builds
+            }
+            row = {**row, "stage": "materialization", "target_disposition": disposition}
+        result.append(row)
+    return result
 
 
 def _variable_label_order(snapshot: WorkspaceSnapshot) -> tuple[str, ...]:
@@ -107,8 +149,9 @@ def _validate_runtime_maps(
 
 
 def _target(
-    name: str, plan: RequestPlan, scenario: dict[str, JSONValue], host_layout: str,
+    name: str, plan: RequestPlan, scenario: dict[str, JSONValue], host_layout: str | None,
     include_query: bool, argument_mode: str, har_order: bool,
+    config: UdvConfig | None,
 ) -> TargetBuild:
     extensions = cast(
         dict[str, JSONValue], scenario.get("target_extensions", TargetExtensions.empty())
@@ -132,6 +175,13 @@ def _target(
         return LoadRunnerGenerator().generate(prepared)
     prepared = replace(prepared, jmeter_layout=cast(dict[str, JSONValue] | None,
                                                      scenario.get("jmeter_layout")))
+    if host_layout is None:
+        built = JMeterGenerator(include_query=include_query, argument_mode=argument_mode,
+                                environment_aliases=config.aliases if config else {},
+                                udv_groups=config.groups if config else None).generate(prepared)
+        return replace(built, metadata={**built.metadata, "host_layout_requested": "grouped_udv",
+            "host_layout_fallback": None, "udv_config_sha256": config.sha256 if config else None,
+            "host_layout": "grouped_udv" if built.files else "not_generated"})
     enabled = host_layout != "literal"
     def render(defaults: bool) -> TargetBuild:
         return JMeterGenerator(host_defaults=defaults, include_query=include_query,
@@ -306,8 +356,9 @@ class GenerationBuilder:
     def build(
         self, snapshot: WorkspaceSnapshot, capture: Capture, grouping: Grouping,
         base_report: ReportArtifact, targets: tuple[str, ...],
-        initial_cookies: tuple[str, ...] = (), *, host_layout: str = "auto",
+        initial_cookies: tuple[str, ...] = (), *, host_layout: str | None = None,
         include_query: bool = False, argument_mode: str = "auto",
+        udv_config: Path | None = None,
     ) -> GenerationArtifact:
         if (not targets or len(set(targets)) != len(targets)
                 or any(t not in TARGETS for t in targets)):
@@ -316,11 +367,18 @@ class GenerationBuilder:
         if (type(include_query) is not bool or argument_mode not in ("auto", "editable", "raw")
                 or "jmeter" not in selected and (include_query or argument_mode != "auto")):
             raise Har2LoadError("JMETER_OPTIONS_INVALID", "Invalid JMeter generation options.", 2)
-        if host_layout not in ("auto", "defaults", "literal") or (
-            "jmeter" not in selected and host_layout != "auto"
-        ):
-            raise Har2LoadError("HOST_LAYOUT_INVALID", "Host layout requires a JMeter target.")
+        if (host_layout not in (None, "auto", "defaults", "literal")
+                or "jmeter" not in selected and host_layout not in (None, "auto")
+                or udv_config is not None
+                and ("jmeter" not in selected or host_layout is not None)):
+            raise Har2LoadError("HOST_LAYOUT_INVALID", "UDV configuration requires normal JMeter "
+                                "generation without a legacy layout override.")
+        config = load_config(udv_config) if udv_config is not None else None
         plan = GenerationPlanner().build(capture, grouping, snapshot.scenario)
+        grouped = host_layout is None and "jmeter" in selected
+        if grouped and not any(
+                d.severity == "error" for d in plan.diagnostics):
+            plan = _environment_plan(plan, capture, snapshot.scenario)
         plan = replace(plan, initial_cookies=plan_initial_cookies(capture, initial_cookies))
         runtime = plan.runtime is not None
         if runtime and "jmeter" in selected and snapshot.scenario.get("jmeter_layout") is not None:
@@ -330,7 +388,8 @@ class GenerationBuilder:
                    else GENERATION_PROFILE)
         har_order = grouping.ordered_exchange_ids == tuple(ex.id for ex in capture.exchanges)
         builds = tuple(_target(target, plan, snapshot.scenario, host_layout, include_query,
-                               argument_mode, har_order) for target in selected)
+                               argument_mode, har_order, config)
+                       for target in selected)
         files = {path: data for build in builds for path, data in build.files.items()}
         if any(not path.startswith(build.target + "/")
                or (path not in _FILES and _INPUT_TABLE.fullmatch(path) is None)
@@ -379,7 +438,8 @@ class GenerationBuilder:
             "initial_cookies": [cast(JSONValue, asdict(cookie)) for cookie in plan.initial_cookies],
             "cookie_initialization": "iteration_start_after_clear",
             "cookie_authentication": "unverified",
-            "requested_targets": list(selected), "decisions": list(plan.decisions),
+            "requested_targets": list(selected),
+            "decisions": _decisions(plan, builds, grouped),
             "diagnostics": [record(d) for d in diagnostics],
             "native_artifact_digests": {path: _hash(data) for path, data in sorted(files.items())},
             "native_validation": "not_run", "execution": "not_run", "wire_parity": "unverified",

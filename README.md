@@ -62,7 +62,7 @@ extraction, complete verified VuGen projects,
 runnable bundle export/handoff/redaction,
 per-workspace native validation, and replay. Both JMeter and LoadRunner
 remain required for the first complete release. Alpha workspaces are not a stable
-interchange format. Version `0.19.0a1` writes workspace schema `2.1` with scenario
+interchange format. Version `0.20.0a2` writes workspace schema `2.1` with scenario
 schema `1.5` by default; declaring a [JMeter business layout](#declared-jmeter-business-layout)
 requires an explicit upgrade to scenario `1.6`. Existing `0.2.0a1` workspaces/scenario `1.1` remain readable and support
 their previous edits; parameters require an explicit `upgrade_parameters` change.
@@ -152,6 +152,29 @@ and load/replay need separate explicit authorization. Redaction remains off.
 
 ## Manual CLI usage
 
+### Check a mixed-protocol HAR before import
+
+```sh
+har2load convert http1 capture.har --check
+har2load convert http1 capture.har --output capture.http1.har
+```
+
+Use the first command before authoring correlations. It checks recorded versions
+and pseudo-headers independently, including HTTP/1.x rows with pseudo-headers
+and HTTP/2 rows without any. The second command produces a separate HTTP/1.1
+representation, not an observed HTTP/1.1 session. It does not negotiate a
+protocol, replay requests, filter entries or fill missing response bodies.
+The checked pseudo-fields must agree with the captured method, URL (including
+query), authority and status. Repeated ordinary headers such as `Set-Cookie`
+remain separate. Inspect indexed blockers and body warnings separately: an
+unsupported required conversion does not publish a partial HAR, and a
+representable request is not proof its response body was captured.
+
+Choose the original or the new file **before** importing. Different bytes give
+different exchange IDs. If a derived capture changes later, keep the old
+workspace; reimport, reconcile original indices and request meaning, then
+validate a new changeset rather than substituting a digest in old IDs.
+
 ### Optional: label business steps before import
 
 `annotate` writes step labels into a **new full HAR**. It does not record a browser,
@@ -215,7 +238,7 @@ annotated copy where available. A step label says when a request **started**,
 not which click caused it; ambiguous requests stay in the HAR. The recording agent
 writes `capture-notes.md` beside it with the observed UI result, corroborating HAR
 entries and open questions. The local body checker ships with the skill, not the
-`0.19.0a1` Python wheel. Offline preparation never starts a browser or authorizes a live run.
+Python wheel. Offline preparation never starts a browser or authorizes a live run.
 
 ### Optional Fiddler Classic review copy
 
@@ -713,7 +736,47 @@ permission to move requests. Even a unique URL match is not proof of causality.
 Both native redirect options remain disabled. `/start → background → /finish`
 therefore remains three separate recorded requests in that order.
 
-**Environment hosts.** `generate` and `compose jmeter` default to `--host-layout auto`.
+**JMeter User Defined Variables.** Ordinary generation writes separate enabled
+UDV elements at Test Plan scope: `UDV — Target` for service endpoints and
+`UDV — Base` for `encoding` and the recorded `userAgent`. Distinct literal
+User-Agent values have distinct variables; a missing header stays missing.
+No environment is selected or switched. To use a different stand later, copy
+the Target element in JMeter, edit its values and disable the original.
+
+```sh
+har2load generate --workspace WS --revision 1 --target jmeter --check
+har2load generate --workspace WS --revision 1 --target jmeter --output NEW_DIRECTORY
+```
+
+Optionally pass `--udv-config FILE` on **both** commands. For example:
+
+```json
+{"schema_version":"1.0","aliases":{"https://service.example:8443":"visor"},"groups":{"Browser":["userAgent"],"Monitoring":["visorHost","visorPort","visorPortSuffix"]}}
+```
+
+`aliases` names existing services, not replacement endpoints; `groups` moves
+listed generated variables to named UDV elements. Both fields are optional.
+Unlisted variables keep their default group. Do not assign a variable twice.
+Identity includes
+scheme, hostname **and effective port**; the most frequent service is primary,
+ties use the first request. HTTP Request Defaults use protocol, main host,
+main port and encoding UDV (initial encoding UTF-8). Change port and header
+port suffix together when switching environments: e.g. `443` and `""` on the
+original HTTPS stand, `8443` and `":8443"` on another. An originally explicit
+default port must remain explicit. A URL in a transported header refers to
+the service in **that value**, not necessarily to the sampler's destination.
+Opaque data, nested query values and `Origin: null` are not blanket replacements.
+The capture, authored source and LoadRunner target are not retargeted.
+`Host` is checked against the actual sampler origin. An explicit default port
+in **that header** is refused: [JMeter 5.5 HttpClient4 strips it](https://github.com/apache/jmeter/blob/rel/v5.5/src/protocol/http/src/main/java/org/apache/jmeter/protocol/http/sampler/HTTPHC4Impl.java#L1411-L1422).
+This limitation does not apply to a port appearing in `Origin` or `Referer`.
+`report.md` distinguishes the model contract, generated targets and whether a
+native run occurred. For bundles specifically intended for `compose jmeter`,
+generate eligible source UCs with `--host-layout defaults` or `--host-layout literal`;
+the historical composer does not merge separately editable UDV groups.
+
+**Historical hostname-only layout.** Still available explicitly with `generate
+--host-layout auto|defaults`; `compose jmeter` retains its historical `auto` default.
 Within an eligible plan the most frequent hostname is `mainHost`: count requests,
 not distinct origins or fragments; ties use the first request in plan order.
 The Test Plan variables contain `mainHost`, `host2`, `host3`, …; HTTP Request
@@ -804,8 +867,10 @@ uniqueness across the whole recording.
 
 ### Compose independent JMeter use cases
 
-Use the `0.19.0a1` CLI with 2–16 **trusted local output directories** from `generate --output`,
-each containing a generated JMeter plan, its report and completion manifest. For example,
+Use the `0.20.0a2` CLI with 2–16 **trusted local output directories** from `generate --output`,
+each containing a generated JMeter plan, its report and completion manifest. For a common
+plan, generate these source bundles specifically with `--host-layout defaults` or `literal`;
+the composer does not combine independently editable Target/Base panels. For example,
 given two generated UCs and their agreed Test Fragment (TF) labels:
 
 ```sh
@@ -827,7 +892,7 @@ The composer qualifies input keys internally; identical exported names such as
 UC, regenerate it, and compose into a new directory. Do not move the module calls
 into one shared thread and expect the same isolation.
 
-Accepted producers are `0.11.0a1` through `0.19.0a1` (alpha-1 releases); supported profiles are
+Accepted producers are `0.11.0a1` through `0.20.0a1` (alpha-1 releases) and `0.20.0a2`; supported profiles are
 `static_literals_v1` version 1 and `scalar_runtime_v1` version 5 without extensions.
 The CLI verifies source manifests and file digests. Matching hashes detect changes
 relative to a manifest; they do **not** authenticate its author or make an unknown
@@ -1789,7 +1854,7 @@ include the development wheels only if needed. In the disconnected environment:
 ```sh
 python -m venv .venv
 # Activate the environment, then:
-python -m pip install --no-index --find-links wheelhouse har2load==0.19.0a1
+python -m pip install --no-index --find-links wheelhouse har2load==0.20.0a2
 # Optional development installation:
 python -m pip install --no-index --find-links wheelhouse -r requirements-dev.txt
 python -m pip install --no-index --no-build-isolation --no-deps -e .

@@ -46,10 +46,9 @@ class ModelDependencyError(Har2LoadError):
     """Keep authored IDs for a private diagnostic; do not print arbitrary model text."""
 
     def __init__(self, code: str, table: str, index: int, identifier: str) -> None:
-        self.entity_id = identifier
         reason = ("Opaque target declarations prevent an independence check" if code == _OPAQUE
                   else "Replacement would remove a declared action")
-        super().__init__(code, f"{reason}; inspect {table}[{index}].", 3)
+        super().__init__(code, f"{reason}; inspect {table}[{index}].", 3, entity_id=identifier)
 
 
 def _object(value: JSONValue) -> _Row:

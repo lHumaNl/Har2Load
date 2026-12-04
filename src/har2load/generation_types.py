@@ -22,6 +22,8 @@ class NativeRequest:
     # Display provenance; constant folding still produces exactly the same wire URL.
     label_path_bindings: tuple[tuple[int, str], ...] = ()
     label_query_bindings: tuple[tuple[int, str], ...] = ()
+    # Materialized positions (not HAR indices); these literals belong to a binding.
+    bound_header_positions: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -41,6 +43,10 @@ class RequestPlan:
     initial_cookies: tuple[NativeCookie, ...] = ()
     jmeter_layout: dict[str, JSONValue] | None = None
     jmeter_variable_order: tuple[str, ...] | None = None  # Display only, not execution order.
+    # Environment renderer only: ordinary lowering still omits transport-managed Host.
+    jmeter_captured_hosts: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    jmeter_host_placement: dict[str, tuple[str, int]] = field(default_factory=dict)
+    jmeter_reserved_names: frozenset[str] = frozenset()  # Includes folded model variables.
 
 
 @dataclass(frozen=True)

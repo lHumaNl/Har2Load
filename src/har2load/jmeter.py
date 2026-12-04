@@ -13,7 +13,10 @@ from typing import cast
 from urllib.parse import urlsplit
 
 from har2load import jmeter_arguments, jmeter_labels
+from har2load import jmeter_business_runtime as placement
 from har2load import jmeter_cookies as cookies
+from har2load import jmeter_environment as environment
+from har2load import jmeter_environment_runtime as environment_runtime
 from har2load import jmeter_extensions as extensions
 from har2load import jmeter_hosts as hosts
 from har2load import jmeter_runtime as runtime
@@ -45,6 +48,8 @@ MAX_REQUESTS = 1000
 MAX_DOCUMENT_NODES = 128_000  # Shared with the composer's bounded XML parser.
 MAX_BODY_BYTES = 1024 * 1024
 MAX_TOTAL_BODY_BYTES = 4 * MAX_BODY_BYTES
+MAX_HEADERS = 1000
+MAX_TOTAL_HEADERS = 10000
 BODY_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 METHODS = BODY_METHODS | {"GET", "HEAD", "OPTIONS", "TRACE"}
 XML_INVALID = re.compile("[^\x09\x0a\x0d\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
@@ -71,8 +76,12 @@ class JMeterGenerator:
     """Build all samplers or return a blocked target with no partial artifact."""
 
     def __init__(self, *, host_defaults: bool = False, legacy_sampler_labels: bool = False,
-                 include_query: bool = False, argument_mode: str = "auto") -> None:
+                 include_query: bool = False, argument_mode: str = "auto",
+                 environment_aliases: dict[str, str] | None = None,
+                 udv_groups: dict[str, list[str]] | None = None) -> None:
         self.host_defaults = host_defaults
+        self.environment_aliases = environment_aliases
+        self.udv_groups = udv_groups
         self.legacy_sampler_labels = legacy_sampler_labels
         self.include_query = include_query and not legacy_sampler_labels
         self.argument_mode = "raw" if legacy_sampler_labels else argument_mode
@@ -80,6 +89,9 @@ class JMeterGenerator:
     def generate(self, plan: RequestPlan) -> TargetBuild:
         diagnostics = tuple(replace(item, target=TARGET) for item in plan.diagnostics)
         metadata = _metadata(plan.runtime, len(plan.initial_cookies))
+        if self.environment_aliases is not None:
+            metadata["environment_policy"] = environment.POLICY
+            cast(list[JSONValue], metadata["limitations"]).append(environment.LIMITATION)
         if not self.legacy_sampler_labels:
             metadata["sampler_label_policy"] = (
                 "endpoint_query_v1" if self.include_query else "endpoint_v1")
@@ -89,29 +101,32 @@ class JMeterGenerator:
         if any(item.severity == "error" for item in diagnostics):
             return TargetBuild(TARGET, diagnostics=diagnostics, metadata=metadata)
         try:
+            if self.udv_groups is not None and self.environment_aliases is None:
+                raise _Rejected("JMETER_UDV_GROUPS_REQUIRE_ENVIRONMENT")
             if plan.jmeter_layout is not None:
-                # Imported group names are not part of a declared UC. Do not copy
-                # opaque HAR comments into even temporary controller properties.
+                # Do not copy opaque HAR comments into temporary UC controller properties.
                 plan = replace(plan, groups=tuple(replace(g, name="") for g in plan.groups))
             _validate(plan)
             if plan.jmeter_layout is not None and self.legacy_sampler_labels:
                 raise _Rejected("JMETER_LAYOUT_INVALID")
-            configs = runtime.prepare(plan.runtime, MAX_GENERATED_BYTES) if plan.runtime else {}
+            model = (environment_runtime.relative_plan(plan.runtime)
+                     if plan.runtime and self.environment_aliases is not None else plan.runtime)
+            configs = runtime.prepare(model, MAX_GENERATED_BYTES) if model else {}
             root, mappings = _document(plan, legacy_sampler_labels=self.legacy_sampler_labels,
                                        include_query=self.include_query,
-                                       argument_mode=self.argument_mode)
+                                       argument_mode=("raw" if self.environment_aliases is not None
+                                                      else self.argument_mode))
             if plan.runtime is not None:
-                if plan.jmeter_layout is None:
-                    _attach_runtime(root, plan.runtime, configs, mappings)
-                else:
-                    from har2load.jmeter_business_runtime import attach
-                    attach(root, plan.runtime, configs, mappings,
-                           variable_order=plan.jmeter_variable_order)
-            if self.host_defaults:
+                placement.attach_plan(root, plan, configs, mappings)
+            if self.environment_aliases is not None:
+                environment.lower(root, plan, self.environment_aliases, self.udv_groups)
+                if plan.runtime is None and self.argument_mode != "raw":
+                    _editable_tables(root, plan, mappings, self.argument_mode, reserve=0)
+            elif self.host_defaults:
                 hosts.lower(root[0][0], root[0][1], ((root[0][1], plan),))
             data = _serialize(root)
         except (_Rejected, runtime.RuntimeRejected, cookies.CookieRejected,
-                jmeter_labels.LabelRejected,
+                 jmeter_labels.LabelRejected, environment.EnvironmentRejected,
                 hosts.HostLayoutRejected) as error:
             diagnostic = Diagnostic(str(error), "error", "JMeter generation is blocked.",
                                     target=TARGET)
@@ -170,8 +185,8 @@ def _validate(plan: RequestPlan) -> None:
     if plan.runtime and any(XML_INVALID.search(value) for value in initial_values(plan.runtime)
                             .values()):
         raise _Rejected("JMETER_XML_CHARACTER_UNSUPPORTED")
-    if (any(len(request.headers) > 1000 for request in plan.requests)
-            or sum(len(request.headers) for request in plan.requests) > 10000):
+    if (any(len(request.headers) > MAX_HEADERS for request in plan.requests)
+            or sum(len(request.headers) for request in plan.requests) > MAX_TOTAL_HEADERS):
         raise _Rejected("JMETER_HEADER_LIMIT")
     size = sum(len(value) for value in _captured_strings(plan))
     size += sum(len(request.body or b"") for request in plan.requests)
@@ -307,7 +322,7 @@ def _document(plan: RequestPlan, *, legacy_sampler_labels: bool, include_query: 
     if plan.runtime is not None:
         sources.attach_inputs(test_plan, plan.runtime)
     _cookie_manager(children, plan.initial_cookies)
-    debug_tree = _thread_group(children)
+    debug_tree = placement.thread_group(children)
     mappings: list[dict[str, JSONValue]] = []
     requests = {request.id: request for request in plan.requests}
     labels = {} if legacy_sampler_labels else _sampler_labels(plan, include_query)
@@ -327,14 +342,18 @@ def _document(plan: RequestPlan, *, legacy_sampler_labels: bool, include_query: 
         # normalizing hosts during composition could change which rows are editable.
         # Defaults: five fixed nodes; at most four alias nodes and one original
         # spelling marker per request (see jmeter_hosts.lower).
-        budget = jmeter_arguments.NodeBudget(MAX_DOCUMENT_NODES - sum(1 for _ in root.iter())
-                                            - 5 * (1 + len(requests)))
-        request_maps = (m for m in mappings if m["kind"] == "request")
-        for node, row in zip(root.iter("HTTPSamplerProxy"), request_maps, strict=True):
-            request = requests[cast(str, row["entity_id"])]
-            row["argument_representation"] = jmeter_arguments.apply_arguments(
-                node, request, mode=argument_mode, budget=budget)
+        _editable_tables(root, plan, mappings, argument_mode, reserve=5 * (1 + len(requests)))
     return root, mappings
+
+
+def _editable_tables(root: ET.Element, plan: RequestPlan, mappings: list[dict[str, JSONValue]],
+                     mode: str, *, reserve: int) -> None:
+    budget = jmeter_arguments.NodeBudget(MAX_DOCUMENT_NODES - sum(1 for _ in root.iter()) - reserve)
+    requests = {request.id: request for request in plan.requests}
+    request_maps = (m for m in mappings if m["kind"] == "request")
+    for node, row in zip(root.iter("HTTPSamplerProxy"), request_maps, strict=True):
+        row["argument_representation"] = jmeter_arguments.apply_arguments(
+            node, requests[cast(str, row["entity_id"])], mode=mode, budget=budget)
 
 
 def _sampler_labels(plan: RequestPlan, include_query: bool) -> dict[str, str]:
@@ -355,22 +374,6 @@ def _cookie_manager(parent: ET.Element, initial_cookies: tuple[NativeCookie, ...
     _property(manager, "CookieManager.policy", "standard")
     _property(manager, "CookieManager.implementation",
               "org.apache.jmeter.protocol.http.control.HC4CookieHandler")
-
-
-def _thread_group(parent: ET.Element, *, setup: bool = False) -> ET.Element:
-    group, subtree = _component(parent, "SetupThreadGroup" if setup else "ThreadGroup",
-                               "SetupThreadGroupGui" if setup else "ThreadGroupGui",
-                               extensions.SETUP_GROUP if setup else "DebugTG")
-    _property(group, "ThreadGroup.on_sample_error", "continue")
-    _property(group, "ThreadGroup.num_threads", "1")
-    _property(group, "ThreadGroup.ramp_time", "0")
-    _property(group, "ThreadGroup.scheduler", False)
-    loop = ET.SubElement(group, "elementProp", name="ThreadGroup.main_controller",
-                         elementType="LoopController", guiclass="LoopControlPanel",
-                         testclass="LoopController", testname="LC_Debug", enabled="true")
-    _property(loop, "LoopController.continue_forever", False)
-    _property(loop, "LoopController.loops", "1", "intProp")
-    return subtree
 
 
 def _debug_sampler(parent: ET.Element) -> None:
@@ -459,61 +462,6 @@ def _sampler(parent: ET.Element, request: NativeRequest, label: str,
     if request.headers and not runtime_plan:
         _headers(subtree, request.headers)
     return sampler
-
-
-def _jsr223(parent: ET.Element, kind: str, name: str, config: str,
-            script: str = runtime.SCRIPT) -> ET.Element:
-    node, _ = _component(parent, kind, "TestBeanGUI", name)
-    for key, value in (("scriptLanguage", "groovy"), ("filename", ""),
-                       ("cacheKey", RUNTIME_PROFILE), ("parameters", config),
-                       ("script", script)):
-        _property(node, key, value)
-    return node
-
-
-def _attach_runtime(root: ET.Element, plan: RuntimePlan, configs: dict[tuple[str, str], str],
-                    maps: list[dict[str, JSONValue]]) -> None:
-    branches = {node: tree for branch in root.iter("hashTree")
-                for node, tree in zip(list(branch)[::2], list(branch)[1::2], strict=True)}
-    debug = branches[next(root.iter("ThreadGroup"))]
-    temporary = ET.Element("hashTree")
-    init = _jsr223(temporary, "JSR223Sampler", "Runtime iteration", configs["iteration_start", ""])
-    debug[0:0] = list(temporary)
-    locations = {("iteration_start", ""): [PLAN_NAME, "DebugTG", init.attrib["testname"]]}
-    _extension_setup(root, plan, configs, locations)
-    request_maps = {row["entity_id"]: row for row in maps if row["kind"] == "request"}
-    for sampler in root.iter("HTTPSamplerProxy"):
-        identifier = sampler.find("stringProp[@name='TestPlan.comments']")
-        assert identifier is not None and identifier.text is not None
-        row = request_maps[identifier.text]
-        path = cast(list[str], cast(dict[str, JSONValue], row["locator"])["component_path"])
-        _runtime_processors(branches[sampler], identifier.text, path, configs, locations)
-    maps.extend(runtime.source_maps(plan, locations, ARTIFACT))
-    maps.extend(extensions.source_maps(plan, locations, ARTIFACT))
-
-
-def _extension_setup(root: ET.Element, plan: RuntimePlan, configs: dict[tuple[str, str], str],
-                     locations: dict[tuple[str, str], list[str]]) -> None:
-    if not extensions.enabled(plan):
-        return
-    temporary = ET.Element("hashTree")
-    branch = _thread_group(temporary, setup=True)
-    _jsr223(branch, "JSR223Sampler", extensions.SETUP_NAME, configs[extensions.SETUP_EVENT, ""],
-            extensions.SETUP_SCRIPT)
-    parent = root.find("./hashTree/hashTree")
-    assert parent is not None
-    parent[0:0] = list(temporary)
-    locations[extensions.SETUP_EVENT, ""] = [
-        PLAN_NAME, extensions.SETUP_GROUP, extensions.SETUP_NAME]
-
-
-def _runtime_processors(branch: ET.Element, request_id: str, path: list[str],
-                        configs: dict[tuple[str, str], str],
-                        locations: dict[tuple[str, str], list[str]]) -> None:
-    for event, kind in (("before_request", "JSR223PreProcessor"),
-                        ("after_response", "JSR223PostProcessor")):
-        node = _jsr223(branch, kind, "Runtime " + event, configs[event, request_id])
-        locations[event, request_id] = [*path, node.attrib["testname"]]
 
 
 def _address(sampler: ET.Element, request: NativeRequest) -> None:

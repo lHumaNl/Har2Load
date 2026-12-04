@@ -38,15 +38,24 @@ the tree to make composition succeed.
 Pass **2–16 ordered** `--uc LABEL GEN_DIR` pairs. A label must match
 `TF_[A-Za-z0-9][A-Za-z0-9_.-]{0,59}` in full; reject duplicates ignoring case.
 `GEN_DIR` is a complete, trusted local `generate --output` directory with its
-generation manifest, report and generated JMX. With the `0.19.0a1` CLI accept only
-producers `0.11.0a1` through `0.19.0a1` (the named alpha-1 releases) and profile `static_literals_v1`
+generation manifest, report and generated JMX. The default single-UC JMeter
+output uses grouped host variables (`host_layout: grouped_udv`); neither it nor
+an older `host_layout: environment` bundle is a composition input. For an
+otherwise eligible UC, regenerate **from its workspace at the intended revision**
+with `generate --host-layout defaults` or `generate --host-layout literal` into
+a new directory. Use that directory as `GEN_DIR` and pin its new manifest for
+shared steps. A flag on `compose jmeter` changes the composed output, not source
+eligibility. Never edit the original manifest or JMX to change its layout.
+
+With the `0.20.0a2` CLI accept only
+producers `0.11.0a1` through `0.20.0a1` (the named alpha-1 releases) and `0.20.0a2`, and profile `static_literals_v1`
 version 1 or `scalar_runtime_v1` version 5 without extensions. The 0.11.0a1 CLI
 cannot compose; 0.12.0a1 supports plain composition only. Never pass arbitrary, modified, standalone, authored/extension
 or previously composed plans. Verification of manifests and digests checks integrity
 relative to the manifest, not who created it: a replacement manifest can match
 replacement files. Do not use composition as a safety check for untrusted bundles.
 Do not edit generated bundles before composing. By default, composed plans use
-one environment host ranking across callers; do not transfer aliases by their
+one hostname ranking across callers; do not transfer aliases by their
 source spelling. For strict inheritance request `--host-layout defaults`;
 when comparing with legacy literal output explicitly request `--host-layout literal`.
 
