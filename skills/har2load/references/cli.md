@@ -22,9 +22,12 @@ each with a `label` and `entries` (zero-based indices in the original HAR array,
 not a historically timestamp-sorted summary). Do not overwrite an existing comment or discard entries.
 Import the annotated copy into a new workspace; its byte-derived IDs are its own.
 
-To deliver a coloured, decoded Fiddler Classic viewing copy, run
-`har2load export saz capture.annotated.har --check`, then (when writing is
-authorized) `har2load export saz capture.annotated.har --output review.saz`.
+For each final approved load-test HAR, run `har2load export saz FINAL.har --check`.
+When writing is authorized, run `har2load export saz FINAL.har --output FINAL.load-review.saz`
+on the same bytes, choosing a new path in the private handoff directory. An
+existing full-capture SAZ is reusable only if its source digest matches this
+final HAR and its archive digest verifies. With no identified final HAR, do
+not synthesize one from a JMX, merge UCs or substitute an earlier capture.
 If explicitly authorized to reconstruct a params-only URL-encoded POST for
 viewing, add `--reconstruct-forms` to both commands on a CLI that supports it.
 Report affected sessions from `reconstructed_form_indices` (zero-based); the

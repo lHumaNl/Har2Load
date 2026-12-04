@@ -4,6 +4,8 @@ const { constants, openSync, fchmodSync, fstatSync, closeSync, lstatSync, readSy
 const { createHash } = require('node:crypto');
 const { unlink } = require('node:fs/promises');
 const { dirname, join } = require('node:path');
+const windows = process.platform === 'win32';
+const { assertPrivateWindowsPaths } = require('./windows-private.cjs');
 const bindings = new WeakMap();
 const BLANK = 'about:blank';
 const MAX_STEPS = 4096;
@@ -38,8 +40,8 @@ function sameFile(a, b) {
 
 function pinRaw(fd, path) {
   const before = fstatSync(fd, { bigint: true });
-  if (!before.isFile() || before.uid !== BigInt(process.getuid()) || before.nlink !== 1n ||
-      before.size <= 0n || before.size > BigInt(MAX_HAR_BYTES) || (before.mode & 0o077n)) throw new Error();
+  if (!before.isFile() || before.nlink !== 1n || before.size <= 0n || before.size > BigInt(MAX_HAR_BYTES) ||
+      (!windows && (before.uid !== BigInt(process.getuid()) || (before.mode & 0o077n)))) throw new Error();
   const size = Number(before.size), buf = Buffer.alloc(HASH_CHUNK), hash = createHash('sha256');
   for (let pos = 0; pos < size;) {
     const n = readSync(fd, buf, 0, Math.min(buf.length, size - pos), pos);
@@ -53,14 +55,18 @@ function pinRaw(fd, path) {
 }
 
 function privateRaw(path, pin) {
-  const parent = lstatSync(dirname(path));
-  if (realpathSync(dirname(path)) !== dirname(path) || !parent.isDirectory() ||
-      parent.uid !== process.getuid() || (parent.mode & 0o077)) throw new Error();
+  if (windows) {
+    assertPrivateWindowsPaths([{ path: dirname(path), kind: 'directory' }, { path, kind: 'file' }]);
+  } else {
+    const parent = lstatSync(dirname(path));
+    if (realpathSync(dirname(path)) !== dirname(path) || !parent.isDirectory() ||
+        parent.uid !== process.getuid() || (parent.mode & 0o077)) throw new Error();
+  }
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const info = fstatSync(fd);
-    if (!info.isFile() || info.uid !== process.getuid() || info.nlink !== 1) throw new Error();
-    fchmodSync(fd, 0o600);
+    if (!info.isFile() || info.nlink !== 1 || (!windows && info.uid !== process.getuid())) throw new Error();
+    if (!windows) fchmodSync(fd, 0o600);
     return pin ? pinRaw(fd, path) : null;
   } finally { closeSync(fd); }
 }

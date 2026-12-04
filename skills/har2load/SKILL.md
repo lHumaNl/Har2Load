@@ -26,9 +26,11 @@ language. Do not require the user to run `import` before invoking this skill.
   commands, continuation and recovery for 0.20.0a2, including how to check HTTP/1 compatibility
   before import and how to organize the generated JMeter variables.
 - Read [model.md](references/model.md) before authoring a changeset.
-- For a Fiddler review file, use `export saz` on the annotated HAR as described in
-  [cli.md](references/cli.md). It needs no workspace. In review-only mode do not
-  publish a file; explain any body gaps and keep the raw capture untouched.
+- **Load-test handoff:** unless the engineer opts out, include a private Fiddler
+  Classic `.saz` for each final approved load-test HAR. Export those exact bytes:
+  if an approved load subset replaced the full annotated HAR as the input, use
+  the subset, not the recorder's full review copy. Follow [cli.md](references/cli.md).
+  In review-only or check-only mode do not write files.
 - Read [target-code.md](references/target-code.md) only when ordinary scalar
   declarations cannot express the approved transformation.
 - Read [jmeter-composition.md](references/jmeter-composition.md) whenever a common
@@ -247,6 +249,8 @@ Report:
 - UC/recording decisions and any unresolved question;
 - shared-step choice and, if enabled, dispositions and reasons for both reused and separate steps;
 - workspace, pinned revision and generated output paths;
+- final load HAR and matching SAZ path per UC, source and archive SHA-256,
+  missing-body counts or export blocker; distinguish it from any full-capture SAZ;
 - which correlations/transformations were added and why, without secret values;
 - formal model validity and recorded checks (including unavailable evidence);
 - generation status per target and revision: checked only, published or blocked;

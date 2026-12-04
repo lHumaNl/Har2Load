@@ -74,6 +74,65 @@ function browser(t) {
   return { ctx, page };
 }
 
+test('native CLI and two mocked hooks share one registry through finish', async t => {
+  const initialized = [];
+  t.after(async () => { for (const ctx of initialized) await ctx.close(); });
+  const registry = await home(t);
+  const legacyCwd = await mkdtemp(join(registry,'legacy-cwd-'));
+  // The hook registry is private, but the shell's cwd need not be eligible
+  // for the new native store. Don't change an ACL on the Windows host.
+  const preload = [];
+  if (process.platform === 'win32') {
+    const helper = new URL('../skills/har2load-record/scripts/windows-private.cjs',import.meta.url);
+    const guard = `import w from ${JSON.stringify(helper.href)}; const original=w.assertPrivateWindowsPath;
+      w.assertPrivateWindowsPath=(path,...rest)=>{if(path===process.cwd())throw Error('UNSAFE_WINDOWS_PATH');
+        return original(path,...rest)};`;
+    preload.push('--import',`data:text/javascript,${encodeURIComponent(guard)}`);
+  } else await chmod(legacyCwd,0o777);
+  let clock = Date.UTC(2026, 0, 1);
+  t.mock.method(Date, 'now', () => ++clock);
+  const first = browser(t), second = browser(t);
+  const bin = fileURLToPath(new URL('../skills/har2load-record/bin/har2load-record', import.meta.url));
+  const cli = async (...args) => {
+    const { stdout } = await promisify(execFile)(process.execPath, [...preload,bin,...args],{cwd:legacyCwd});
+    return JSON.parse(stdout);
+  };
+  let raw, row;
+  first.ctx.tracing.startHar = async file => { raw = file; };
+  first.ctx.close = async () => {
+    if (raw) await writeFile(raw, JSON.stringify({ log: { entries: [row] } }));
+    first.ctx.emit('close');
+  };
+  for (const f of [first, second]) {
+    await init(f.page);
+    initialized.push(f.ctx);
+  }
+  const a = first.page.env.document.title, b = second.page.env.document.title;
+  assert.notEqual(a, b);
+  assert.deepEqual((await cli('contexts')).contexts.map(x => x.context), [a, b].sort());
+  const { id } = await cli('start', '--context', a, 'Synthetic scenario', '--step', 'Open');
+  assert.deepEqual((await cli('contexts')).contexts.map(x => x.context), [b]);
+  assert.equal((await cli('step', '--id', id, 'Read')).step_number, 2);
+  const request = {};
+  first.ctx.emit('request', request);
+  row = { startedDateTime: new Date(Date.now()).toISOString(), request: { method: 'GET' },
+    response: { status: 200, content: { size: 2, text: 'ok' } } };
+  first.ctx.emit('requestfinished', request);
+  assert.equal((await cli('list')).recordings[0].id, id);
+  assert.equal((await cli('prepare-close', '--id', id)).close_prepared, true);
+  await first.ctx.close();
+  const result = await cli('finish', '--id', id);
+  assert.equal(result.status, 'recorded');
+  assert.equal(JSON.parse(await readFile(result.paths.annotated)).log.entries[0].comment, 'Read');
+  assert.equal(JSON.parse(await readFile(raw)).log.entries[0].comment, undefined);
+  assert.deepEqual(await cli('finish', '--id', id), result);
+  assert.equal(second.ctx.tracing.startHar.mock.callCount(), 0);
+  const other = await cli('start', '--context', b, 'Independent', '--step', 'Cancel');
+  assert.notEqual(other.id, id);
+  assert.equal((await cli('abort', '--id', other.id)).status, 'aborted');
+  assert.equal((await cli('status', '--id', id)).status, 'recorded');
+});
+
 async function bind(t, customize = () => {}, initialize = init) {
   const root = await home(t);
   const { ctx, page } = browser(t);

@@ -1,0 +1,2 @@
+# The same extensionless entry point is distributed to Windows and POSIX.
+skills/har2load-record/bin/har2load-record text eol=lf

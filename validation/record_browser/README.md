@@ -1,5 +1,45 @@
 # Optional browser recorder smoke
 
+`step_pages/` is a synthetic two-page loopback fixture for checking **all**
+request comments, including a catalog request that completes after the details
+step begins. Start `node validation/record_browser/step_pages/server.mjs NEW_URL_FILE`
+in an approved private run directory (use an absolute script path if needed).
+Start a full embedded HAR on a fresh isolated blank context, mark **Open catalog**
+before navigating to the URL in that file. Wait for “Catalog ready; availability
+pending”, mark **Open details**, then click the button. Once “Selection ready”
+appears, check the selection, price and late availability bodies **before**
+following “Continue to details” in the same step. Wait for “Item 1 ready /
+Can view” and check the network inventory before stopping/flushing the HAR.
+Keep `raw.har` and `url.txt` in the same private run directory. Pass that directory
+and the observed first-step, second-step and stop epoch milliseconds, in order, to
+`node validation/record_browser/step_pages/verify.mjs`. It runs the same interval
+assignment as `finish` and verifies the comments and embedded bodies against the
+fixture before writing new outputs. It does not create a sealed CLI recording.
+For an actual no-config CLI run, use the recorder skill from `bootstrap-path`
+through both MCP receipts and `finish`, then verify the published files without
+writing anything: `node validation/record_browser/step_pages/verify.mjs --published RECORDING_DIR URL_FILE`.
+
+To check the **same CLI** without a browser, run the following from the
+repository root on Windows, macOS or Linux:
+
+```sh
+node --test tests/record_context.test.mjs tests/record_registry_cli.test.mjs tests/record_finish_cli.test.mjs
+```
+
+The shared lifecycle test uses two mocked contexts and real local IPC, starts
+a new CLI process for each command, and verifies the annotated copy and an
+idempotent `finish`. It never uses the live MCP. On Windows run tests with
+`TEMP` and `TMP` pointing at an existing approved private local directory;
+on macOS/Linux run natively to cover Unix socket ownership and mode checks.
+Passing on one OS does not attest to the others.
+
+When distributing the skill in an archive rather than from Git, retain the
+adjacent `scripts/` (including `windows-private.ps1`) and store
+`bin/har2load-record` with Unix mode `0755` and LF bytes. A ZIP created by a
+generic Windows archiver may lose the executable bit. On a POSIX release
+runner, unpack it and invoke `bin/har2load-record hook-path` **directly**,
+not through `node`, to verify the launcher.
+
 `cli_contexts_pilot.mjs` exercises the **current** recorder CLI. Two overlapping
 stock Playwright MCP connections use the same local registry and different
 isolated `BrowserContext`s. The pilot obtains each `ctx_…` from its own blank

@@ -1,0 +1,9 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><link rel="icon" href="data:,">
+<title>Test details</title>
+<h1>Item details</h1>
+<p role="status">Loading details</p>
+<script>
+  Promise.all(['summary', 'permissions'].map(p => fetch(p).then(r => r.text())))
+    .then(values => { document.querySelector('[role=status]').textContent = values.join(' / '); });
+</script></html>

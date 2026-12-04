@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><link rel="icon" href="data:,">
+<title>Test catalog</title>
+<h1>Test catalog</h1>
+<button disabled>Open details</button>
+<a href="details" hidden>Continue to details</a>
+<p role="status">Loading catalog</p>
+<script>
+  const button = document.querySelector('button');
+  const status = document.querySelector('[role=status]');
+  const items = fetch('items').then(r => r.text());
+  const availability = fetch('availability');
+  // The server sends headers immediately but withholds the end of the body.
+  const lateBody = availability.then(r => r.text());
+  Promise.all([items, availability]).then(() => {
+    status.textContent = 'Catalog ready; availability pending';
+    button.disabled = false;
+  });
+  button.onclick = async () => {
+    button.disabled = true;
+    const [selected, price, availability] = await Promise.all([
+      fetch('select', {method: 'POST', body: 'item=1'}).then(r => r.text()),
+      fetch('price').then(r => r.text()), lateBody,
+    ]);
+    if (selected === 'selected' && price === '10' && availability === 'in stock') {
+      status.textContent = 'Selection ready';
+      document.querySelector('a').hidden = false;
+    }
+    else status.textContent = 'Fixture mismatch';
+  };
+</script></html>

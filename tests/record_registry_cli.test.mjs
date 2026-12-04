@@ -41,7 +41,7 @@ async function sealed(root, scenario) {
   await saveState(dir, state);
   return { state, dir };
 }
-posix('list exposes stable recordings and last step after CLI process exits; explicit IDs only', async t => {
+test('list exposes stable recordings and last step after CLI process exits; explicit IDs only', async t => {
   const root = await home(t);
   const a = await sealed(root, 'Одинаковое имя'), b = await sealed(root, 'Одинаковое имя');
   assert.notEqual(a.state.id, b.state.id);
@@ -61,6 +61,15 @@ posix('list exposes stable recordings and last step after CLI process exits; exp
   }
   assert.notEqual(call(root, 'finish', '--id', a.state.id).exit, 0);
 });
+test('Windows refuses implicit or missing homes without creating a registry', {
+  skip: process.platform !== 'win32',
+}, async t => {
+  const root = await home(t), missing = path.join(root, 'missing registry');
+  assert.deepEqual(call('', 'list').data, {recordings:[]});
+  assert.equal(call(missing, 'list').exit, 2);
+  assert.equal(run(missing, 'hook-path').exit, 0);
+  await assert.rejects(lstat(missing), { code: 'ENOENT' });
+});
 posix('registry rejects cross context redirection, unsafe directories and labels', async t => {
   const root = await home(t), a = await sealed(root, 'A'), b = await sealed(root, 'B');
   assert.equal(await findRecording(root, a.state.id), a.dir);
@@ -77,6 +86,11 @@ posix('registry rejects cross context redirection, unsafe directories and labels
 posix('hook-path is one absolute path before setup; contexts never creates a registry', async t => {
   const root = await home(t), missing = path.join(root, 'uncreated');
   const hook = fileURLToPath(new URL('../skills/har2load-record/scripts/context-hook.cjs', import.meta.url));
+  // Exercise the shipped shebang and executable bit, not just `node <file>`.
+  const direct = spawnSync(bin, ['hook-path'], { encoding: 'utf8',
+    env: { ...process.env, HAR2LOAD_RECORD_HOME: missing } });
+  assert.equal(direct.status, 0);
+  assert.equal(direct.stdout, `${hook}\n`);
   assert.deepEqual(run(missing, 'hook-path'), { exit: 0, stdout: `${hook}\n` });
   assert.ok((await lstat(hook)).isFile());
   assert.deepEqual(call(missing, 'init-file'), { exit: 2, data: { error: 'UNKNOWN_COMMAND' } });

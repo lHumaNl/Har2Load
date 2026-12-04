@@ -6,8 +6,18 @@
    bodies or session-bearing URLs in filenames, comments or status messages.
 2. **Read the display map from the finish manifest.** `har2load-record finish
    --id "$REC"` identifies the raw, map and annotated paths. A `steps.json`
-   assignment uses the step active at request start and a zero-based index
-   in the original `log.entries`, not the number in an MCP network list.
+   assignment uses the zero-based index in the original `log.entries`, not
+   the number in an MCP network list. Examine **every** eligible row: its
+   `startedDateTime` must fall **strictly after** one step marker and **strictly
+   before** the next (or the stop boundary for the last step). In no-config
+   mode, the CLI issues actions; the owning MCP timestamps start, each step
+   marker, and stop (before the flush) on its request-observation clock.
+   Neither CLI ticket creation nor later acknowledgement sets a boundary. A request that
+   finishes after the next click keeps its earlier label. Assets, redirects
+   and heartbeats use the same rule as business requests. The raw HAR stays
+   unchanged; the annotated HAR retains all entries in source order. Starts
+   on a boundary, unknown or out-of-window starts,
+   conflicting comments and clock conflicts need review, not guessed labels.
    This is an **interval mark**, not a causal mark. In `capture-notes.md`, cite
    the trigger and matching request/response field or downstream use for a
    **causal link**. Keep the display label on in-window background traffic
@@ -16,7 +26,10 @@
    gate](capture.md#finish-gate-observe--drain--close--verify), raw SHA-256,
    body audit and UC coverage. An absent expected transaction cannot be
    detected by a body-only audit. Repeat `finish` with the same ID to
-   verify the published files against the sealed capture. A
+   verify the published files against the pinned bytes. For a no-config run,
+   the CLI pinned `raw.har` at stop-receipt acknowledgement after the native
+   flush; for a compatibility run, the hook pinned the file on close. Neither
+   pin proves body completeness. A
    `review_required` result with no assignments has neither map nor annotated
    file: verify the available digests and leave attribution open. Check status and
    counts; `review_required` needs reconciliation and `recorded` is not business

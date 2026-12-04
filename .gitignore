@@ -56,3 +56,5 @@ Thumbs.db
 *.pcapng
 *.json
 *.yaml
+.har2load-record-index/
+.playwright-mcp/

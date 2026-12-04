@@ -7,6 +7,8 @@ import { mkdir, opendir, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { validLabel as valid } from './recorder-common.mjs';
+import windowsPrivate from './windows-private.cjs';
+import { isWindowsEndpoint } from './context-rpc.mjs';
 
 export const isContext = s => typeof s === 'string' && /^ctx_[a-f0-9]{32}$/.test(s) && s.length === 36;
 export const isRecording = s => typeof s === 'string' && /^rec_[a-f0-9]{32}$/.test(s) && s.length === 36;
@@ -17,13 +19,20 @@ export function requireThat(condition, code) { if (!condition) throw new Error(c
 const own = st => st.uid === process.getuid() && !(st.mode & 0o077);
 const MAX_STATE = 6 * 1024 * 1024;
 const options = { mode: 0o600, flag: 'wx' };
+const windows = process.platform === 'win32';
+function writeNew(file, data) {
+  if (windows) windowsPrivate.writeNewPrivateFile(file, data);
+  else writeFileSync(file, data, options);
+}
 const privateDir = dir => {
+  if (windows) return windowsPrivate.assertPrivateWindowsPath(dir, 'directory');
   const st = lstatSync(dir);
   requireThat(st.isDirectory() && own(st), 'UNSAFE_DIRECTORY');
 };
 
 function registryPath() {
-  requireThat(typeof process.getuid === 'function', 'POSIX_REQUIRED');
+  if (windows) requireThat(process.env.HAR2LOAD_RECORD_HOME, 'PRIVATE_HOME_REQUIRED');
+  else requireThat(typeof process.getuid === 'function', 'POSIX_REQUIRED');
   const root = process.env.HAR2LOAD_RECORD_HOME ?? path.join(homedir(), '.har2load-record');
   requireThat(path.isAbsolute(root) && path.resolve(root) !== path.parse(root).root, 'INVALID_HOME');
   return root;
@@ -36,7 +45,7 @@ export async function existingRoot() {
 }
 export async function rootDir() {
   const root = registryPath();
-  await mkdir(root, { mode: 0o700, recursive: true });
+  if (!windows) await mkdir(root, { mode: 0o700, recursive: true });
   privateDir(root);
   return realpath(root);
 }
@@ -44,6 +53,7 @@ export async function newContextDir(root) {
   privateDir(root);
   const context = `ctx_${uuid()}`, dir = path.join(await realpath(root), context);
   await mkdir(dir, { mode: 0o700 });
+  if (windows) privateDir(dir);
   return { context, dir };
 }
 export async function findContext(root, context) {
@@ -55,10 +65,16 @@ export async function findContext(root, context) {
 }
 
 function bytes(file, max) {
+  if (windows) {
+    // Preserve ENOENT on a missing index. Callers supply fixed children of
+    // verified directories, never a path from the contents of an index.
+    requireThat(lstatSync(file).isFile(), 'INVALID_REGISTRY_FILE');
+    windowsPrivate.assertPrivateWindowsPath(file, 'file');
+  }
   const fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
   try {
     const st = fstatSync(fd);
-    requireThat(st.isFile() && own(st) && st.size <= max, 'INVALID_REGISTRY_FILE');
+    requireThat(st.isFile() && (windows ? st.nlink === 1 : own(st)) && st.size <= max, 'INVALID_REGISTRY_FILE');
     const data = Buffer.alloc(st.size);
     let offset = 0;
     while (offset < data.length) {
@@ -87,11 +103,13 @@ export function readState(dir) {
   return validate(dir, privateJson(path.join(dir, 'state.json')));
 }
 export function saveStateSync(dir, s) {
-  privateDir(dir);
+  if (windows && s?.id) {
+    windowsPrivate.assertPrivateWindowsPaths([dir, path.dirname(dir)].map(p => ({ path: p, kind: 'directory' })));
+  } else privateDir(dir);
   validate(dir, s);
   if (s.id) {
     const key = path.join(path.dirname(dir), s.id);
-    try { writeFileSync(key, s.context, options); }
+    try { writeNew(key, s.context); }
     catch (e) {
       if (e.code !== 'EEXIST') throw e;
       requireThat(bytes(key, 36) === s.context, 'ID_COLLISION');
@@ -100,18 +118,22 @@ export function saveStateSync(dir, s) {
   const temp = path.join(dir, `.state-${uuid()}`);
   const data = JSON.stringify(s);
   requireThat(Buffer.byteLength(data) <= MAX_STATE, 'STATE_TOO_LARGE');
-  writeFileSync(temp, data, options);
+  writeNew(temp, data);
   try { renameSync(temp, path.join(dir, 'state.json')); }
   catch (e) { unlinkSync(temp); throw e; }
 }
 export async function saveState(dir, state) { saveStateSync(dir, state); }
 export async function saveEndpoint(dir, socketPath) {
   privateDir(dir);
-  requireThat(path.isAbsolute(socketPath), 'INVALID_ENDPOINT');
-  writeFileSync(path.join(dir, 'endpoint.json'), JSON.stringify({ socket: socketPath }), options);
+  requireThat(windows ? isWindowsEndpoint(socketPath) : path.isAbsolute(socketPath), 'INVALID_ENDPOINT');
+  writeNew(path.join(dir, 'endpoint.json'), JSON.stringify({ socket: socketPath }));
 }
 export function readEndpoint(dir) {
   const {socket} = privateJson(path.join(dir,'endpoint.json'), 8192);
+  if (windows) {
+    requireThat(isWindowsEndpoint(socket), 'INVALID_ENDPOINT');
+    return socket;
+  }
   requireThat(typeof socket === 'string' && path.isAbsolute(socket), 'INVALID_ENDPOINT');
   privateDir(path.dirname(socket));
   const st = lstatSync(socket);

@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { MAX_REQUESTS, MAX_STEPS, MiB, PRIVATE_FILE, digest, json, validLabel } from './recorder-common.mjs';
 import { publishAnnotation, renderAnnotation, validateHarBytes } from './annotation.mjs';
 import { auditBodies } from './body-audit.mjs';
+import windowsPrivate from './windows-private.cjs';
 
 const LIMIT = { har: 64 * MiB, state: 6 * MiB, map: MiB, manifest: 64 * 1024 };
 const GENERATION = '.finish-';
@@ -17,13 +18,13 @@ const epoch = value => natural(value) && Number.isFinite(new Date(value).getTime
 
 async function privateDir(dir) {
   check(isAbsolute(dir) && !/^[/\\]{2}/.test(dir) && resolve(dir) === dir);
+  if (process.platform === 'win32') return windowsPrivate.assertPrivateWindowsPath(dir, 'directory');
   const resolved = await realpath(dir);
   // macOS's system temporary directory has an OS-owned /var -> /private/var alias.
   check(resolved === dir || (process.platform === 'darwin' && /^\/(?:tmp|var)\//.test(dir) &&
     resolved === `/private${dir}`));
   const info = await lstat(dir);
-  check(info.isDirectory() && (process.platform === 'win32' ||
-    (info.uid === process.getuid() && !(info.mode & 0o077))));
+  check(info.isDirectory() && info.uid === process.getuid() && !(info.mode & 0o077));
 }
 
 async function boundedBytes(file, limit, maxLinks) {
@@ -45,6 +46,7 @@ async function boundedBytes(file, limit, maxLinks) {
 
 async function read(path, limit, maxLinks = 1) {
   check((await lstat(path)).isFile());
+  if (process.platform === 'win32') windowsPrivate.assertPrivateWindowsPath(path, 'file', maxLinks);
   const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
   try { return await boundedBytes(file, limit, maxLinks); } finally { await file.close(); }
 }
@@ -97,7 +99,8 @@ function bucket(steps, time, closed) {
   return lo - 1;
 }
 
-function assign(entries, state) {
+// Also exercised by the standalone live fixture without manufacturing a closed recorder journal.
+export function assignStepIntervals(entries, state) {
   const { steps, closed_at } = state;
   const clock_conflict = state.clock_conflict === true || steps.some(({ at }, i) =>
     at >= closed_at || (i > 0 && at <= steps[i - 1].at));
@@ -140,7 +143,7 @@ async function prepare(dir, state, state_sha256) {
   const { capture_sha256, capture_bytes } = state;
   const entries = parse(bytes)?.log?.entries;
   check(Array.isArray(entries) && entries.length <= MAX_REQUESTS);
-  const mapping = assign(entries, state);
+  const mapping = assignStepIntervals(entries, state);
   const body = auditBodies(entries);
   const map = mapping.groups.length ? json({ schema_version: '1.0', capture_sha256, steps: mapping.groups }) : null;
   check(!map || map.length <= LIMIT.map);
@@ -151,6 +154,11 @@ async function prepare(dir, state, state_sha256) {
   else check(validateHarBytes(bytes) === entries.length); // Even a mapless review must not hide duplicate keys.
   const base = { id: state.id, context: state.context, directory: dir, ...summary(state, mapping, body),
     state_sha256, capture_sha256, capture_bytes, steps_sha256: map && digest(map) };
+  if (state.mode === 'mcp_native_v1') {
+    check(state.capture_identity_policy === 'private_export_at_stop_ack_v1');
+    base.capture_identity_policy = state.capture_identity_policy;
+    if (state.clock_policy === 'mcp_observed_boundaries_v1') base.clock_policy = state.clock_policy;
+  }
   return { base, rendered, raw, map };
 }
 
@@ -168,8 +176,14 @@ async function derivedDigest(plan, paths) {
 }
 
 async function annotate(plan, paths) {
-  await writeFile(paths.steps, plan.map, PRIVATE_FILE);
-  await publishAnnotation(paths.annotated, plan.rendered.bytes);
+  if (process.platform === 'win32') {
+    // The generation is not reachable until the manifest commit.
+    windowsPrivate.writeNewPrivateFile(paths.steps, plan.map);
+    windowsPrivate.writeNewPrivateFile(paths.annotated, plan.rendered.bytes);
+  } else {
+    await writeFile(paths.steps, plan.map, PRIVATE_FILE);
+    await publishAnnotation(paths.annotated, plan.rendered.bytes);
+  }
   return derivedDigest(plan, paths);
 }
 
@@ -180,7 +194,7 @@ async function unchanged(plan) {
 }
 
 async function terminal(path) {
-  try { return await read(path, LIMIT.manifest, 2); }
+  try { return await read(path, LIMIT.manifest, process.platform === 'win32' ? 1 : 2); }
   catch (error) { if (error.code === 'ENOENT') return undefined; throw error; }
 }
 
@@ -205,22 +219,34 @@ async function verify(plan, manifestBytes) {
 async function publish(plan, dest) {
   const stage = await mkdtemp(join(plan.base.directory, GENERATION));
   let committed = false;
+  let uncertainMove = false;
   try {
+    if (process.platform === 'win32') await privateDir(stage);
     const paths = pathsFor(plan, stage);
     const annotated_sha256 = plan.map ? await annotate(plan, paths) : null;
     const result = { ...plan.base, paths, annotated_sha256 };
     const pending = join(stage, 'manifest.json');
-    await writeFile(pending, json(result), PRIVATE_FILE);
+    if (process.platform === 'win32') windowsPrivate.writeNewPrivateFile(pending, json(result));
+    else await writeFile(pending, json(result), PRIVATE_FILE);
     await unchanged(plan);
     // Atomic no-clobber commit. Concurrent finishers can compute independently; only
     // one generation is reachable. A process killed before link cannot block a retry.
-    try { await link(pending, dest); }
-    catch (err) { if (err.code === 'EEXIST') return await verify(plan, await terminal(dest)); throw err; }
+    try {
+      if (process.platform === 'win32') windowsPrivate.moveNewPrivateFile(pending, dest);
+      else await link(pending, dest);
+    }
+    catch (err) {
+      if (err.code === 'EEXIST') return await verify(plan, await terminal(dest));
+      // The helper could have moved the manifest before its acknowledgement
+      // was lost. Never delete outputs referenced by a possible winner.
+      uncertainMove = process.platform === 'win32';
+      throw err;
+    }
     committed = true;
-    await unlink(pending).catch(() => {});
+    if (process.platform !== 'win32') await unlink(pending).catch(() => {});
     return result;
   } finally {
-    if (!committed || !plan.map) await rm(stage, { recursive: true, force: true }).catch(() => {});
+    if (!uncertainMove && (!committed || !plan.map)) await rm(stage, { recursive: true, force: true }).catch(() => {});
   }
 }
 

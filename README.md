@@ -216,22 +216,19 @@ directory before cleanup. Annotation is not a workspace import preflight: import
 also has separate model and metadata limits.
 
 To **record a new browser UC**, use the separate [har2load-record skill](skills/har2load-record/SKILL.md).
-Use one ordinary Playwright MCP with vision, a fresh context and an embedded
-HAR started before navigation. The skill includes a local POSIX CLI (not part
-of the Python wheel). `har2load-record hook-path` prints the absolute filename
-for the existing MCP's `--init-page` option. Read `ctx_…` from the fresh blank page;
-`har2load-record contexts` lists live contexts available to claim. Run
-`har2load-record start --context "$CTX" "Scenario" --step "First step"`,
-then `step --id "$REC" "Next step"` **before** its action. `list` recovers the
-IDs and current step labels of concurrent recordings. At the
-end, leave the browser open while outstanding requests finish, acknowledge
-`har2load-record prepare-close --id "$REC"` and immediately close it
-gracefully to flush the HAR, then run `har2load-record finish --id "$REC"`
-to audit the saved `raw.har` and write the annotated copy using its built-in
-JS annotator. No Python installation is needed for this workflow. The
-standalone Python `har2load annotate` above remains available for existing HARs.
-A visible success
-or HTTP 200 alone is not a finish signal. See the [setup, finish gate and timeout policy](skills/har2load-record/references/capture.md).
+The default is one stock Playwright MCP, your own fresh isolated `about:blank`
+context and the skill's local Node CLI (not part of the Python wheel). No MCP
+configuration changes or registry environment variable are needed. Follow the
+[capture recipe](skills/har2load-record/references/capture.md) from one trusted,
+private working directory. Before navigation, run the file from `bootstrap-path`
+in MCP, then execute and acknowledge the start action returned by the CLI.
+Mark subsequent steps before their UI actions: execute and acknowledge each
+issued step file so boundaries use the same clock as the live request observer.
+After verifying the business
+result and draining finite responses, execute the stop action **before** closing
+the context. Acknowledge its receipt immediately to pin `raw.har`, close only
+your own tab/context, then `finish` to audit and annotate offline. An existing
+`--init-page` installation has a [separate compatibility workflow](skills/har2load-record/references/capture.md#compatibility-mode-existing-init-page-hook).
 
 On finish, review the private full HAR, its digest-pinned display map and the
 annotated copy where available. A step label says when a request **started**,

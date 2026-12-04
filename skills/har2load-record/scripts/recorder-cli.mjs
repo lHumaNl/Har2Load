@@ -4,32 +4,43 @@ import { existingRoot, findContext, findRecording, isContext, isRecording, manif
   readState, recordingDirs, requireThat, rootDir, unclaimedDirs, validLabel } from './registry.mjs';
 
 const help = `har2load-record — local HAR step journal; use Playwright MCP for all browser actions
+  bootstrap-path                                      trusted filename for MCP on a fresh isolated about:blank
+  start --context ctx_… --output-dir NEW "Scenario" --step "Label"   prepare native MCP start
+  ack --id rec_… --receipt RECEIPT                     acknowledge an issued start/step/stop/abort action
   hook-path                                           print the absolute stock MCP --init-page hook path (plain text)
-  contexts                                            list free live contexts; no context is reserved
-  start --context ctx_… "Scenario" --step "Label"      claim a fresh context and open step 1
+  contexts                                            discover free contexts registered by legacy hooks
+  start --context ctx_… "Scenario" --step "Label"      compatibility: claim via configured hook
   step --id rec_… "Label"                              open the next display step before its action
   list                                                list this user's recordings and current steps
   status --id rec_…                                   recover a recording's state
   prepare-close --id rec_…                            mark intended close after draining finite work
-  finish --id rec_…                                   audit/annotate after graceful browser_close
+  finish --id rec_…                                   verify sealed HAR and publish annotated copy
   abort --id rec_…                                    mark a live attempt aborted; does not drive the UI
 No PID, default active session, CDP attachment, manual JSON or second MCP.
-Set HAR2LOAD_RECORD_HOME on both processes to share a private registry (default ~/.har2load-record).
+No-config mode: use the same private CLI working directory for start/step/finish.
+Run issued mcp_action.filename in the same MCP, then ack before navigation or finish.
+Only legacy init-page hook mode uses HAR2LOAD_RECORD_HOME.
 Exit 0: success; 2: invalid/refused/failed; 3: finalized but requires review.`;
 const specs = {
   start: [['context', 'step'], 1], step: [['id'], 1], finish: [['id'], 0], 'prepare-close': [['id'], 0],
   list: [[], 0], status: [['id'], 0], abort: [['id'], 0], 'hook-path': [[], 0], contexts: [[], 0],
+  'bootstrap-path': [[],0], ack: [['id','receipt'],0],
 };
 function parse(argv) {
   const [op, ...rest] = argv;
   requireThat(Object.hasOwn(specs, op), 'UNKNOWN_COMMAND');
   const [keys, n] = specs[op];
   const options = Object.fromEntries(keys.map(k => [k, { type: 'string', multiple: true }]));
+  if (op === 'start') options['output-dir'] = { type:'string',multiple:true };
   let a;
   try { a = parseArgs({ args: rest, options, allowPositionals: true, strict: true }); }
   catch { throw new Error('INVALID_ARGUMENTS'); }
   requireThat(a.positionals.length === n && keys.every(k => a.values[k]?.length === 1), 'INVALID_ARGUMENTS');
   const arg = Object.fromEntries(keys.map(k => [k, a.values[k][0]]));
+  if (Object.hasOwn(a.values,'output-dir')) {
+    requireThat(a.values['output-dir'].length === 1 && a.values['output-dir'][0]?.trim(), 'INVALID_ARGUMENTS');
+    arg.output = a.values['output-dir'][0];
+  }
   if ('context' in arg) requireThat(isContext(arg.context), 'INVALID_CONTEXT_ID');
   if ('id' in arg) requireThat(isRecording(arg.id), 'INVALID_RECORDING_ID');
   if (n) requireThat(validLabel(a.positionals[0]), 'INVALID_LABEL');
@@ -76,18 +87,36 @@ async function listContexts() {
   return { contexts, ...(skipped ? { partial: true, skipped_count: skipped } : {}) };
 }
 async function dispatch({ op, arg, value }) {
-  if (op === 'contexts') return listContexts();
-  const root = await rootDir();
+  const legacyConfigured = process.platform !== 'win32' || !!process.env.HAR2LOAD_RECORD_HOME;
+  if (op === 'contexts') return legacyConfigured ? listContexts() : {contexts:[]};
+  const native = await import('./mcp-recording.mjs');
+  if (op === 'start' && arg.output) return native.beginMcp(arg.context,arg.output,value,arg.step);
+  if (arg.id) {
+    const session = await native.resolveSession(arg.id);
+    if (session) return native.mcpCommand(session,op,arg,value);
+    requireThat(op !== 'ack' && legacyConfigured,'UNKNOWN_RECORDING');
+  }
   if (op === 'list') {
-    const recordings = [];
-    let skipped = 0;
-    for await (const dir of recordingDirs(root)) {
-      if (!dir) { skipped++; continue; }
-      try { recordings.push(await describe(dir)); } catch { skipped++; }
+    let nativeList, nativeFailure;
+    try { nativeList = await native.listMcp(); }
+    catch(e) { nativeFailure = e; nativeList = {recordings:[],skipped:1}; }
+    const recordings = nativeList.recordings;
+    let skipped = nativeList.skipped;
+    try {
+      const root = legacyConfigured ? await existingRoot() : null;
+      if (root) for await (const dir of recordingDirs(root)) {
+        if (!dir) { skipped++; continue; }
+        try { recordings.push(await describe(dir)); } catch { skipped++; }
+      }
+    } catch (e) {
+      if (!recordings.length) throw e;
+      skipped++;
     }
+    if (nativeFailure && !recordings.length) throw nativeFailure;
     recordings.sort((a, b) => a.id.localeCompare(b.id));
     return { recordings, ...(skipped ? { partial: true, skipped_count: skipped } : {}) };
   }
+  const root = await rootDir();
   if (op === 'start') {
     const dir = await findContext(root, arg.context);
     return view(await rpc(dir, { op, context: arg.context, scenario: value, label: arg.step }));
@@ -109,8 +138,8 @@ export async function main(argv) {
   let result;
   try {
     const parsed = parse(argv);
-    if (parsed.op === 'hook-path') {
-      const hook = fileURLToPath(new URL('./context-hook.cjs', import.meta.url));
+    if (parsed.op === 'hook-path' || parsed.op === 'bootstrap-path') {
+      const hook = fileURLToPath(new URL(parsed.op === 'hook-path' ? './context-hook.cjs' : './mcp-bootstrap.js', import.meta.url));
       requireThat(!/[\r\n]/.test(hook), 'INVALID_HOOK_PATH');
       process.stdout.write(`${hook}\n`);
       return;

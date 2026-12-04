@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import { finishRecording } from '../skills/har2load-record/scripts/finish-recording.mjs';
+import windowsPrivate from '../skills/har2load-record/scripts/windows-private.cjs';
 
 const EPOCH = Date.UTC(2026, 0, 1);
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -250,15 +251,20 @@ test('refuses symlink inputs, symlinked generations, hardlinked raw, traversal a
     const f = await fixture(t, [entry(1)]);
     const raw = join(f.dir, 'raw.har'), outside = join(f.root, 'elsewhere');
     await rename(raw, outside);
-    await symlink(outside, raw);
-    await assert.rejects(f.finish(), rejection);
-    await rm(raw); await link(outside, raw);
+    // Windows may disallow file symlinks under the current token. Still
+    // exercise the hard-link, directory-junction, traversal and size checks.
+    let linked = true;
+    try { await symlink(outside, raw, 'file'); }
+    catch (e) { if (process.platform !== 'win32' || e.code !== 'EPERM') throw e; linked = false; }
+    if (linked) { await assert.rejects(f.finish(), rejection); await rm(raw); }
+    else t.diagnostic('File symlink fixture unavailable under this Windows token');
+    await link(outside, raw);
     await assert.rejects(f.finish(), rejection);
     await rm(outside);
     await assert.rejects(finishRecording(`${f.dir}/../${f.state.context}`, f.state), rejection);
     const r = await f.finish();
     const stage = dirname(r.paths.steps);
-    await rename(stage, outside); await symlink(outside, stage);
+    await rename(stage, outside); await symlink(outside, stage, process.platform === 'win32' ? 'junction' : 'dir');
     await assert.rejects(f.finish(), rejection);
     await rm(stage); await rename(outside, stage);
     await truncate(raw, 64 * 1024 * 1024 + 1);
@@ -274,12 +280,39 @@ test('independent processes converge on one terminal generation and leave no dup
       process.stdout.write(JSON.stringify(m));`;
     const args = ['--input-type=module', '-e', script, f.dir, JSON.stringify(f.state)];
     const workers = Array.from({ length: 5 }, () => promisify(execFile)(process.execPath, args,
-      { env: { PATH: '' } }));
+      { env: { ...process.env, PATH: '' } }));
     const manifests = (await Promise.all(workers)).map(({ stdout }) => JSON.parse(stdout));
     for (const m of manifests) assert.deepEqual(m, manifests[0]);
     await matchesBytes(f, manifests[0]);
     assert.equal((await readdir(f.dir)).filter(n => n.startsWith('.finish-')).length, 1);
   });
+
+test('Windows commit leaves exactly one manifest name; unexpected links block retries', {
+  skip: process.platform !== 'win32',
+}, async t => {
+  const f = await fixture(t, [entry(1)]);
+  const result = await f.finish();
+  assert.deepEqual((await readdir(dirname(result.paths.steps))).sort(), ['annotated.har', 'steps.json']);
+  const extra = join(f.dir, 'unexpected-link');
+  await link(f.terminal, extra);
+  await assert.rejects(f.finish(), rejection);
+  await rm(extra);
+  assert.deepEqual(await f.finish(), result);
+});
+
+test('Windows finish retry verifies the winner after losing its move acknowledgement', {
+  skip: process.platform !== 'win32',
+}, async t => {
+  const f = await fixture(t, [entry(1)]);
+  const move = windowsPrivate.moveNewPrivateFile;
+  const simulated = t.mock.method(windowsPrivate, 'moveNewPrivateFile', (...args) => {
+    move(...args);
+    throw new Error('ACK_LOST');
+  });
+  await assert.rejects(f.finish(), rejection);
+  simulated.mock.restore();
+  await matchesBytes(f, await f.finish());
+});
 
 test('sidecar over 1 MiB fails without dropping steps or creating a terminal manifest', async t => {
   const count = 2048;
