@@ -130,8 +130,8 @@ After the clean context closes, finalize `capture-notes.md` beside `raw.har`
 in the attempt directory. Never overwrite another run.
 Pin the exact HAR bytes and reconcile the notes with its entries. If capture did
 not finalize, say so and omit unavailable pins/indices; do not mark it ready.
-The Markdown is agent-authored, not a second machine journal or a generated
-interpretation of `journal.json`.
+The Markdown records what the agent observed in the UI; the recorder's
+timestamps and display labels cannot supply that evidence.
 
 Provide the independent critic with the actual business brief, `capture-notes.md`, HAR
 and annotation/exclusion evidence. If authorized, they may inspect the stand in

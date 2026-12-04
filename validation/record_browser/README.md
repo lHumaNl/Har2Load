@@ -17,7 +17,8 @@ Node-only PATH. The pilot also checks `contexts` before and after the claims.
 Chromium's
 native sandbox stays on; the fixture's allowed origins are not an OS egress
 sandbox. `legacy_adapter/` is historical validation material: it is **not**
-shipped or required as a second recorder MCP.
+shipped or required as a second recorder MCP. Its `record.mjs` and `session.mjs`
+preserve the callback and session interfaces for the historical tests and pilots only.
 
 `plain_finish_probe.mjs` exercises the **last response**, not just the first
 navigation. With the synthetic UI already reporting success, the local HTTP

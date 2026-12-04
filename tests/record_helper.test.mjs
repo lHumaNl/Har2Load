@@ -5,7 +5,7 @@ import { mkdtemp, readFile, readdir, rm, stat, truncate, writeFile } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { recordUC } from '../skills/har2load-record/scripts/record.mjs';
+import { recordUC } from '../validation/record_browser/legacy_adapter/record.mjs';
 
 const epoch = Date.UTC(2026, 0, 1);
 const req = (name, offset = 0) => ({

@@ -6,7 +6,7 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, renameS
 import { mkdir, opendir, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import { validLabel as valid } from './record.mjs';
+import { validLabel as valid } from './recorder-common.mjs';
 
 export const isContext = s => typeof s === 'string' && /^ctx_[a-f0-9]{32}$/.test(s) && s.length === 36;
 export const isRecording = s => typeof s === 'string' && /^rec_[a-f0-9]{32}$/.test(s) && s.length === 36;

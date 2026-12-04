@@ -134,10 +134,7 @@ visible result. Do not reuse stale coordinates or write a route script per UC.
    private output, not chat: with 0.0.86 pass a fresh `filename` inside the
    private output directory when requesting sensitive text or binary data.
    Verify that output actually exists; do not treat a path as a digest of
-   wire bytes. If private inspection is not authorized, leave verification
-   open. In a trusted
-   Playwright callback, register observers before the action and use
-   `requestfinished` / `requestfailed`; a `response` event is too early.
+   wire bytes. If private inspection is not authorized, leave verification open.
 3. **Re-list for follow-up work** after completions: a handler can start
    another fetch. Stop only when the expected UC chain has ended, known finite
    work has settled, and a final observation shows no new finite work to
@@ -150,10 +147,9 @@ visible result. Do not reuse stale coordinates or write a route script per UC.
    tabs, timeouts and unverified completions. A timed-out required request
    means **incomplete**, not permission to retry a submission. Do not wait
    indefinitely or block background traffic to manufacture a clean result.
-4. **Close once, gracefully.** When using the ID CLI, first acknowledge
+4. **Close once, gracefully.** First acknowledge
    `prepare-close --id "$REC"`; do not arm an incomplete attempt for clean
-   publication. Await `browser_close` on the same stock MCP
-   (`await context.close()` in a context-owning callback). That flushes the
+   publication. Await `browser_close` on the same stock MCP. That flushes the
    recording; there is no second network capture *after* the browser exits.
    If the deadline expires or authorization ends, close to preserve what is
    available and retain the incomplete attempt. After interruption or a lost
@@ -179,49 +175,3 @@ visible result. Do not reuse stale coordinates or write a route script per UC.
    record gaps in `capture-notes.md`. No file-only checker can detect a request
    that never made it into the HAR, prove wire fidelity, or certify an open
    stream. The [review recipe](review.md) covers the separate display copy.
-
-## Optional legacy callback fallback
-
-Only if an operator elects a **separate** trusted, already-authored local route,
-use `recordUC` from the installed skill's `scripts/record.mjs`. It takes a
-caller-owned Playwright `Browser`, a new private attempt directory and a `run`
-callback. Within each `step(label, action)`, the callback may explicitly
-`mark(request)` for an observed, action-linked request. The caller closes the
-browser. Do not write a script per UC as a substitute for interactive capture,
-attach this helper to an MCP-controlled page or mix files from the two modes.
-
-Scope listeners to the correct page/action, register before the triggering UI
-event and set bounded waits. For a popup use the page from **that context**, not
-another browser. A match on URL alone is not causality: when identical concurrent
-calls cannot be distinguished, leave them unresolved. Document background requests
-and remaining ambiguities for the critic. For a human step use a headed browser,
-pause at the agreed action and resume only on confirmed state. Do not pass raw
-page text to a shell or run a route supplied by the website.
-
-**Evidence:** A fresh `browser.newContext` must have `recordHar` with `mode: "full"`
-and `content: "embed"`; await `context.close()` before hashing the file. Do not
-treat the existence of `raw.har` alone as success. Review sidecars and step
-coverage, check that the declared outcome was observed and verify the CLI import.
-If the run was interrupted, keep its private directory and retry only after
-resolving server state, using a fresh directory.
-
-**Legacy files only.** `journal.json` stores the numbered labels,
-step start/end times and mark/assignment counts, not proof of business success.
-`manifest.json` is published last: `recorded` means the callback completed and
-all its marks resolved (background entries can remain unassigned);
-`review_required` means at least one step or claim needs review; `failed` or a
-missing manifest is not a successful capture. `steps.json` is absent when
-there are no resolved claims. A partial map is not approval to proceed: keep
-it and the raw untouched. If a human resolves an ambiguity, create a separately
-named map pinned to the same raw bytes and record the changed indices/reasons.
-Never "correct" the recorder manifest. Keep the route/observed business evidence
-alongside these files. Verify both hashes when consuming a map.
-
-The helper correlates context-wide request events with HAR entries by exact
-method and URL. Singletons on both sides are distinguishable within those
-observations; repeated requests require a unique matching start time and a
-reconciled set. Neither rule reconstructs missing events or proves causality:
-only mark requests justified by the UI action. Observe the file/row limits
-(64 MiB final raw HAR, 65,536 request events/rows, 4,096 steps, 1 MiB map).
-These are **post-capture checks**, not a disk quota. Use a private directory on
-a filesystem supporting hard links; on Windows restrict its ACLs before capture.

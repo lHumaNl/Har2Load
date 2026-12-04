@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { CaptureError, boundedResult, connectUpstream, discover, frontServer, result, validateArgs } from './mcp-protocol.mjs';
-import { startSession } from '../../../skills/har2load-record/scripts/session.mjs';
+import { startSession } from './session.mjs';
 
 const UI_DIRECTORY = 'playwright-ui';
 const SHUTDOWN_LIMIT_MS = 15_000;

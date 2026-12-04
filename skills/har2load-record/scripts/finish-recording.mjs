@@ -3,7 +3,7 @@ import { constants } from 'node:fs';
 import { link, lstat, mkdtemp, open, realpath, rm, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { MAX_REQUESTS, MAX_STEPS, MiB, PRIVATE_FILE, digest, json, validLabel } from './record.mjs';
+import { MAX_REQUESTS, MAX_STEPS, MiB, PRIVATE_FILE, digest, json, validLabel } from './recorder-common.mjs';
 import { publishAnnotation, renderAnnotation, validateHarBytes } from './annotation.mjs';
 import { auditBodies } from './body-audit.mjs';
 

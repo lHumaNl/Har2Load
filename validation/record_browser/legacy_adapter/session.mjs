@@ -1,4 +1,4 @@
-// Interactive mode records display buckets, never claims which action caused traffic.
+// Historical interactive adapter, retained only for validation of display buckets.
 import { chmod, link, lstat, mkdir, mkdtemp, readFile, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';

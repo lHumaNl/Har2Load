@@ -1,6 +1,6 @@
 # Capture notes — [UC / attempt]
 
-- **Run:** [date, attempt, stock MCP or explicit fallback, finish/abort
+- **Run:** [date, attempt, stock MCP version, finish/abort
   status; separate ordinary Playwright discovery from observations in the clean
   recorded context. Do not include session handles.]
 - **Evidence:** `raw.har` — SHA-256 `[hash of finalized file bytes]`. All `entries[i]`

@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
-import { startSession } from '../skills/har2load-record/scripts/record.mjs';
+import { startSession } from '../validation/record_browser/legacy_adapter/record.mjs';
 
 const epoch = Date.UTC(2026, 0, 1);
 const request = (name, offset = 0) => ({

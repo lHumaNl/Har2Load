@@ -6,7 +6,7 @@ import { readFile, stat, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { recordUC } from '../../skills/har2load-record/scripts/record.mjs';
+import { recordUC } from './legacy_adapter/record.mjs';
 
 if (process.env.HAR2LOAD_BROWSER_PILOT !== '1') throw new Error('synthetic pilot opt-in required');
 const [pwModule, cli, directory] = process.argv.slice(2);

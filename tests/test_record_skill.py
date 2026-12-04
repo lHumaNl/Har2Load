@@ -10,8 +10,8 @@ ROOT = Path(__file__).resolve().parents[1] / "skills" / "har2load-record"
 
 
 def test_record_skill_package_is_self_contained():
-    expected = {"SKILL.md", "references/capture.md", "references/review.md", "scripts/record.mjs",
-                "scripts/session.mjs", "scripts/check-bodies.mjs", "bin/har2load-record",
+    expected = {"SKILL.md", "references/capture.md", "references/review.md",
+                "scripts/recorder-common.mjs", "scripts/check-bodies.mjs", "bin/har2load-record",
                 "scripts/context-hook.cjs", "scripts/context-rpc.mjs", "scripts/registry.mjs",
                 "scripts/recorder-cli.mjs", "scripts/finish-recording.mjs",
                 "scripts/annotation.mjs", "scripts/body-audit.mjs",
@@ -23,7 +23,12 @@ def test_record_skill_package_is_self_contained():
     assert index.startswith("---\nname: har2load-record\ndescription: ")
     for target in re.findall(r"\]\(([^)]+)\)", index):
         assert target in expected and (ROOT / target).is_file()
-    assert "scripts/record.mjs" in (ROOT / "references/capture.md").read_text()
+    capture = (ROOT / "references/capture.md").read_text()
+    assert "har2load-record start --context" in capture and "har2load-record finish --id" in capture
+    legacy = ("recordUC", "startSession", "legacy_adapter", "./record.mjs", "./session.mjs")
+    for path in files:
+        content = (ROOT / path).read_text()
+        assert not any(term in content for term in legacy), path
     for doc in ROOT.rglob("*.md"):
         assert "TODO" not in doc.read_text() and "/Users/" not in doc.read_text()
 

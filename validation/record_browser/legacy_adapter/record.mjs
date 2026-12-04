@@ -1,22 +1,11 @@
-// Optional local helper. The caller owns the browser, authorization, UI actions and assertions.
-import { createHash } from 'node:crypto';
+// Historical callback recorder for validation only. Not a shipped skill API.
 import { chmod, link, mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { MiB, MAX_STEPS, MAX_REQUESTS, PRIVATE_FILE, digest, json, validLabel }
+  from '../../../skills/har2load-record/scripts/recorder-common.mjs';
 
-const MiB = 1024 * 1024;
 const MAX_CAPTURE = 64 * MiB;
-const MAX_STEPS = 4096;
-const MAX_LABEL = 256;
-const MAX_REQUESTS = 65536; // Also bounds raw rows and mark calls; never truncate evidence.
-const PRIVATE_FILE = { flag: 'wx', mode: 0o600 };
-const digest = bytes => createHash('sha256').update(bytes).digest('hex');
-const json = value => Buffer.from(`${JSON.stringify(value)}\n`);
 const check = condition => { if (!condition) throw new Error('Recorder contract not met.'); };
-
-function validLabel(label) {
-  return typeof label === 'string' && label.trim().length > 0 && label.length <= 2 * MAX_LABEL &&
-    [...label].length <= MAX_LABEL && !/[\p{Cc}\p{Cs}\p{Zl}\p{Zp}]/u.test(label);
-}
 
 class Journal {
   requests = new Map();

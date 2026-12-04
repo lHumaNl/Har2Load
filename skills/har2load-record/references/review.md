@@ -4,31 +4,17 @@
    mapping, tool version, completion evidence and hashes inside the approved
    private storage. Preserve distinct attempts. Do not include account values,
    bodies or session-bearing URLs in filenames, comments or status messages.
-2. **Identify what `steps.json` means for this attempt.**
-   - **Stock MCP (default):** Use locally recorded step boundaries and the raw
-     HAR's original indices/start times. The numbers in an MCP network list
-     are not HAR indices. `har2load-record finish --id "$REC"` publishes the
-     CLI manifest and identifies the raw, map and annotated paths. Never
-     edit the step log, invent missing assignments, or overwrite old files.
-   - **Older adapter artifacts only:** With `assignment_policy: request_start_display_v1`,
-     `steps.json` **is the display map**. It labels matched requests by the step
-     active when they started, including CSS, analytics and idle `/ping`. It does
-     not mark causal requests. Review the unassigned indices in `journal.json`,
-     including ambiguous matches and traffic before the first step; retain those
-     rows unchanged. Do not assign by adjacency or response completion time.
-   - **Legacy `recordUC` fallback:** Its `steps.json` contains explicit request
-     marks, not display intervals. Preserve it; if a colour-coded review is needed,
-     prepare a separate `display-steps.json` for requests whose start interval is
-     supported by the evidence. Keep prelude traffic distinct; leave unknowns open.
-   - **All modes:** Use original zero-based `log.entries` indices. Put reviewed
-     causal evidence in `capture-notes.md`; a display label alone neither proves
-     causality nor selects traffic to keep in a load model.
-3. **Verify publication before handoff.** For stock MCP, verify the [finish
+2. **Read the display map from the finish manifest.** `har2load-record finish
+   --id "$REC"` identifies the raw, map and annotated paths. A `steps.json`
+   assignment uses the step active at request start and a zero-based index
+   in the original `log.entries`, not the number in an MCP network list.
+   This includes background traffic; keep causal evidence in `capture-notes.md`.
+   Leave ambiguous rows unchanged. Never edit the step log or overwrite old files.
+3. **Verify publication before handoff.** Verify the [finish
    gate](capture.md#finish-gate-observe--drain--close--verify), raw SHA-256,
    body audit and UC coverage. An absent expected transaction cannot be
-   detected by a body-only audit. For older adapter captures, require a
-   final `manifest.json`; verify its `capture_sha256`, `steps_sha256`,
-   `journal_sha256` and `annotated_sha256` against the files. An interactive
+   detected by a body-only audit. Repeat `finish` with the same ID to
+   verify the published files against the sealed capture. A
    `review_required` result with no assignments has neither map nor annotated
    file: verify the available digests and leave attribution open. Check status and
    counts; `review_required` needs reconciliation and `recorded` is not business
