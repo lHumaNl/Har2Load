@@ -3,7 +3,7 @@
 Contents: [Discovery](#locate-the-executable) · [Recipes](#exact-command-recipes) ·
 [Responses](#read-responses-accurately) · [Recovery](#writes-failures-and-resuming)
 
-Baseline: Har2Load **0.20.0a2**, new workspace schema 2.1, default scenario schema 1.5;
+Baseline: Har2Load **0.20.0a3**, new workspace schema 2.1, default scenario schema 1.5;
 `upgrade_jmeter_layout` explicitly enables 1.6.
 Existing 0.11.0a1/0.12.0a1 workspaces need no migration. The 0.11.0a1 CLI
 cannot compose; 0.12.0a1 can compose but has no `--shared-steps FILE`.
@@ -32,6 +32,10 @@ If explicitly authorized to reconstruct a params-only URL-encoded POST for
 viewing, add `--reconstruct-forms` to both commands on a CLI that supports it.
 Report affected sessions from `reconstructed_form_indices` (zero-based); the
 Fiddler Custom column marks them without changing the step comment or colour.
+For an explicitly qualified viewing copy of incomplete HTTP/1.x captures, use
+`--capture-review` on both commands if supported. Check `missing_response_count`
+separately from `missing_response_body_count` and review `issues_by_entry` in
+the archive. Do not edit the HAR or drop failed requests to pass the strict check.
 Verify both digests. Preserve raw and annotated HAR, include all rows, and review
 `missing_response_body_count` and `har2load-review.json` before handoff. Report an
 unsupported encoding or protocol against the indicated entry; do not patch bytes

@@ -131,6 +131,84 @@ def test_params_only_opt_in_marks_custom_not_comment_or_http(tmp_path, capsys):
                 assert "ui-customcolumn" not in flags
 
 
+def test_capture_review_marks_gaps_without_changing_har_or_dropping_sessions(tmp_path, capsys):
+    rows = [entry(i) for i in range(3)]
+    for row in rows:
+        row["comment"] = LABELS[0]
+    rows[0]["response"].update(status=302, statusText="Found", bodySize=120,
+                               content={"size": -1}, headers=[
+                                   {"name": "Location", "value": "/next"},
+                                   {"name": "Content-Length", "value": "120"},
+                               ])
+    rows[1]["response"].update(status=-1, statusText="", bodySize=-1, headers=[],
+                               _failureText="private-body", content={"size": -1,
+                                                                     "mimeType": "x-unknown"})
+    source = save(tmp_path, rows)
+    original = source.read_bytes()
+    dest = tmp_path / "review.saz"
+    assert run(capsys, source, "--check", ok=False)["diagnostics"][0]["code"] == "SAZ_RESPONSE_BODY"
+    flag = "--capture-review"
+    data = run(capsys, source, flag, "--check")
+    assert not dest.exists() and data["missing_response_count"] == 1
+    written = run(capsys, source, flag, "--output", dest)
+    assert written["output_sha256"] == data["output_sha256"] == hashlib.sha256(
+        dest.read_bytes()).hexdigest()
+    assert source.read_bytes() == original
+    assert written["entry_count"] == 3 and written["missing_response_body_count"] == 1
+    with ZipFile(dest) as z:
+        review = json.loads(z.read("har2load-review.json"))
+        assert review["representation"] == "capture_review_v1"
+        assert review["missing_response_indices"] == [1]
+        assert review["missing_response_body_indices"] == [0]
+        assert "response_unavailable" in review["issues_by_entry"][1]["codes"]
+        assert review["issues_by_entry"][1]["index"] == 1
+        assert b"Location: /next\r\n" in z.read("raw/01_s.txt")
+        assert z.read("raw/02_s.txt") == b""
+        metadata = ET.fromstring(z.read("raw/02_m.xml"))
+        flags = {f.get("N"): f.get("V") for f in metadata.iter("SessionFlag")}
+        assert flags["ui-comments"] == LABELS[0] and flags["ui-color"] == "Red"
+        assert flags["har2load.response-status"] == "unavailable"
+        assert "response" in flags["ui-customcolumn"].lower()
+        timers = metadata.find("SessionTimers").attrib
+        assert timers["ClientBeginRequest"].startswith(rows[1]["startedDateTime"][:19])
+        for field in ("ServerBeginResponse", "GotResponseHeaders", "ServerDoneResponse",
+                      "ClientBeginResponse", "ClientDoneResponse"):
+            assert timers[field] == "0001-01-01T00:00:00.0000000"
+        assert message(z.read("raw/03_s.txt"))[0] == "HTTP/1.1 200 OK"
+
+
+def test_capture_review_does_not_opt_in_to_request_reconstruction(tmp_path, capsys):
+    row = entry(0)
+    row["request"].update(method="POST", bodySize=3, postData={
+        "mimeType": "application/x-www-form-urlencoded", "params": [{"name": "a", "value": "b"}],
+    })
+    source = save(tmp_path, [row])
+    assert run(capsys, source, "--capture-review", "--check", ok=False)[
+        "diagnostics"][0]["code"] == "SAZ_REQUEST_BODY"
+    data = run(capsys, source, "--capture-review", "--reconstruct-forms", "--check")
+    assert data["reconstructed_form_count"] == 1 and data["review_issue_entry_count"] == 0
+
+
+def test_unknown_mime_body_gap_and_zero_transfer_nonempty_chunked_are_indexed(tmp_path, capsys):
+    a, b = entry(0), entry(1)
+    a["response"].update(content={"size": -1, "mimeType": "x-unknown"}, headers=[], bodySize=-1)
+    b["response"].update(content={"size": 1, "mimeType": "text/plain", "text": "a"},
+                         headers=[{"name": "Transfer-Encoding", "value": "chunked"}], bodySize=0)
+    out = tmp_path / "gaps.saz"
+    run(capsys, save(tmp_path, [a, b]), "--capture-review", "--output", out)
+    with ZipFile(out) as z:
+        report = json.loads(z.read("har2load-review.json"))
+        assert report["missing_response_body_indices"] == [0]
+        assert report["issues_by_entry"] == [
+            {"index": 0, "codes": ["response_body_unavailable"]},
+            {"index": 1, "codes": ["response_body_size_ignored"]},
+        ]
+        line, fields, body = message(z.read("raw/01_s.txt"))
+        assert line == "HTTP/1.1 200 OK" and fields["X-Har2Load-Body-Status"] == "unavailable"
+        assert "Content-Type" not in fields and body == b""
+        assert message(z.read("raw/02_s.txt"))[2] == b"a"
+
+
 @pytest.mark.parametrize("case", ["multipart", "file", "null", "size", "charset", "conflict",
                                   "empty_chunked"])
 def test_form_reconstruction_fails_closed(tmp_path, capsys, case):
@@ -343,10 +421,11 @@ def test_all_missing_body_indices_available_but_console_summary_is_bounded(tmp_p
 
 
 @pytest.mark.parametrize("limit", ["MAX_ENTRIES", "MAX_MEMBER_TOTAL"])
-def test_limits_never_publish_truncated_archive(tmp_path, capsys, monkeypatch, limit):
+@pytest.mark.parametrize("flags", [(), ("--capture-review",)])
+def test_limits_never_publish_truncated_archive(tmp_path, capsys, monkeypatch, limit, flags):
     monkeypatch.setattr(f"har2load.saz_export.{limit}", 1)
     source = save(tmp_path, [entry(0), entry(1)])
-    result = run(capsys, source, "--output", tmp_path/"no.saz", ok=False)
+    result = run(capsys, source, *flags, "--output", tmp_path/"no.saz", ok=False)
     assert result["diagnostics"][0]["code"] in ("SAZ_ENTRY_LIMIT", "SAZ_OUTPUT_LIMIT")
     assert set(tmp_path.iterdir()) == {source}
 

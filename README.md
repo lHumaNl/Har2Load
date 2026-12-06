@@ -62,7 +62,7 @@ extraction, complete verified VuGen projects,
 runnable bundle export/handoff/redaction,
 per-workspace native validation, and replay. Both JMeter and LoadRunner
 remain required for the first complete release. Alpha workspaces are not a stable
-interchange format. Version `0.20.0a2` writes workspace schema `2.1` with scenario
+interchange format. Version `0.20.0a3` writes workspace schema `2.1` with scenario
 schema `1.5` by default; declaring a [JMeter business layout](#declared-jmeter-business-layout)
 requires an explicit upgrade to scenario `1.6`. Existing `0.2.0a1` workspaces/scenario `1.1` remain readable and support
 their previous edits; parameters require an explicit `upgrade_parameters` change.
@@ -280,6 +280,25 @@ bytes. Text with unsupported charset is not re-encoded by guesswork. HAR
 `encoding: "base64"` is distinct from HTTP compression; uncertain already-coded
 binary payloads are not opportunistically decompressed.
 
+**Incomplete browser captures:** keep the HAR unchanged. For an explicitly
+qualified viewing copy, use `--capture-review` on both invocations:
+
+```sh
+har2load export saz final-http1.har --capture-review --check
+har2load export saz final-http1.har --capture-review --output review.saz
+```
+
+The default remains strict. In capture review, usable embedded response bytes
+take precedence over unreliable transfer-size metadata; raw cookie fields are
+not rebuilt from cookie arrays. A response with a known status but missing body
+retains its status and is marked unavailable. A failed request with no recorded
+HTTP response stays in order as a request-only session, without a fabricated
+HTTP status line. Check both `missing_response_body_count` and
+`missing_response_count`. The archive's `har2load-review.json` records those
+two sets of indices separately and lists per-entry qualifications in
+`issues_by_entry` (zero-based). Step comments remain unchanged. Review is not
+replay, repair, or validation that the business action completed.
+
 Fiddler Classic compatibility: the exporter recognizes the empty MIME/text
 placeholder on a demonstrably bodyless GET and an explicitly zero-byte response.
 When both the response header and HAR MIME metadata contain the same pair of
@@ -300,7 +319,8 @@ colours and raw HAR remain unchanged. `har2load-review.json` records their zero-
 
 Limits: HAR up to 64 MiB; before parsing, at most 500,000 JSON string/structural
 tokens and 128 nesting levels; 1–10,000 sessions, at most 128 MiB of expanded archive
-members. Individual embedded bodies are limited to 16 MiB. HTTP fields are
+members. Individual embedded bodies are limited to 16 MiB, or 32 MiB for
+response bodies in `--capture-review`. HTTP fields are
 bounded ASCII: at most 1,000 per message, 64 KiB per name/value and 1 MiB total.
 Non-ASCII human-readable response text can be represented as UTF-8 bytes; the
 ASCII restriction is for the HTTP field block, not the body. `--check` renders
@@ -871,7 +891,7 @@ uniqueness across the whole recording.
 
 ### Compose independent JMeter use cases
 
-Use the `0.20.0a2` CLI with 2–16 **trusted local output directories** from `generate --output`,
+Use the `0.20.0a3` CLI with 2–16 **trusted local output directories** from `generate --output`,
 each containing a generated JMeter plan, its report and completion manifest. For a common
 plan, generate these source bundles specifically with `--host-layout defaults` or `literal`;
 the composer does not combine independently editable Target/Base panels. For example,
@@ -896,7 +916,7 @@ The composer qualifies input keys internally; identical exported names such as
 UC, regenerate it, and compose into a new directory. Do not move the module calls
 into one shared thread and expect the same isolation.
 
-Accepted producers are `0.11.0a1` through `0.20.0a1` (alpha-1 releases) and `0.20.0a2`; supported profiles are
+Accepted producers are `0.11.0a1` through `0.20.0a1` (alpha-1 releases), `0.20.0a2` and `0.20.0a3`; supported profiles are
 `static_literals_v1` version 1 and `scalar_runtime_v1` version 5 without extensions.
 The CLI verifies source manifests and file digests. Matching hashes detect changes
 relative to a manifest; they do **not** authenticate its author or make an unknown
@@ -1858,7 +1878,7 @@ include the development wheels only if needed. In the disconnected environment:
 ```sh
 python -m venv .venv
 # Activate the environment, then:
-python -m pip install --no-index --find-links wheelhouse har2load==0.20.0a2
+python -m pip install --no-index --find-links wheelhouse har2load==0.20.0a3
 # Optional development installation:
 python -m pip install --no-index --find-links wheelhouse -r requirements-dev.txt
 python -m pip install --no-index --no-build-isolation --no-deps -e .

@@ -23,7 +23,7 @@ language. Do not require the user to run `import` before invoking this skill.
   [review.md](references/review.md); do not import, apply, generate outputs or edit files.
 - Read [intake.md](references/intake.md) before interpreting multiple recordings.
 - Read [cli.md](references/cli.md) before invoking the tool; it defines discovery,
-  commands, continuation and recovery for 0.20.0a2, including how to check HTTP/1 compatibility
+  commands, continuation and recovery for 0.20.0a3, including how to check HTTP/1 compatibility
   before import and how to organize the generated JMeter variables.
 - Read [model.md](references/model.md) before authoring a changeset.
 - **Load-test handoff:** unless the engineer opts out, include a private Fiddler

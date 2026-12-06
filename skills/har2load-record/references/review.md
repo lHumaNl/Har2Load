@@ -122,6 +122,11 @@
    directly. For explicitly approved params-only URL-encoded POST reconstruction,
    add `--reconstruct-forms` to both invocations when supported; identify the
    affected sessions by Custom and the archive report, not by changing step labels.
+   For an incomplete HTTP/1.x browser capture, if a qualified viewing copy is
+   wanted and the CLI offers `--capture-review`, use it on both invocations.
+   Preserve the HAR; do not strip cookies, rewrite sizes, or drop large sessions.
+   Report missing responses separately from missing bodies and check the indexed
+   qualifications in `har2load-review.json` before handoff.
    If only an older CLI is available, offer manual local HAR import.
    Verify order, comments on at least two steps, retained uploads and background
    traffic. For the coloured review use the six Classic colour marks in order:

@@ -32,7 +32,7 @@ _POLICY = "independent_debug_thread_groups_v1"
 _LITERAL_ONLY_PRODUCERS = ("0.11.0a1", "0.12.0a1", "0.13.0a1")
 _LEGACY_LABEL_PRODUCERS = (*_LITERAL_ONLY_PRODUCERS, "0.14.0a1", "0.15.0a1")
 _PRE_ARGUMENT_PRODUCER = "0.16.0a1"  # Published legacy labels or local endpoint_v1, both raw.
-_BUSINESS_PRODUCERS = ("0.18.0a1", "0.19.0a1", "0.20.0a1", "0.20.0a2")
+_BUSINESS_PRODUCERS = ("0.18.0a1", "0.19.0a1", "0.20.0a1", "0.20.0a2", "0.20.0a3")
 _ARGUMENT_PRODUCERS = ("0.17.0a1", *_BUSINESS_PRODUCERS)
 _BUSINESS_POLICY = "business_layout_policy"
 

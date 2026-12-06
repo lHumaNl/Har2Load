@@ -21,7 +21,9 @@ from har2load.media import mime_signature
 
 type _Obj = dict[str, JSONValue]
 type _Pairs = list[tuple[str, str]]
+type _Issues = list[str] | None
 _BODY_LIMIT = 16 * 1024 * 1024
+_REVIEW_BODY_LIMIT = 32 * 1024 * 1024
 _HEAD_LIMIT = 1024 * 1024
 _FIELD_LIMIT = 64 * 1024
 _ROW_LIMIT = 1000
@@ -40,6 +42,9 @@ _MARKER = "X-Har2Load-Body-Status"
 _FRAMING = {"content-length", "transfer-encoding", "content-encoding"}
 _TEXT_TYPES = {"application/json", "application/xml", "application/javascript",
                "application/x-www-form-urlencoded"}
+_FAILURE_FIELDS = {"httpVersion", "status", "statusText", "headers", "cookies", "content",
+                   "redirectURL", "bodySize", "headersSize", "_transferSize", "_failureText",
+                   "comment"}
 
 
 class _Block(Exception):
@@ -154,13 +159,38 @@ def _wire_cookies(pairs: _Pairs, field: str) -> Counter[tuple[str, str]]:
     return found
 
 
-def _check_cookie_header(obj: _Obj, pairs: _Pairs, field: str) -> None:
+def _review_cookie_bounds(cookies: list[JSONValue], pairs: _Pairs, field: str) -> None:
+    # A failed comparison may be reported, but row/field budgets are never optional.
+    count = sum(v.count(";") + 1 if field == "cookie" else 1
+                for n, v in pairs if n.lower() == field)
+    if count > _ROW_LIMIT:
+        _fail("COOKIE_HEADER", "Cookie pair count exceeds the verification limit.")
+    for row in cookies:
+        if not isinstance(row, dict):
+            _fail("COOKIE_HEADER", "Cookie metadata row cannot be verified.")
+        for key in ("name", "value"):
+            _matches(row.get(key), _VALUE, "COOKIE_HEADER", "Invalid cookie metadata string.")
+
+
+def _check_cookie_header(obj: _Obj, pairs: _Pairs, field: str, issues: _Issues) -> None:
     """Prove pair coverage only: cookie attributes are not evidence of wire pairs."""
     cookies = obj.get("cookies", [])
     if not isinstance(cookies, list) or len(cookies) > _ROW_LIMIT:
         _fail("COOKIE_HEADER", "Invalid or oversized cookie metadata list.")
     if not cookies:
         return
+    if issues is not None:
+        _review_cookie_bounds(cookies, pairs, field)
+    try:
+        _cover_cookies(cookies, pairs, field)
+    except _Block:
+        if issues is None:
+            raise
+        issues.append("request_cookie_mismatch" if field == "cookie"
+                      else "response_cookie_mismatch")
+
+
+def _cover_cookies(cookies: list[JSONValue], pairs: _Pairs, field: str) -> None:
     found = _wire_cookies(pairs, field)
     for row in cookies:
         if not isinstance(row, dict):
@@ -171,7 +201,7 @@ def _check_cookie_header(obj: _Obj, pairs: _Pairs, field: str) -> None:
         found[pair] -= 1
 
 
-def _headers(obj: _Obj, cookie_field: str) -> _Pairs:
+def _headers(obj: _Obj, cookie_field: str, issues: _Issues) -> _Pairs:
     rows = obj.get("headers")
     if not isinstance(rows, list) or len(rows) > _ROW_LIMIT:
         _fail("HEADER", "Header list is missing, invalid or too large.")
@@ -187,7 +217,7 @@ def _headers(obj: _Obj, cookie_field: str) -> _Pairs:
         if size > _HEAD_LIMIT:
             _fail("HEADER", "HTTP fields exceed the aggregate size limit.")
         pairs.append((name, value))
-    _check_cookie_header(obj, pairs, cookie_field)
+    _check_cookie_header(obj, pairs, cookie_field, issues)
     return pairs
 
 
@@ -244,8 +274,8 @@ def _mime(obj: _Obj, header: str | None) -> tuple[str, str | None]:
     return media, parameters.get("charset")
 
 
-def _text_bytes(text: str, media: str, charset: str | None) -> bytes:
-    if len(text) > _BODY_LIMIT:
+def _text_bytes(text: str, media: str, charset: str | None, limit: int) -> bytes:
+    if len(text) > limit:
         _fail("BODY_LIMIT", "Embedded body exceeds the byte limit.")
     textual = media.startswith("text/") or media.endswith(("+json", "+xml")) or media in _TEXT_TYPES
     if (text and charset is None and not textual) or charset not in (None, "ascii", "utf-8"):
@@ -254,19 +284,19 @@ def _text_bytes(text: str, media: str, charset: str | None) -> bytes:
         body = text.encode(charset or "utf-8")
     except UnicodeEncodeError:
         _fail("TEXT_ENCODING", "Body text cannot be encoded with the indicated charset.")
-    if len(body) > _BODY_LIMIT:
+    if len(body) > limit:
         _fail("BODY_LIMIT", "Embedded body exceeds the byte limit.")
     return body
 
 
-def _base64(text: str) -> bytes:
-    if len(text) > 4 * ((_BODY_LIMIT + 2) // 3):
+def _base64(text: str, limit: int) -> bytes:
+    if len(text) > 4 * ((limit + 2) // 3):
         _fail("BODY_LIMIT", "Embedded body exceeds the byte limit.")
     try:
         data = base64.b64decode(text, validate=True)
     except (ValueError, binascii.Error):
         _fail("BASE64", "Invalid embedded base64 body.")
-    if len(data) > _BODY_LIMIT:
+    if len(data) > limit:
         _fail("BODY_LIMIT", "Embedded body exceeds the byte limit.")
     if base64.b64encode(data).decode("ascii") != text:
         _fail("BASE64", "Noncanonical embedded base64 body.")
@@ -331,7 +361,7 @@ def reconstruct_form(entry: _Obj, index: int) -> _Obj:
 
 def _payload(
     text: str, obj: _Obj, frame: _Frame, pairs: _Pairs, *, request: bool = False,
-    armored: bool = False,
+    armored: bool = False, review: bool = False,
 ) -> bytes:
     if (not request and frame.mime and obj.get("mimeType") == frame.mime
             and frame.mime.count(",") == 1 and ";" not in frame.mime):
@@ -345,7 +375,8 @@ def _payload(
         media, charset = _mime(obj, frame.mime)
     if request and "params" in obj:
         _check_params(obj["params"], text, media, charset)
-    body = _base64(text) if armored else _text_bytes(text, media, charset)
+    limit = _REVIEW_BODY_LIMIT if review else _BODY_LIMIT
+    body = _base64(text, limit) if armored else _text_bytes(text, media, charset, limit)
     captured_mime = obj.get("mimeType")
     if body and frame.mime is None and isinstance(captured_mime, str):
         pairs.append(("Content-Type", captured_mime))
@@ -387,12 +418,12 @@ def _request_body(req: _Obj, method: str, frame: _Frame, pairs: _Pairs) -> bytes
     return body
 
 
-def _request(req: _Obj) -> tuple[bytes, str, bool]:
+def _request(req: _Obj, issues: _Issues = None) -> tuple[bytes, str, bool]:
     version = _version(req)
     method = _matches(req.get("method"), _TOKEN, "METHOD", "Invalid HTTP method token.")
     if method == "CONNECT":
         _fail("METHOD", "Tunnel requests do not support an absolute HTTP target.")
-    pairs = _headers(req, "cookie")
+    pairs = _headers(req, "cookie", issues)
     url, secure = _target(req, pairs)
     frame = _frame(pairs, version)
     # Fiddler exports this exact placeholder even on unframed, bodyless GETs.
@@ -443,11 +474,12 @@ def _verify_representation(
 
 def _embedded(
     content: _Obj, frame: _Frame, pairs: _Pairs, size: int, wire_size: int, armored: bool,
+    *, review: bool = False,
 ) -> bytes:
     text = content.get("text")
     if not isinstance(text, str):
         _fail("RESPONSE_BODY", "Response content text is invalid.")
-    body = _payload(text, content, frame, pairs, armored=armored)
+    body = _payload(text, content, frame, pairs, armored=armored, review=review)
     _verify_representation(body, frame, size, wire_size, armored)
     return body
 
@@ -459,21 +491,95 @@ def _no_payload(content: _Obj, size: int, transferred: int) -> tuple[bytes, bool
     return b"", False
 
 
-def _response_body(res: _Obj, frame: _Frame, pairs: _Pairs, bodyless: bool) -> tuple[bytes, bool]:
+def _review_transfer(res: _Obj, issues: list[str]) -> int:
+    count = res.get("bodySize", -1)
+    if type(count) is not int:
+        _fail("SIZE", "Response bodySize is not an integer.")
+    if count < -1:
+        issues.append("response_body_size_ignored")
+    return max(count, -1)
+
+
+def _review_content(content: _Obj, frame: _Frame, empty: bool, issues: list[str]) -> _Obj:
+    if content.get("mimeType") != "x-unknown":
+        return content
+    if not empty or frame.mime is not None:
+        _fail("TEXT_ENCODING", "Unknown MIME placeholder is not an empty, untyped payload.")
+    issues.append("empty_unknown_mime")
+    return {k: v for k, v in content.items() if k != "mimeType"}
+
+
+def _review_missing(size: int, frame: _Frame, transferred: int) -> bool:
+    # A chunked transfer count can include framing for a genuinely empty body.
+    hint = -1 if frame.chunked else transferred
+    return max(size, frame.length, hint) > 0 or (size < 0 and frame.length != 0)
+
+
+def _review_body(content: _Obj, frame: _Frame, pairs: _Pairs, size: int, transferred: int,
+                 bodyless: bool, armored: bool, issues: list[str]) -> tuple[bytes, bool]:
+    absent = "text" not in content
+    missing = not bodyless and absent and _review_missing(size, frame, transferred)
+    empty = content.get("text") == "" or (absent and not missing)
+    if not missing:
+        content = _review_content(content, frame, empty, issues)
+    if bodyless:
+        if transferred > 0:
+            issues.append("response_body_size_ignored")
+        return _no_payload(content, size, -1)
+    if frame.length >= 0 and transferred >= 0 and frame.length != transferred:
+        issues.append("response_body_size_ignored")
+    if absent:
+        if missing:
+            # Nothing to decode or type. Preserve the actual HTTP fields;
+            # HAR MIME hints need not be interpreted on a marked body gap.
+            issues.append("response_body_unavailable")
+        elif armored:
+            issues.append("empty_encoded_body_without_text")
+        return b"", missing
+    return _review_embedded(content, frame, pairs, size, transferred, armored, issues), False
+
+
+def _review_embedded(content: _Obj, frame: _Frame, pairs: _Pairs, size: int, transferred: int,
+                     armored: bool, issues: list[str]) -> bytes:
+    if _strict_empty(content, frame, size, 0):
+        body = b""
+        if transferred != 0:
+            issues.append("response_body_size_ignored")
+    else:
+        # This profile treats bodySize as advisory: it cannot also use it to
+        # prove that a base64 blob under Content-Encoding was decoded.
+        body = _embedded(content, frame, pairs, size, -1, armored, review=True)
+    if (not frame.chunked and frame.coding == "identity" and transferred >= 0
+            and len(body) != transferred) or (transferred == 0 and body):
+        issues.append("response_body_size_ignored")
+    if len(body) > _BODY_LIMIT:
+        issues.append("extended_response_body_limit")
+    return body
+
+
+def _strict_empty(content: _Obj, frame: _Frame, size: int, transferred: int) -> bool:
+    return (content.get("mimeType") == "" and content.get("text") == ""
+            and size == transferred == 0 and frame.mime is None
+            and not frame.chunked and frame.length in (-1, 0) and frame.coding == "identity")
+
+
+def _response_body(res: _Obj, frame: _Frame, pairs: _Pairs, bodyless: bool,
+                   issues: _Issues) -> tuple[bytes, bool]:
     raw = res.get("content")
     content = {} if raw is None else _object(raw)
-    size, transferred = _size(content, "size"), _size(res, "bodySize")
+    size = _size(content, "size")
+    transferred = _size(res, "bodySize") if issues is None else _review_transfer(res, issues)
     armored = _encoding(content)
     if frame.coding not in ("identity", "gzip", "deflate", "br"):
         _fail("RESPONSE_CODING", "Unsupported response content coding.")
+    if issues is not None:
+        return _review_body(content, frame, pairs, size, transferred, bodyless, armored, issues)
     if bodyless:
         return _no_payload(content, size, transferred)
     wire_size = -1 if frame.chunked else transferred
     if frame.length >= 0:
         _check_size(frame.length, wire_size)
-    if (content.get("mimeType") == "" and content.get("text") == ""
-            and size == transferred == 0 and frame.mime is None
-            and not frame.chunked and frame.length in (-1, 0) and frame.coding == "identity"):
+    if _strict_empty(content, frame, size, transferred):
         # _encoding already validated plain/base64; both decode "" to zero bytes.
         return b"", False
     if "text" in content:
@@ -490,17 +596,17 @@ def _response_fields(pairs: _Pairs, no_length: bool, metadata_only: bool, length
     return _normalized(pairs, -1 if no_length else length)
 
 
-def _response(res: _Obj, method: str) -> tuple[bytes, bool]:
+def _response(res: _Obj, method: str, issues: _Issues = None) -> tuple[bytes, bool]:
     version, status = _version(res), res.get("status")
     if type(status) is not int or not 100 <= status <= 599:
         _fail("STATUS", "Invalid HTTP response status code.")
     reason = _matches(res.get("statusText"), _VALUE, "STATUS", "Invalid HTTP reason phrase.")
-    pairs = _headers(res, "set-cookie")
+    pairs = _headers(res, "set-cookie", issues)
     frame = _frame(pairs, version)
     no_length = status < 200 or status == 204
     forbidden = no_length or status == 205
     metadata_only = not forbidden and (method == "HEAD" or status == 304)
-    body, missing = _response_body(res, frame, pairs, forbidden or metadata_only)
+    body, missing = _response_body(res, frame, pairs, forbidden or metadata_only, issues)
     if forbidden and frame.length > 0:
         _fail("FRAMING", "Status forbids the indicated response length.")
     if missing:
@@ -517,3 +623,36 @@ def encode_session(entry: dict[str, JSONValue], index: int) -> tuple[bytes, byte
     except _Block as exc:
         raise Har2LoadError(f"SAZ_{exc.code}", f"Entry #{index}: {exc.reason}", 3) from None
     return client, server, secure, missing
+
+
+def _no_response(res: _Obj, issues: list[str]) -> bool:
+    if type(res.get("status")) is not int or res["status"] != -1:
+        return False
+    _version(res)
+    reason = res.get("_failureText")
+    content = _object(res.get("content", {}))
+    if (not isinstance(reason, str) or len(reason) > _FIELD_LIMIT or not reason.strip()
+            or res.keys() - _FAILURE_FIELDS or res.get("headers") != [] or res.get("cookies") != []
+            or res.get("statusText") != "" or res.get("redirectURL", "") != ""
+            or _review_transfer(res, issues) > 0 or _size(res, "headersSize") > 0
+            or _size(res, "_transferSize") > 0 or _size(content, "size") > 0
+            or set(content) - {"size", "mimeType"} or content.get("mimeType", "") not in
+            ("", "x-unknown")):
+        _fail("STATUS", "Uncorroborated failure sentinel or conflicting response evidence.")
+    issues.append("response_unavailable")
+    return True
+
+
+def encode_review_session(
+    entry: _Obj, index: int,
+) -> tuple[bytes, bytes, bool, bool, tuple[str, ...]]:
+    """Encode an offline review row; an absent response is distinct from a missing body."""
+    issues: list[str] = []
+    try:
+        client, method, secure = _request(_object(entry.get("request")), issues)
+        res = _object(entry.get("response"))
+        server, missing = (b"", False) if _no_response(res, issues) else _response(
+            res, method, issues)
+    except _Block as exc:
+        raise Har2LoadError(f"SAZ_{exc.code}", f"Entry #{index}: {exc.reason}", 3) from None
+    return client, server, secure, missing, tuple(dict.fromkeys(issues))

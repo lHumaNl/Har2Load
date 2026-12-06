@@ -17,7 +17,7 @@ from har2load.importer import load_entries
 from har2load.precision import timing_number
 from har2load.presentation import envelope
 from har2load.private_output import publish_new
-from har2load.saz_http import encode_session, reconstruct_form
+from har2load.saz_http import encode_review_session, encode_session, reconstruct_form
 from har2load.workspace import MAX_CAPTURE_BYTES, read_limited
 
 PALETTE = ("Red", "Blue", "Gold", "Green", "Orange", "Purple")
@@ -117,9 +117,16 @@ def _label(entry: dict[str, JSONValue], i: int) -> str:
 
 
 def _meta(entry: dict[str, JSONValue], i: int, https: bool, label: str, colour: str,
-          missing: bool, reconstructed: bool) -> bytes:
+          missing: bool, reconstructed: bool, issues: tuple[str, ...]) -> bytes:
     session = ET.Element("Session", SID=str(i+1), BitFlags="441" if https else "440")
-    ET.SubElement(session, "SessionTimers", _timers(entry, i))
+    timers = _timers(entry, i)
+    if "response_unavailable" in issues:
+        # Keep the timestamp fields parseable without turning HAR's elapsed
+        # failure duration into a fictional first/last HTTP response byte.
+        for field in ("ServerBeginResponse", "GotResponseHeaders", "ServerDoneResponse",
+                      "ClientBeginResponse", "ClientDoneResponse"):
+            timers[field] = "0001-01-01T00:00:00.0000000"  # .NET DateTime.MinValue
+    ET.SubElement(session, "SessionTimers", timers)
     ET.SubElement(session, "PipeInfo")
     flags = ET.SubElement(session, "SessionFlags")
     response = entry.get("response")
@@ -135,17 +142,24 @@ def _meta(entry: dict[str, JSONValue], i: int, https: bool, label: str, colour: 
             ET.SubElement(flags, "SessionFlag", N=key, V=value)
     if missing:
         ET.SubElement(flags, "SessionFlag", N="har2load.body-status", V="unavailable")
-    if reconstructed:
-        ET.SubElement(flags, "SessionFlag", N="ui-customcolumn",
-                      V="Request body reconstructed from HAR form fields")
+    notes = ["Request body reconstructed from HAR form fields"] if reconstructed else []
+    if issues:
+        ET.SubElement(flags, "SessionFlag", N="har2load.review-issues", V=", ".join(issues))
+    if "response_unavailable" in issues:
+        ET.SubElement(flags, "SessionFlag", N="har2load.response-status", V="unavailable")
+        notes.append("No HTTP response recorded")
+    elif missing and issues:
+        notes.append("Response body unavailable")
+    if notes:
+        ET.SubElement(flags, "SessionFlag", N="ui-customcolumn", V="; ".join(notes))
     size = response.get("_transferSize")
     if type(size) is int and 0 <= size <= 2**63 - 1:
         ET.SubElement(flags, "SessionFlag", N="x-transfer-size", V=str(size))
     return cast(bytes, ET.tostring(session, encoding="utf-8", xml_declaration=True))
 
 
-def export_saz(source: Path, output: Path | None, *, reconstruct_forms: bool = False
-               ) -> dict[str, JSONValue]:
+def export_saz(source: Path, output: Path | None, *, reconstruct_forms: bool = False,
+               capture_review: bool = False) -> dict[str, JSONValue]:
     raw = read_limited(source, MAX_CAPTURE_BYTES, private=True)
     capture_hash = hashlib.sha256(raw).hexdigest()
     _check_json_budget(raw)
@@ -156,6 +170,8 @@ def export_saz(source: Path, output: Path | None, *, reconstruct_forms: bool = F
     colours: dict[str, str] = {}
     missing: list[int] = []
     rebuilt: list[int] = []
+    no_response: list[int] = []
+    issues_by_entry: list[dict[str, object]] = []
     buf = io.BytesIO()
     total = 0
     with zipfile.ZipFile(buf, "w") as archive:
@@ -178,22 +194,36 @@ def export_saz(source: Path, output: Path | None, *, reconstruct_forms: bool = F
             if label and label not in colours:
                 colours[label] = PALETTE[len(colours) % len(PALETTE)]
             view = reconstruct_form(entry, i) if reconstruct_forms else entry
-            req, res, https, unavailable = encode_session(view, i)
+            issues: tuple[str, ...] = ()
+            if capture_review:
+                req, res, https, unavailable, issues = encode_review_session(view, i)
+                if issues:
+                    issues_by_entry.append({"index": i, "codes": issues})
+                if "response_unavailable" in issues:
+                    no_response.append(i)
+            else:
+                req, res, https, unavailable = encode_session(view, i)
             if view is not entry:
                 rebuilt.append(i)
             if unavailable:
                 missing.append(i)
             meta = _meta(entry, i, https, label, colours.get(label, ""), unavailable,
-                         view is not entry)
+                          view is not entry, issues)
             prefix = f"raw/{i+1:0{width}d}_"
             for suffix, data in (("c.txt", req), ("s.txt", res), ("m.xml", meta)):
                 write(prefix + suffix, data)
             # Captured paths, labels and bodies never become HTML or member names.
-            items.append(f'<li><a href="{prefix}c.txt">Request</a> / '
-                         f'<a href="{prefix}s.txt">Response</a></li>')
-        review = {"schema_version": "1.0", "capture_sha256": capture_hash,
-                  "representation": "decoded_review_v1", "entry_count": len(entries),
-                  "missing_response_body_indices": missing}
+            response_link = ("No HTTP response recorded" if "response_unavailable" in issues
+                             else f'<a href="{prefix}s.txt">Response</a>')
+            items.append(f'<li><a href="{prefix}c.txt">Request</a> / {response_link}</li>')
+        review: dict[str, object] = {
+            "schema_version": "1.0", "capture_sha256": capture_hash,
+            "representation": "decoded_review_v1", "entry_count": len(entries),
+            "missing_response_body_indices": missing,
+        }
+        if capture_review:
+            review.update(schema_version="1.1", representation="capture_review_v1",
+                          missing_response_indices=no_response, issues_by_entry=issues_by_entry)
         if rebuilt:
             review["reconstructed_form_indices"] = rebuilt
         write("har2load-review.json", json.dumps(review, separators=(",", ":")).encode())
@@ -212,6 +242,16 @@ def export_saz(source: Path, output: Path | None, *, reconstruct_forms: bool = F
         warnings += (Diagnostic("SAZ_FORM_RECONSTRUCTED", "warning",
                                 "POST form reconstructed from postData.params for viewing only. "
                                 "See Custom and indices in har2load-review.json."),)
+    extra: dict[str, JSONValue] = {}
+    if capture_review:
+        extra.update(representation="capture_review_v1",
+                     review_issue_entry_count=len(issues_by_entry),
+                     missing_response_count=len(no_response),
+                     first_missing_response_indices=[int(v) for v in no_response[:32]])
+        if issues_by_entry:
+            warnings += (Diagnostic("SAZ_CAPTURE_REVIEW", "warning",
+                                    "See har2load-review.json for qualified session indices "
+                                    "and capture review issue codes."),)
     return envelope("export.saz", {
         "capture_sha256": capture_hash, "output_sha256": hashlib.sha256(rendered).hexdigest(),
         "entry_count": len(entries), "step_count": len(colours),
@@ -219,4 +259,5 @@ def export_saz(source: Path, output: Path | None, *, reconstruct_forms: bool = F
         "missing_response_body_count": len(missing),
         "first_missing_response_body_indices": [int(v) for v in missing[:32]],
         "write_performed": output is not None, "redaction": "off", "contains_sensitive_data": True,
+        **extra,
     }, scenario_revision=None, diagnostics=warnings)
