@@ -62,7 +62,7 @@ extraction, complete verified VuGen projects,
 runnable bundle export/handoff/redaction,
 per-workspace native validation, and replay. Both JMeter and LoadRunner
 remain required for the first complete release. Alpha workspaces are not a stable
-interchange format. Version `0.20.0a3` writes workspace schema `2.1` with scenario
+interchange format. Version `0.20.0a5` writes workspace schema `2.1` with scenario
 schema `1.5` by default; declaring a [JMeter business layout](#declared-jmeter-business-layout)
 requires an explicit upgrade to scenario `1.6`. Existing `0.2.0a1` workspaces/scenario `1.1` remain readable and support
 their previous edits; parameters require an explicit `upgrade_parameters` change.
@@ -722,7 +722,8 @@ new label. `/` denotes the root; labels longer
 than 256 characters end with `~` and 12 hex digits derived from the full label.
 Literal path segments may still be sensitive; labels and JTLs are not redacted.
 Multiple requests can intentionally share a metric label. In source maps use
-`locator.request_exchange_id` (the HTTP sampler's `TestPlan.comments`) to
+`locator.request_exchange_id` (the HTTP sampler's `Har2Load.exchange_id` property
+in ordinary plans, its comment in historical layouts) to
 disambiguate their `component_path`; for additional reset locations, pair paths
 with `additional_request_exchange_ids` in order. Existing bundles are not rewritten.
 
@@ -749,8 +750,27 @@ empty values; unsupported syntax, unsafe literals, other bodies or encodings
 stay raw. Each request's private source-map row gives `argument_representation`,
 including raw fallback reasons. If a table would exhaust the JMX document's
 node budget, that request stays raw (`raw_node_limit`); no field is dropped.
-Scalar-runtime requests still use the existing
-request builder (`runtime_assembled`), not editable static rows.
+In ordinary generation this also works in scenarios with runtime variables.
+For example, a GET `/items?page=1` with a binding on `page` has Path `/items`
+and a Parameters row `page` = `${pageNumber}`. A POST keeps its URL query in
+Path; its form fields appear in Parameters or its text/JSON in Body Data.
+Editable dynamic rows use JMeter's native form encoding (`*` literal, `~` as `%7E`);
+use `raw` when the declared runtime percent-encoding is required. Typed JSON,
+escaped path segments and safe header values can refer to `H2L_field_…`
+variables formed when the source variable changes. A JSON reference represents a
+**complete JSON value**: do not add another pair of quotes. Do not use the
+`H2L_field_` prefix for your own variable or input names. Literal-only models
+still fold immutable values; `${…}` refers to **runtime** bindings. If the
+worst-case substitutions cannot fit the 1 MiB runtime field budget, generation
+blocks rather than silently truncating the request or installing an assembler.
+
+The ordinary root is `Test Plan`. Generated IDs are kept out of GUI comments,
+including fragment, transaction, simple and module controllers. A plan-scoped **HTTP Cache
+Manager** clears the cache each iteration (`useExpires` off); the cache can
+still affect repeated requests **within** an iteration. No `Prepare request`
+script overwrites the editable fields. Lifecycle, extraction and explicitly
+authored scripts may still appear on the requests where they are needed.
+Existing output files are not changed; regenerate to a new directory.
 
 **Redirects:** `har2load inspect --workspace WS --section redirects` looks for
 later requests matching an HTTP 301/302/303/307/308 target (`Location` and/or
@@ -761,8 +781,8 @@ Both native redirect options remain disabled. `/start → background → /finish
 therefore remains three separate recorded requests in that order.
 
 **JMeter User Defined Variables.** Ordinary generation writes separate enabled
-UDV elements at Test Plan scope: `UDV — Target` for service endpoints and
-`UDV — Base` for `encoding` and the recorded `userAgent`. Distinct literal
+UDV elements at Test Plan scope: `UDV Target` for service endpoints and
+`UDV Base` for `encoding` and the recorded `userAgent`. Distinct literal
 User-Agent values have distinct variables; a missing header stays missing.
 No environment is selected or switched. To use a different stand later, copy
 the Target element in JMeter, edit its values and disable the original.
@@ -891,7 +911,7 @@ uniqueness across the whole recording.
 
 ### Compose independent JMeter use cases
 
-Use the `0.20.0a3` CLI with 2–16 **trusted local output directories** from `generate --output`,
+Use the `0.20.0a5` CLI with 2–16 **trusted local output directories** from `generate --output`,
 each containing a generated JMeter plan, its report and completion manifest. For a common
 plan, generate these source bundles specifically with `--host-layout defaults` or `literal`;
 the composer does not combine independently editable Target/Base panels. For example,
@@ -916,7 +936,7 @@ The composer qualifies input keys internally; identical exported names such as
 UC, regenerate it, and compose into a new directory. Do not move the module calls
 into one shared thread and expect the same isolation.
 
-Accepted producers are `0.11.0a1` through `0.20.0a1` (alpha-1 releases), `0.20.0a2` and `0.20.0a3`; supported profiles are
+Accepted producers are `0.11.0a1` through `0.20.0a1` (alpha-1 releases), `0.20.0a2`, `0.20.0a3`, `0.20.0a4` and `0.20.0a5`; supported profiles are
 `static_literals_v1` version 1 and `scalar_runtime_v1` version 5 without extensions.
 The CLI verifies source manifests and file digests. Matching hashes detect changes
 relative to a manifest; they do **not** authenticate its author or make an unknown
@@ -1186,12 +1206,13 @@ the new policy. Rejection at one header binding does not erase a valid shared sc
 ### Native construction and verification boundary
 
 JMeter uses fixed inline cached JSR223 processors and a per-thread state object;
-configuration is encoded data, not interpolated Groovy source. Request fields are
-installed programmatically so captured/live `${...}` is not deliberately evaluated
-as JMeter functions. JSON parsing uses the Jackson Core already bundled with the
+configuration is encoded data, not interpolated Groovy source. In ordinary plans
+HTTP fields are native sampler properties. Unsupported captured expression syntax
+is rejected, not promoted to JMeter functions. JSON parsing uses the Jackson Core already bundled with the
 intended JMeter 5.5 distribution, not an automatically downloaded dependency.
 The debug layout, enabled Debug Sampler and View Results Tree remain intact.
-If a whole request field cannot be assembled, the JMeter sampler uses an invalid-URL
+Only in historical layouts (`--host-layout`), if a whole request field cannot be
+assembled, the JMeter sampler uses an invalid-URL
 failed-sample sentinel rather than sending a partial/stale request or falling back
 to localhost. This is an explicit safety failure, not an automatically disabled sampler.
 
@@ -1878,7 +1899,7 @@ include the development wheels only if needed. In the disconnected environment:
 ```sh
 python -m venv .venv
 # Activate the environment, then:
-python -m pip install --no-index --find-links wheelhouse har2load==0.20.0a3
+python -m pip install --no-index --find-links wheelhouse har2load==0.20.0a5
 # Optional development installation:
 python -m pip install --no-index --find-links wheelhouse -r requirements-dev.txt
 python -m pip install --no-index --no-build-isolation --no-deps -e .

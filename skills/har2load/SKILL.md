@@ -23,7 +23,7 @@ language. Do not require the user to run `import` before invoking this skill.
   [review.md](references/review.md); do not import, apply, generate outputs or edit files.
 - Read [intake.md](references/intake.md) before interpreting multiple recordings.
 - Read [cli.md](references/cli.md) before invoking the tool; it defines discovery,
-  commands, continuation and recovery for 0.20.0a3, including how to check HTTP/1 compatibility
+  commands, continuation and recovery for 0.20.0a5, including how to check HTTP/1 compatibility
   before import and how to organize the generated JMeter variables.
 - Read [model.md](references/model.md) before authoring a changeset.
 - **Load-test handoff:** unless the engineer opts out, include a private Fiddler
@@ -169,9 +169,12 @@ In newly generated JMeter artifacts with `endpoint_v1`, verify display labels
 such as `POST rooms/_roomId_/bookings`: no host, query or live substitution.
 Use exchange IDs rather than assuming a metric label uniquely identifies a sampler.
 Only opt into `--sampler-label-query` when exposing query values in metrics is
-appropriate. Inspect the static Parameters tab separately: use `--jmeter-arguments
+appropriate. Inspect Path, Parameters and Body Data separately: use `--jmeter-arguments
 editable` for ordinary forms when normalization is acceptable, `raw` when exact
 encoded spelling matters. Do not mix a POST URL query with form-body arguments.
+In ordinary generation verify visible `${name}` bindings (typed/escaped values
+may use `${H2L_field_…}`), and verify that no request-assembly processor rewrites
+the engineer's edits. A lifecycle or extraction processor is not an assembler.
 Use `inspect --section redirects` for later-hop evidence. A redirect is a
 relationship, not a scheduling rule: keep intervening retained traffic in HAR
 order. Never enable automatic follow or invent a missing hop to fill a gap.

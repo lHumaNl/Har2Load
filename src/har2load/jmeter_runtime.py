@@ -1,8 +1,4 @@
-"""Offline scalar-runtime configuration and fixed inline Groovy, never a runner.
-
-Failed JSON bindings emit markers; successful scalars retain their types. Native parity is
-unverified. Jackson Core 2.13.3 is bundled in JMeter 5.5.
-"""
+"""Offline scalar-runtime configuration and fixed inline Groovy, never a runner."""
 
 import base64
 import json
@@ -43,6 +39,8 @@ SOURCES = [
     "https://raw.githubusercontent.com/FasterXML/jackson-core/jackson-core-2.13.3/src/main/java/com/fasterxml/jackson/core/JsonParser.java",
     "https://raw.githubusercontent.com/apache/groovy/GROOVY_3_0_11/subprojects/groovy-json/src/main/java/groovy/json/JsonSlurper.java",
 ] + response.SOURCES
+ASSEMBLY_LIMITATION = (
+    "Whole-field assembly failure emits an invalid-URL failed sample without sending HTTP.")
 LIMITATIONS = [
     "Runtime behavior/native loading/wire parity have not been verified.",
     "Native inputs are private literal-encoded UDV strings snapshotted once per thread.",
@@ -53,7 +51,7 @@ LIMITATIONS = [
     "Unsuccessful native HTTP samples fail extraction, including HTTP error responses.",
     "Failed JSON bindings emit ERROR_<name> strings, including numeric/boolean/null declarations.",
     "Correlation/binding/initialization errors log markers without changing native sample status.",
-    "Whole-field assembly failure emits an invalid-URL failed sample without sending HTTP.",
+    ASSEMBLY_LIMITATION,
     "BigDecimal preserves numeric value, not spelling or the sign of zero; scale is bounded.",
     "Debug Sampler and View Results Tree expose private live values; redaction is off.",
 ] + response.LIMITATIONS
@@ -208,11 +206,13 @@ def _variable_actions(plan: RuntimePlan) -> Iterator[tuple[str, str, str, str]]:
         yield "reset", identifier, cast(str, variable["reset"]), exchange
 
 
-def _actions(plan: RuntimePlan) -> Iterator[tuple[str, str, str, str]]:
+def _actions(plan: RuntimePlan, bindings: bool) -> Iterator[tuple[str, str, str, str]]:
     yield from _variable_actions(plan)
     for extractor in plan.extractors:
         yield ("extractor", cast(str, extractor["id"]), "after_response",
                cast(str, extractor["exchange_id"]))
+    if not bindings:
+        return
     for request in plan.requests:
         for template in templates(request):
             for part in template.parts:
@@ -221,9 +221,9 @@ def _actions(plan: RuntimePlan) -> Iterator[tuple[str, str, str, str]]:
 
 
 def source_maps(plan: RuntimePlan, locations: dict[tuple[str, str], list[str]],
-                artifact: str) -> list[dict[str, JSONValue]]:
+                artifact: str, *, bindings: bool = True) -> list[dict[str, JSONValue]]:
     rows: list[dict[str, JSONValue]] = []
-    for kind, identifier, event, exchange in _actions(plan):
+    for kind, identifier, event, exchange in _actions(plan, bindings):
         key = ("iteration_start", "") if event in {"session_start", "iteration_start"} else (
             event, exchange)
         if key not in locations:
@@ -272,9 +272,7 @@ DEFAULT_ASSEMBLY = r'''def assemble = {
     sampler.setPath(url)
 }'''
 
-# Programmatic StringProperty assignments bypass pre-run function compilation.
-# Runtime declarations use base64 JSON; initial input strings use literal-encoded UDV.
-SCRIPT = r'''import groovy.json.JsonSlurper
+IMPORTS = r'''import groovy.json.JsonSlurper
 import groovy.json.JsonOutput
 import com.fasterxml.jackson.core.JsonFactory
 import com.fasterxml.jackson.core.JsonParser
@@ -283,10 +281,12 @@ import java.nio.ByteBuffer
 import java.nio.CharBuffer
 import java.nio.charset.StandardCharsets
 import java.nio.charset.CodingErrorAction
-import org.apache.jmeter.config.Arguments
+'''
+_SAMPLER_IMPORTS = r'''import org.apache.jmeter.config.Arguments
 import org.apache.jmeter.protocol.http.control.Header
 import org.apache.jmeter.protocol.http.control.HeaderManager
-
+'''
+STATE = r'''
 def reader = new JsonSlurper().setCheckDates(false)
 def cfg = reader.parseText(new String(Base64.getDecoder().decode(Parameters), 'UTF-8'))
 // Correlation consumes the native result but never overrides its success status.
@@ -324,7 +324,8 @@ if (state == null) {
              initialInputs: initialSnapshot(), random: new Random()]
     vars.putObject(cfg.state_key, state)
 }
-def mark = { v ->
+'''.replace('__HAR2LOAD_INPUT_SNAPSHOT__', sources.SNAPSHOT_SCRIPT)
+_STORE = r'''def mark = { v ->
     def marker = 'ERROR_' + v.name
     state.values[v.id] = [ok: false, value: marker]
     vars.put(v.name, marker)
@@ -334,7 +335,8 @@ def save = { v, value ->
     state.values[v.id] = [ok: true, value: valid]
     vars.put(v.name, scalarText(valid))
 }
-def readValue
+'''
+PRODUCERS = r'''def readValue
 def readContainer = { parser, int depth, boolean object ->
     if (depth >= cfg.depth_limit) fail()
     def result = object ? [:] : []
@@ -423,7 +425,9 @@ def event = { String name ->
         (it.initialize.exchange_id == null || it.initialize.exchange_id == cfg.request?.id)
     }.each { initialize(it) }
 }
-def encodeSlot = { slot ->
+'''.replace('__HAR2LOAD_SOURCES__', sources.RUNTIME_SCRIPT).replace(
+    '__HAR2LOAD_RESPONSE__', response.RUNTIME_SCRIPT)
+_REQUEST_SCRIPT = r'''def encodeSlot = { slot ->
     def entry = state.values[slot.variable_id]
     def declaration = cfg.variables.find { it.id == slot.variable_id }
     if (entry == null) { mark(declaration); entry = state.values[slot.variable_id] }
@@ -471,11 +475,9 @@ if (cfg.event == 'iteration_start') {
     extensionRun()
 }
 return null
-'''.lstrip().replace('__HAR2LOAD_EXTENSIONS__', extensions.RUNTIME_SCRIPT).replace(
-    '__HAR2LOAD_INPUT_SNAPSHOT__', sources.SNAPSHOT_SCRIPT).replace(
-    '__HAR2LOAD_SOURCES__', sources.RUNTIME_SCRIPT).replace(
-    '__HAR2LOAD_RESPONSE__', response.RUNTIME_SCRIPT).replace('__HAR2LOAD_ASSEMBLY__',
-                                                              DEFAULT_ASSEMBLY)
+'''.replace('__HAR2LOAD_EXTENSIONS__', extensions.RUNTIME_SCRIPT).replace(
+    '__HAR2LOAD_ASSEMBLY__', DEFAULT_ASSEMBLY)
+SCRIPT = IMPORTS + _SAMPLER_IMPORTS + STATE + _STORE + PRODUCERS + _REQUEST_SCRIPT
 
 # Separate before-request script only. Full URL assignment keeps JMeter from parsing
 # GET/DELETE query arguments. Never resolve the destination or evaluate captured text.

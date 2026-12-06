@@ -28,7 +28,7 @@ def _assignments(groups: dict[str, list[str]], names: set[str]) -> dict[str, str
 
 
 def _panel(branch: ET.Element, label: str, values: dict[str, str]) -> None:
-    panel, _ = jmeter._component(branch, "Arguments", "ArgumentsPanel", "UDV — " + label)
+    panel, _ = jmeter._component(branch, "Arguments", "ArgumentsPanel", "UDV " + label)
     collection = ET.SubElement(panel, "collectionProp", name="Arguments.arguments")
     for name, value in values.items():
         entry = ET.SubElement(collection, "elementProp", name=name, elementType="Argument")

@@ -3,7 +3,7 @@
 Contents: [Discovery](#locate-the-executable) · [Recipes](#exact-command-recipes) ·
 [Responses](#read-responses-accurately) · [Recovery](#writes-failures-and-resuming)
 
-Baseline: Har2Load **0.20.0a3**, new workspace schema 2.1, default scenario schema 1.5;
+Baseline: Har2Load **0.20.0a5**, new workspace schema 2.1, default scenario schema 1.5;
 `upgrade_jmeter_layout` explicitly enables 1.6.
 Existing 0.11.0a1/0.12.0a1 workspaces need no migration. The 0.11.0a1 CLI
 cannot compose; 0.12.0a1 can compose but has no `--shared-steps FILE`.
@@ -125,9 +125,13 @@ can generate. `generate --host-layout defaults` requires native HTTP Request Def
 inside headers/query/body, cookie domains, or credentials implicitly.
 
 In this version normal generation (no layout flag) creates enabled, plan-scoped
-`UDV — Target` and `UDV — Base` elements, not a switcher. Target contains the
+`UDV Target` and `UDV Base` elements, not a switcher. Target contains the
 captured service settings; Base contains encoding and each distinct captured
 literal User-Agent (`userAgent`, `userAgent2`, …). No header is invented.
+Check the `Test Plan` root and the plan-scoped HTTP Cache Manager (`clearEachIteration`
+enabled). In ordinary plans edit the native request fields, not a Groovy
+request builder: GET parameters in Parameters, POST query in Path, body in
+Body Data or form rows. Guarded raw fallback and literal-only folding still apply.
 Optional `--udv-config FILE` organizes generated variables, not their values:
 `{"schema_version":"1.0","aliases":{"https://example.test:8443":"visor"},"groups":{"Browser":["userAgent"]}}`.
 Only name variables that exist in the plan; unassigned variables stay in their

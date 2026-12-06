@@ -20,7 +20,7 @@ def test_default_budget_accounts_for_udv_panels_before_expanding_queries(tmp_pat
     tree = ET.parse(bundle / "jmeter/scenario.jmx")
     assert len(list(tree.iter())) <= 128_000
     assert [n.get("testname") for n in tree.findall("./hashTree/hashTree/Arguments")] == [
-        "UDV — Target", "UDV — Base"]
+        "UDV Target", "UDV Base"]
     report = json.loads((bundle / "report.json").read_bytes())
     assert {row["argument_representation"] for row in report["source_map"]
             if row["kind"] == "request"} == {"editable", "raw_node_limit"}

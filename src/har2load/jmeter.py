@@ -12,11 +12,10 @@ from dataclasses import replace
 from typing import cast
 from urllib.parse import urlsplit
 
-from har2load import jmeter_arguments, jmeter_labels
+from har2load import jmeter_arguments, jmeter_labels, jmeter_native_runtime
 from har2load import jmeter_business_runtime as placement
 from har2load import jmeter_cookies as cookies
 from har2load import jmeter_environment as environment
-from har2load import jmeter_environment_runtime as environment_runtime
 from har2load import jmeter_extensions as extensions
 from har2load import jmeter_hosts as hosts
 from har2load import jmeter_runtime as runtime
@@ -91,7 +90,12 @@ class JMeterGenerator:
         metadata = _metadata(plan.runtime, len(plan.initial_cookies))
         if self.environment_aliases is not None:
             metadata["environment_policy"] = environment.POLICY
-            cast(list[JSONValue], metadata["limitations"]).append(environment.LIMITATION)
+            metadata["sampler_field_policy"] = "native_editable_v1"
+            metadata["cache_policy"] = "clear_each_iteration_v1"
+            limits = cast(list[JSONValue], metadata["limitations"])
+            if plan.runtime:
+                limits.remove(runtime.ASSEMBLY_LIMITATION)
+            limits.append(environment.LIMITATION)
         if not self.legacy_sampler_labels:
             metadata["sampler_label_policy"] = (
                 "endpoint_query_v1" if self.include_query else "endpoint_v1")
@@ -109,19 +113,27 @@ class JMeterGenerator:
             _validate(plan)
             if plan.jmeter_layout is not None and self.legacy_sampler_labels:
                 raise _Rejected("JMETER_LAYOUT_INVALID")
-            model = (environment_runtime.relative_plan(plan.runtime)
-                     if plan.runtime and self.environment_aliases is not None else plan.runtime)
-            configs = runtime.prepare(model, MAX_GENERATED_BYTES) if model else {}
+            native = self.environment_aliases is not None
+            prepare = jmeter_native_runtime.pending_configs if native else runtime.prepare
+            configs = prepare(plan.runtime, MAX_GENERATED_BYTES) if plan.runtime else {}
             root, mappings = _document(plan, legacy_sampler_labels=self.legacy_sampler_labels,
                                        include_query=self.include_query,
+                                       native_fields=native,
                                        argument_mode=("raw" if self.environment_aliases is not None
                                                       else self.argument_mode))
             if plan.runtime is not None:
-                placement.attach_plan(root, plan, configs, mappings)
+                placement.attach_plan(root, plan, configs, mappings, native=native)
             if self.environment_aliases is not None:
-                environment.lower(root, plan, self.environment_aliases, self.udv_groups)
+                plain = environment.lower(root, plan, self.environment_aliases, self.udv_groups,
+                                          self.argument_mode, mappings)
+                if plan.runtime is not None:
+                    finalized = jmeter_native_runtime.prepare_native(
+                        plan.runtime, MAX_GENERATED_BYTES, plain_binding_ids=plain)
+                    _install_configs(root, configs, finalized)
                 if plan.runtime is None and self.argument_mode != "raw":
                     _editable_tables(root, plan, mappings, self.argument_mode, reserve=0)
+                if sum(1 for _ in root.iter()) > MAX_DOCUMENT_NODES:
+                    raise _Rejected("JMETER_OUTPUT_LIMIT")
             elif self.host_defaults:
                 hosts.lower(root[0][0], root[0][1], ((root[0][1], plan),))
             data = _serialize(root)
@@ -132,6 +144,22 @@ class JMeterGenerator:
                                     target=TARGET)
             return TargetBuild(TARGET, diagnostics=(*diagnostics, diagnostic), metadata=metadata)
         return TargetBuild(TARGET, {ARTIFACT: data}, tuple(mappings), diagnostics, metadata)
+
+
+def _install_configs(root: ET.Element, pending: dict[tuple[str, str], str],
+                     finalized: dict[tuple[str, str], str]) -> None:
+    """Resolve each generated lifecycle parameter token exactly once, before serialization."""
+    if pending.keys() != finalized.keys():
+        raise _Rejected("JMETER_RUNTIME_PLAN_INVALID")
+    values = {token: finalized[event] for event, token in pending.items()}
+    for node in root.iter():
+        if node.tag in {"JSR223Sampler", "JSR223PreProcessor", "JSR223PostProcessor"}:
+            prop = node.find("stringProp[@name='parameters']")
+            if prop is None or prop.text not in values:
+                raise _Rejected("JMETER_RUNTIME_PLAN_INVALID")
+            prop.text = values.pop(prop.text)
+    if values:
+        raise _Rejected("JMETER_RUNTIME_PLAN_INVALID")
 
 
 def _metadata(runtime_plan: RuntimePlan | None = None,
@@ -311,7 +339,7 @@ def _map(kind: str, entity_id: str, node: ET.Element, path: list[str]) -> dict[s
 
 
 def _document(plan: RequestPlan, *, legacy_sampler_labels: bool, include_query: bool,
-              argument_mode: str,
+              argument_mode: str, native_fields: bool = False,
               ) -> tuple[ET.Element, list[dict[str, JSONValue]]]:
     root = ET.Element("jmeterTestPlan", version="1.2", properties="5.0", jmeter="5.5")
     top = ET.SubElement(root, "hashTree")
@@ -328,7 +356,7 @@ def _document(plan: RequestPlan, *, legacy_sampler_labels: bool, include_query: 
     labels = {} if legacy_sampler_labels else _sampler_labels(plan, include_query)
     for ordinal, group in enumerate(plan.groups, 1):
         _group(children, debug_tree, group, ordinal, requests, mappings, plan.runtime is not None,
-               labels, include_query=include_query)
+               labels, include_query=include_query, native_fields=native_fields)
     _debug_sampler(debug_tree)
     listener, _ = _component(children, "ResultCollector", "ViewResultsFullVisualizer",
                              "View Results Tree")
@@ -385,7 +413,8 @@ def _debug_sampler(parent: ET.Element) -> None:
 
 def _group(parent: ET.Element, debug: ET.Element, group: NativeGroup, ordinal: int,
            requests: dict[str, NativeRequest], maps: list[dict[str, JSONValue]],
-           runtime_plan: bool, labels: dict[str, str], *, include_query: bool) -> None:
+           runtime_plan: bool, labels: dict[str, str], *, include_query: bool,
+           native_fields: bool) -> None:
     fragment_name = _name("TF", ordinal, group.name)
     fragment, children = _component(parent, "TestFragmentController", "TestFragmentControllerGui",
                                     fragment_name)
@@ -402,7 +431,7 @@ def _group(parent: ET.Element, debug: ET.Element, group: NativeGroup, ordinal: i
         label = labels[request_id] if labels else _name("HTTP", index, request_id)
         _literal(label)
         request = requests[request_id]
-        node = _sampler(samplers, request, label, runtime_plan)
+        node = _sampler(samplers, request, label, runtime_plan and not native_fields)
         if labels and not runtime_plan and request.label_path_bindings:
             _property(node, jmeter_labels.FOLDED_BINDINGS,
                       jmeter_labels.encode_bindings(request.label_path_bindings))

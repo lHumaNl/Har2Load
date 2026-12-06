@@ -6,6 +6,7 @@ from typing import cast
 
 from har2load import jmeter
 from har2load import jmeter_extensions as extensions
+from har2load import jmeter_native_runtime as native_runtime
 from har2load import jmeter_runtime as runtime
 from har2load.domain import JSONValue
 from har2load.extension_runtime import declarations
@@ -71,39 +72,18 @@ def _extension_setup(root: ET.Element, plan: RuntimePlan, configs: _Configs,
         jmeter.PLAN_NAME, extensions.SETUP_GROUP, extensions.SETUP_NAME]
 
 
-def _legacy_processors(branch: ET.Element, request_id: str, path: list[str], configs: _Configs,
-                       locations: _Names) -> None:
-    for event, kind in (("before_request", _PRE), ("after_response", _POST)):
-        node = _jsr223(branch, kind, "Runtime " + event, configs[event, request_id])
-        locations[event, request_id] = [*path, node.attrib["testname"]]
-
-
-def _legacy(root: ET.Element, plan: RuntimePlan, configs: _Configs, maps: list[_Row]) -> None:
-    branches = {node: tree for branch in root.iter("hashTree")
-                for node, tree in zip(branch[::2], branch[1::2], strict=True)}
-    debug = branches[next(root.iter("ThreadGroup"))]
+def _legacy_iteration(debug: ET.Element, configs: _Configs, script: str) -> list[str]:
     temporary = ET.Element("hashTree")
-    init = _jsr223(temporary, "JSR223Sampler", "Runtime iteration", configs[_ITERATION])
+    init = _jsr223(temporary, "JSR223Sampler", "Runtime iteration", configs[_ITERATION], script)
     debug[0:0] = list(temporary)
-    locations = {_ITERATION: [jmeter.PLAN_NAME, "DebugTG", init.attrib["testname"]]}
-    _extension_setup(root, plan, configs, locations)
-    requests = {row["entity_id"]: cast(_Row, row["locator"]) for row in maps
-                if row["kind"] == "request"}
-    for sampler in root.iter("HTTPSamplerProxy"):
-        identifier = sampler.findtext("stringProp[@name='TestPlan.comments']")
-        assert identifier is not None
-        path = cast(list[str], requests[identifier]["component_path"])
-        _legacy_processors(branches[sampler], identifier, path, configs, locations)
-    maps.extend(runtime.source_maps(plan, locations, jmeter.ARTIFACT))
-    maps.extend(extensions.source_maps(plan, locations, jmeter.ARTIFACT))
+    return [init.attrib["testname"]]
 
 
-def attach_plan(root: ET.Element, plan: RequestPlan, configs: _Configs, maps: list[_Row]) -> None:
+def attach_plan(root: ET.Element, plan: RequestPlan, configs: _Configs, maps: list[_Row], *,
+                native: bool = False) -> None:
     assert plan.runtime is not None
-    if plan.jmeter_layout is None:
-        _legacy(root, plan.runtime, configs, maps)
-    else:
-        attach(root, plan.runtime, configs, maps, variable_order=plan.jmeter_variable_order)
+    attach(root, plan.runtime, configs, maps, variable_order=plan.jmeter_variable_order,
+           business=plan.jmeter_layout is not None, native=native)
 
 
 def _placement(record: JSONValue) -> _Key:
@@ -146,18 +126,26 @@ def _check_name(branch: ET.Element, name: str) -> None:
         raise runtime.RuntimeRejected(_COLLISION)
 
 
-def _processor(branch: ET.Element, key: _Key, configs: _Configs, outputs: _Names) -> str:
+def _processor(branch: ET.Element, key: _Key, configs: _Configs, outputs: _Names | None,
+               script: str) -> str:
     kind, fallback = _EVENTS[key[0]]
+    if outputs is None:
+        return _jsr223(branch, kind, "Runtime " + key[0], configs[key], script).attrib["testname"]
+    if key[0] == "before_request" and script == native_runtime.SCRIPT:
+        fallback = "Runtime before_request"
     names = outputs.get(key, [])
     if len(names) != len(set(names)):
         raise runtime.RuntimeRejected(_COLLISION)
     label = f"{','.join(names)} <<< {_TYPE_NAMES[kind]}" if names else fallback
     _check_name(branch, label)
-    _jsr223(branch, kind, label, configs[key])
+    _jsr223(branch, kind, label, configs[key], script)
     return label
 
 
-def _iteration(debug: ET.Element, configs: _Configs, outputs: _Names) -> list[str]:
+def _iteration(debug: ET.Element, configs: _Configs, outputs: _Names | None,
+               script: str) -> list[str]:
+    if outputs is None:
+        return _legacy_iteration(debug, configs, script)
     _check_name(debug, _ACTION)
     temporary = ET.Element("hashTree")
     node, children = jmeter._component(temporary, "TestAction", "TestActionGui", _ACTION)
@@ -165,13 +153,13 @@ def _iteration(debug: ET.Element, configs: _Configs, outputs: _Names) -> list[st
     jmeter._property(node, "ActionProcessor.target", "0", "intProp")
     jmeter._property(node, "ActionProcessor.action", "1", "intProp")
     jmeter._property(node, "ActionProcessor.duration", "0")
-    name = _processor(children, _ITERATION, configs, outputs)
+    name = _processor(children, _ITERATION, configs, outputs, script)
     debug[0:0] = list(temporary)
     return [_ACTION, name]
 
 
 def _requests(branches: dict[ET.Element, ET.Element], maps: list[_Row], configs: _Configs,
-              outputs: _Names, locations: _Names) -> None:
+              outputs: _Names | None, locations: _Names, script: str) -> None:
     requests = {row["entity_id"]: cast(_Row, row["locator"]) for row in maps
                 if row["kind"] == "request"}
     for node, branch in branches.items():
@@ -183,25 +171,39 @@ def _requests(branches: dict[ET.Element, ET.Element], maps: list[_Row], configs:
         path = cast(list[str], requests.pop(identifier)["component_path"])
         for event in ("before_request", "after_response"):
             key = event, identifier
-            locations[key] = [*path, _processor(branch, key, configs, outputs)]
+            if key in configs:
+                locations[key] = [*path, _processor(branch, key, configs, outputs, script)]
     if requests:
         raise runtime.RuntimeRejected(_INVALID)
 
 
+def _append_maps(plan: RuntimePlan, locations: _Names, maps: list[_Row], *,
+                 business: bool, native: bool) -> None:
+    rows = (native_runtime.source_maps(plan, locations, jmeter.ARTIFACT, maps) if native else
+            runtime.source_maps(plan, locations, jmeter.ARTIFACT))
+    for row in rows:
+        locator = cast(_Row, row["locator"])
+        if business and locator["component_path"] == locations.get(_ITERATION):
+            locator["element_type"] = _PRE
+        maps.append(row)
+    maps.extend(extensions.source_maps(plan, locations, jmeter.ARTIFACT))
+
+
 def attach(root: ET.Element, plan: RuntimePlan, configs: _Configs, maps: list[_Row], *,
-           variable_order: tuple[str, ...] | None = None) -> None:
+           variable_order: tuple[str, ...] | None = None, business: bool = True,
+           native: bool = False) -> None:
     """Place iteration initialization before prerequisites, without changing its config."""
     branches = {node: tree for branch in root.iter("hashTree")
                 for node, tree in zip(branch[::2], branch[1::2], strict=True)}
     group = next(root.iter("ThreadGroup"))
-    outputs = _output_names(plan, variable_order=variable_order)
-    path = _iteration(branches[group], configs, outputs)
-    locations = {_ITERATION: [jmeter.PLAN_NAME, group.attrib["testname"], *path]}
+    outputs = _output_names(plan, variable_order=variable_order) if business else None
+    script = native_runtime.SCRIPT if native else runtime.SCRIPT
+    locations: _Names = {}
+    if _ITERATION in configs:
+        path = _iteration(branches[group], configs, outputs, script)
+        locations[_ITERATION] = [jmeter.PLAN_NAME, group.attrib["testname"], *path]
     _extension_setup(root, plan, configs, locations)
-    _requests(branches, maps, configs, outputs, locations)
-    for row in runtime.source_maps(plan, locations, jmeter.ARTIFACT):
-        locator = cast(_Row, row["locator"])
-        if locator["component_path"] == locations[_ITERATION]:
-            locator["element_type"] = _PRE
-        maps.append(row)
-    maps.extend(extensions.source_maps(plan, locations, jmeter.ARTIFACT))
+    _requests(branches, maps, configs, outputs, locations, script)
+    if locations.keys() != configs.keys():
+        raise runtime.RuntimeRejected(_INVALID)
+    _append_maps(plan, locations, maps, native=native, business=business)

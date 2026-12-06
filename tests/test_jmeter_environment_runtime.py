@@ -1,11 +1,11 @@
 """Verify runtime paths, headers, source ownership, and fail-closed boundaries in XML."""
 
+import xml.etree.ElementTree as ET
 from dataclasses import replace
 
 import pytest
 
-from har2load import jmeter_environment_runtime as environment
-from har2load import jmeter_runtime
+from har2load import jmeter
 from har2load.runtime_types import RuntimeSlot, RuntimeTemplate
 from tests.test_jmeter_business_runtime import _layout
 from tests.test_jmeter_environment import panels, rejection, tree, values
@@ -22,7 +22,7 @@ def test_authored_business_plan_keeps_opaque_source_and_bindings_with_environmen
     request, = original.requests
     origin = "https://example.invalid"
     headers = (*request.headers, ("X-Token", origin), ("uSeR-AgEnT", "${captured}"),
-               ("X-Literal", "${untrusted}"), ("User-Agent", "static"))
+               ("X-Literal", "recorded"), ("User-Agent", "static"))
     request = replace(request, headers=headers)
     template = RuntimeTemplate(("/never-transport",))
     base, = model.requests
@@ -35,32 +35,109 @@ def test_authored_business_plan_keeps_opaque_source_and_bindings_with_environmen
                         jmeter_captured_hosts={request.id: ("example.invalid",)},
                         jmeter_host_placement={request.id: ("hoST", 1)}))
     assert values(root) == ["application/json", "${mainHost}${mainPortSuffix}",
-                            "${protocol}://${mainHost}${mainPortSuffix}", "", "", "${userAgent}"]
-    assert panels(root)["UDV — Base"] == {"encoding": "UTF-8", "userAgent": "static"}
+                            "${protocol}://${mainHost}${mainPortSuffix}",
+                            "${H2L_field_header_token}", "recorded", "${userAgent}"]
+    assert panels(root)["UDV Base"] == {"encoding": "UTF-8", "userAgent": "static"}
     sampler, = root.iter("HTTPSamplerProxy")
-    assert prop(sampler, environment.ROWS) == "2:3,3:4"
-    assert prop(sampler, "HTTPSampler.path") == jmeter_runtime.FAILED_URL
-    initializer, preparer = root.iter("JSR223PreProcessor")
-    assert prop(initializer, "script") == jmeter_runtime.SCRIPT
-    assert prop(preparer, "script") == environment.SCRIPT
-    assert prop(next(root.iter("JSR223PostProcessor")), "script") == jmeter_runtime.SCRIPT
-    cfg = config(preparer)["request"]
-    assert cfg["headers"][2] == ["uSeR-AgEnT", {"parts": [
-        {"binding_id": "binding", "variable_id": "v1", "encoding": "header"}]}]
-    assert cfg["url"]["parts"] == ["/escaped%2F?q=", {"binding_id": "q",
-                                                      "variable_id": "v1", "encoding": "form"}]
-    assert cfg["body"]["parts"][1]["encoding"] == "json"
+    assert prop(sampler, "HTTPSampler.path") == "/escaped%2F?q=${H2L_field_form_token}"
+    body = sampler.findtext(".//stringProp[@name='Argument.value']")
+    assert body == '{"x":${H2L_field_json_token}}'
+    assert sampler.findtext("boolProp[@name='HTTPSampler.postBodyRaw']") == "true"
+    assert sampler.find("stringProp[@name='TestPlan.comments']") is None
+    _, producer = root.iter("JSR223PreProcessor")
+    assert config(producer)["request"] == {"id": request.id}
+    assert not list(root.iter("JSR223PostProcessor"))
     assert config(next(root.iter("JSR223Sampler")))["extensions"]["blocks"][0]["source"] == source
-    script = prop(preparer, "script")
-    assert "sampler.setProperty('HTTPSampler.path', path)" in script
-    assert "setHeaderManager" not in script and "sampler.setPath(url)" not in script
-    assert "${" not in script
+    for script in root.iterfind(".//stringProp[@name='script']"):
+        assert not any(s in (script.text or "") for s in ("sampler.set", "def assemble", "${"))
+
+
+def test_unbound_runtime_header_with_expression_is_not_exposed_to_jmeter() -> None:
+    original = plan()
+    model = original.runtime
+    assert model is not None
+    request, = original.requests
+    dynamic, = model.requests
+    field = ("X-Note", "${__time()}")
+    request = replace(request, headers=(*request.headers, field))
+    dynamic = replace(dynamic, headers=(*dynamic.headers, (field[0], RuntimeTemplate((field[1],)))))
+    rejection(replace(original, requests=(request,), runtime=replace(model, requests=(dynamic,))),
+              "JMETER_ENVIRONMENT_HEADER_UNSUPPORTED")
+
+
+@pytest.mark.parametrize("with_header", [False, True])
+def test_unrelated_binding_preserves_literal_windows_post(with_header: bool) -> None:
+    original = plan(external(key="INPUT"))
+    model = original.runtime
+    assert model is not None
+    raw = rb'{"path":"C:\\Temp\\file"}'
+    headers = (("Content-Type", "application/json"),)
+    if with_header:
+        headers += (("X-Path", r"\\server\share"),)
+    post = replace(original.requests[0], headers=headers, body=raw)
+    get = replace(post, id="r2", method="GET", url="https://example.invalid/list?q=x",
+                  headers=(), body=None)
+    base = replace(model.requests[0], body=RuntimeTemplate((raw.decode(),)),
+                   headers=tuple((k, RuntimeTemplate((v,))) for k, v in headers))
+    query = replace(base, id="r2", body=None, headers=(), url=RuntimeTemplate((
+        get.url[:-1], RuntimeSlot("b", "v1", "form"))))
+    group = replace(original.groups[0], exchange_ids=(post.id, get.id))
+    root = tree(replace(original, groups=(group,), requests=(post, get),
+                        runtime=replace(model, requests=(base, query))))
+    a, b = root.iter("HTTPSamplerProxy")
+    assert a.findtext(".//stringProp[@name='Argument.value']", "").encode() == raw
+    assert b.findtext(".//stringProp[@name='Argument.value']") == "${token}"
+    if with_header:
+        assert r"\\server\share" in values(root)
+
+
+@pytest.mark.parametrize("mode", ["auto", "editable", "raw"])
+def test_post_url_and_form_use_separate_native_variables(mode: str) -> None:
+    original = plan()
+    model = original.runtime
+    assert model is not None
+    req, = original.requests
+    url = "https://example.invalid/submit?trace=old"
+    content = "application/x-www-form-urlencoded"
+    req = replace(req, url=url, body=b"item=old&item=second", headers=(("Content-Type", content),))
+    relative = RuntimeTemplate((url.removesuffix("old"), RuntimeSlot("q", "v1", "form")))
+    body = RuntimeTemplate(("item=", RuntimeSlot("f", "v2", "form"), "&item=second"))
+    dynamic = replace(model.requests[0], url=relative, body=body,
+                      headers=(("Content-Type", RuntimeTemplate((content,))),))
+    other = {**model.variables[0], "id": "v2", "name": "itemId"}
+    model = replace(model, requests=(dynamic,), variables=(*model.variables, other))
+    builder = jmeter.JMeterGenerator(environment_aliases={}, argument_mode=mode)
+    result = builder.generate(replace(original, requests=(req,), runtime=model))
+    assert result.status == "generated", result.diagnostics
+    root = ET.fromstring(result.files[jmeter.ARTIFACT])
+    node, = root.iter("HTTPSamplerProxy")
+    assert prop(node, "HTTPSampler.path") == "/submit?trace=${H2L_field_form_token}"
+    rows = [(prop(row, "Argument.name"), prop(row, "Argument.value"))
+            for row in node.findall(".//elementProp[@elementType='HTTPArgument']")]
+    producer, = root.iter("JSR223Sampler")
+    url_var, body_var = config(producer)["variables"]
+    assert url_var["native_fields"] == {"form": "H2L_field_form_token"}
+    if mode == "raw":
+        assert body_var["native_fields"] == {"form": "H2L_field_form_itemId"}
+        assert rows == [("", "item=${H2L_field_form_itemId}&item=second")]
+    else:
+        assert "native_fields" not in body_var
+        assert rows == [("item", "${itemId}"), ("item", "second")]
+    assert not list(root.iter("JSR223PreProcessor")) and not list(root.iter("JSR223PostProcessor"))
 
 
 @pytest.mark.parametrize("name", ["mainHost", "mainPortSuffix", "encoding", "protocol"])
 def test_reserved_runtime_external_keys_and_export_names(name: str) -> None:
     for declaration in (external(None, key=name), {**external("x"), "name": name}):
         rejection(plan(declaration), "JMETER_ENVIRONMENT_NAME_COLLISION")
+
+
+def test_native_helpers_do_not_shadow_inputs_functions_or_generated_service_names() -> None:
+    collision = "JMETER_ENVIRONMENT_NAME_COLLISION"
+    rejection(plan(external("test", key="H2L_field_json_token")), collision)
+    rejection(plan({**external("test"), "name": "__time"}), "JMETER_NATIVE_NAME_RESERVED")
+    rejection(plan({**external("test"), "name": "tenantHost"}), collision,
+              {"https://example.invalid": "H2L_field_json_tenant"})
 
 
 def test_dynamic_authority_and_partial_header_block_without_partial_tree() -> None:

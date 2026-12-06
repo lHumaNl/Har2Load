@@ -7,7 +7,7 @@ from typing import cast
 
 import pytest
 
-from har2load import jmeter
+from har2load import jmeter, jmeter_presentation
 from har2load.domain import Har2LoadError, JSONValue
 from har2load.generation_types import RequestPlan
 from har2load.jmx_placement import ModelDependencyError, place
@@ -88,6 +88,40 @@ def _assert_routes(root: ET.Element) -> None:
     for module, name in zip(modules, ("TF_Login", _FRAGMENT), strict=True):
         assert [p.text for p in module.findall(_ROUTE)] == ["Test Plan", "Har2Load", name]
         assert [n.tag for n in top[::2] if n.get("testname") == name] == ["TestFragmentController"]
+
+
+def _presented() -> tuple[ET.Element, Row]:
+    data, scenario = _base(_plan(), 3)
+    root = ET.fromstring(data)
+    jmeter_presentation.finalize(root, [])
+    return root, scenario
+
+
+def test_presented_target_uses_hidden_ids_and_preserves_donor_comment() -> None:
+    base, scenario = _presented()
+    root = ET.fromstring(_run(ET.tostring(base), scenario, _donor()))
+    assert [n.findtext(_COMMENTS) for n in root.iter("HTTPSamplerProxy")] == [
+        None, None, None, "reference text <&\r\nä>"]
+    assert [p.text for p in root.iterfind(".//HTTPSamplerProxy/stringProp"
+                                          "[@name='Har2Load.exchange_id']")] == ["r2", "r3", "r4"]
+    for module, name in zip(root.iter("ModuleController"), ("TF_Login", _FRAGMENT), strict=True):
+        assert [p.text for p in module.findall(_ROUTE)] == ["Test Plan", "Test Plan", name]
+
+
+@pytest.mark.parametrize("bad", ["root", "module", "cache", "duplicate-marker"])
+def test_presentation_does_not_relax_placement_checks(bad: str) -> None:
+    root, scenario = _presented()
+    if bad == "root":
+        root[0][0].set("testname", "unexpected")
+    elif bad == "module":
+        next(root.iter("ModuleController")).findall(_ROUTE)[1].text = "Har2Load"
+    elif bad == "cache":
+        next(root.iter("CacheManager"))[0].text = "false"
+    else:
+        jmeter._property(next(root.iter("HTTPSamplerProxy")), "TestPlan.comments", "another")
+    with pytest.raises(Har2LoadError) as error:
+        _run(ET.tostring(root), scenario, _donor())
+    assert error.value.code == "JMX_PLACEMENT_BASE_INVALID"
 
 
 @pytest.mark.parametrize("mode,ids,before", [

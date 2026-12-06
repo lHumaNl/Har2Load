@@ -47,8 +47,8 @@ a new directory. Use that directory as `GEN_DIR` and pin its new manifest for
 shared steps. A flag on `compose jmeter` changes the composed output, not source
 eligibility. Never edit the original manifest or JMX to change its layout.
 
-With the `0.20.0a3` CLI accept only
-producers `0.11.0a1` through `0.20.0a1` (the named alpha-1 releases), `0.20.0a2` and `0.20.0a3`, and profile `static_literals_v1`
+With the `0.20.0a5` CLI accept only
+producers `0.11.0a1` through `0.20.0a1` (the named alpha-1 releases), `0.20.0a2`, `0.20.0a3`, `0.20.0a4` and `0.20.0a5`, and profile `static_literals_v1`
 version 1 or `scalar_runtime_v1` version 5 without extensions. The 0.11.0a1 CLI
 cannot compose; 0.12.0a1 supports plain composition only. Never pass arbitrary, modified, standalone, authored/extension
 or previously composed plans. Verification of manifests and digests checks integrity

@@ -59,9 +59,9 @@ def test_origin_ranking_tie_by_recording_order_defaults_and_editable_arguments()
     root = tree(plan(MAIN + "/a?q=c", SIDE + "/", CLEAR + "/", SIDE + "/2", MAIN + "/3"),
                 {SIDE: "visor"})
     assert args(root) == []
-    assert list(panels(root)) == ["UDV — Target", "UDV — Base"]
-    assert panels(root)["UDV — Base"] == {"encoding": "UTF-8"}
-    assert panels(root)["UDV — Target"] == {"mainProtocol": "https",
+    assert list(panels(root)) == ["UDV Target", "UDV Base"]
+    assert panels(root)["UDV Base"] == {"encoding": "UTF-8"}
+    assert panels(root)["UDV Target"] == {"mainProtocol": "https",
         "mainHost": "api.invalid", "mainPort": "443", "mainPortSuffix": "",
         "visorProtocol": "https", "visorHost": "api.invalid", "visorPort": "8443",
         "visorPortSuffix": ":8443", "service3Protocol": "http", "service3Host": "api.invalid",
@@ -116,7 +116,7 @@ def test_static_agents_follow_capture_order_even_if_sampler_order_differs() -> N
                 replace(second, headers=(("uSeR-AgEnT", ""), ("User-Agent", agent))))
     group = replace(model.groups[0], exchange_ids=(second.id, first.id))
     root = tree(replace(model, requests=requests, groups=(group,)))
-    assert panels(root)["UDV — Base"] == {"encoding": "UTF-8", "userAgent": agent, "userAgent2": ""}
+    assert panels(root)["UDV Base"] == {"encoding": "UTF-8", "userAgent": agent, "userAgent2": ""}
     assert values(root) == ["${userAgent2}", "${userAgent}", "${userAgent}", "folded"]
     assert [prop(row, "Header.name") for row in root.iter("elementProp")
             if row.get("elementType") == "Header"] == ["uSeR-AgEnT", "User-Agent",
@@ -128,9 +128,9 @@ def test_custom_groups_move_only_requested_generated_names_after_aliasing() -> N
     root = tree(model, {MAIN: "api"}, {"API Settings": ["apiPort", "apiPortSuffix"],
                                        "Base": ["apiHost"], "Target": ["userAgent"]})
     assert panels(root) == {
-        "UDV — Target": {"protocol": "https", "userAgent": "private"},
-        "UDV — Base": {"encoding": "UTF-8", "apiHost": "api.invalid"},
-        "UDV — API Settings": {"apiPort": "443", "apiPortSuffix": ""},
+        "UDV Target": {"protocol": "https", "userAgent": "private"},
+        "UDV Base": {"encoding": "UTF-8", "apiHost": "api.invalid"},
+        "UDV API Settings": {"apiPort": "443", "apiPortSuffix": ""},
     }
     assert not args(root)
 

@@ -135,7 +135,7 @@ def assert_coordinated_edit(tree):
     values = udvs(tree)
     primary, side, plain = service_keys(tree)
     first, second, third, fourth = [static_headers(b) for _, b in sampler_children(tree)]
-    base = tree.find("./hashTree/hashTree/Arguments[@testname='UDV — Base']")
+    base = tree.find("./hashTree/hashTree/Arguments[@testname='UDV Base']")
     assert base is not None
     assert {prop(r, "Argument.name"): prop(r, "Argument.value")
             for r in base.findall("collectionProp/elementProp")} == {
@@ -225,33 +225,24 @@ def test_runtime_bindings_and_authored_source_survive_switch(tmp_path, capsys, a
     side, _ = sampler_children(tree)[0]
     assert "visor" in variable(address(side)[1]).lower()
 
-    def before_request(plan):
-        _, branch = sampler_children(plan)[-1]
-        pre, = branch.findall("JSR223PreProcessor")
-        return config(pre)
-
-    baseline, current = before_request(literal), before_request(tree)
+    _, legacy_branch = sampler_children(literal)[-1]
+    pre, = legacy_branch.findall("JSR223PreProcessor")
+    baseline = config(pre)
     previous_headers = dict(baseline["request"]["headers"])
-    current_headers = dict(current["request"]["headers"])
-    assert current_headers["X-Bound"] == previous_headers["X-Bound"]
-    assert "use" in json.dumps(current_headers["X-Bound"])
+    assert "use" in json.dumps(previous_headers["X-Bound"])
     assert udvs(tree)["INPUT"] == BOUND
     assert [prop(r, "Argument.name") for r in tree.findall(
         ".//TestPlan/elementProp[@name='TestPlan.user_defined_variables']/collectionProp/elementProp"
     )] == ["INPUT"]
-    # The preparer must not restore captured literals over the switched Header Manager.
-    # Each pair links a before-request config row to its final HeaderManager position.
     sampler, branch = sampler_children(tree)[-1]
-    bound_rows = [tuple(map(int, pair.split(":"))) for pair in
-                  prop(sampler, "Har2Load.runtime_header_rows").split(",")]
-    manager = [node.text for node in branch.iterfind(".//stringProp[@name='Header.name']")]
-    assert [(current["request"]["headers"][i][0], manager[j]) for i, j in bound_rows] == [
-        ("X-Bound", "X-Bound")]
-    # A stale full captured URL in the runtime path could override the native sampler
-    # fields despite their correct XML. The unswitched query binding still belongs here.
-    path = current["request"]["url"]["parts"]
-    assert path[0] == "/fourth?q=" and path[1]["binding_id"] == "use_query"
+    assert static_headers(branch)["X-Bound"] == "${H2L_field_header_token}"
+    assert prop(sampler, "HTTPSampler.path") == "/fourth"
+    row, = sampler.findall(".//elementProp[@elementType='HTTPArgument']")
+    assert (prop(row, "Argument.name"), prop(row, "Argument.value")) == ("q", "${token}")
+    assert not list(tree.iter("JSR223PostProcessor"))
+    assert len(list(tree.iter("JSR223PreProcessor"))) == int(authored)
+    assert not any("sampler.set" in (e.text or "") for e in tree.iterfind(".//*[@name='script']"))
     if authored:
         blocks = [b for node in tree.iter("JSR223Sampler")
-                  for b in config(node).get("extensions", {}).get("blocks", [])]
+                  for b in (config(node).get("extensions") or {}).get("blocks", [])]
         assert any(b.get("source") == SOURCE for b in blocks)

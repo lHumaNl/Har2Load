@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import cast
 from xml.parsers.expat import ExpatError
 
-from har2load import jmeter, jmeter_composition, jmeter_layout
+from har2load import jmeter, jmeter_composition, jmeter_layout, jmeter_presentation
 from har2load.domain import Har2LoadError, JSONValue
 from har2load.generation_types import MAX_GENERATED_BYTES
 
@@ -25,7 +25,7 @@ _OPAQUE = "JMX_PLACEMENT_OPAQUE_TARGET"
 _TF = "TestFragmentController"
 _MODULE = "ModuleController"
 _HTTP = "HTTPSamplerProxy"
-_ID = "stringProp[@name='TestPlan.comments']"
+_MARKERS = {"TestPlan.comments", jmeter_presentation.EXCHANGE_PROPERTY}
 _PATH = "collectionProp[@name='ModuleController.node_path']"
 _SYNTHETIC_ROOT = "Test Plan"
 _NAME_LIMIT = 256
@@ -143,11 +143,18 @@ def _module_path(node: ET.Element) -> tuple[str | None, ...]:
 class _Target:
     top: ET.Element
     debug: ET.Element
+    plan_name: str
     offset: int  # In pairs; the optional iteration TestAction precedes all prerequisites.
     prerequisites: list[str]
 
 
-def _debug(top: ET.Element, layout: _Row) -> _Target:
+def _sampler_id(node: ET.Element) -> str:
+    markers = [prop for prop in node if prop.get("name") in _MARKERS]
+    _require(len(markers) == 1 and markers[0].tag == "stringProp" and bool(markers[0].text))
+    return cast(str, markers[0].text)
+
+
+def _debug(top: ET.Element, layout: _Row, plan_name: str) -> _Target:
     group, branch = _one(top, "ThreadGroup")
     _require(group.get("testname") == "DebugTG")
     nodes = branch[::2]
@@ -155,27 +162,38 @@ def _debug(top: ET.Element, layout: _Row) -> _Target:
     ids = cast(list[str], layout["prerequisites"])
     expected = [_HTTP] * len(ids) + [_MODULE, "DebugSampler"]
     _require([node.tag for node in nodes[offset:]] == expected)
-    _require([node.findtext(_ID) for node in nodes[offset:-2]] == ids)
+    _require([_sampler_id(node) for node in nodes[offset:-2]] == ids)
     name = f"TF_{layout['uc_id']}-{layout['name']}"
     fragment, _ = _one(top, _TF)
     _require(fragment.get("testname") == name and _module_path(nodes[-2]) == (
-        _SYNTHETIC_ROOT, jmeter.PLAN_NAME, name))
+        _SYNTHETIC_ROOT, plan_name, name))
     _require(sum(n.get("testname") == name for n in top[::2]) == 1)
-    return _Target(top, branch, offset, ids)
+    return _Target(top, branch, plan_name, offset, ids)
+
+
+def _plan_children(top: ET.Element) -> None:
+    expected = ["CookieManager", "ThreadGroup", _TF, "ResultCollector"]
+    caches = list(top.iter("CacheManager"))
+    if caches:
+        cache, children = _one(top, "CacheManager")
+        _require(caches == [cache] and not len(children)
+                 and jmeter_composition._same(cache, jmeter_presentation.cache_pair()[0]))
+        expected.insert(1, "CacheManager")
+    _require([node.tag for node, _ in _pairs(top)] == expected)
 
 
 def _target(root: ET.Element, scenario: _Row, variables: list[_Row]) -> _Target:
     _require(root.tag == "jmeterTestPlan" and len(root) == 1 and len(root[0]) == 2)
     plan, top = _one(root[0], "TestPlan")
-    _require(plan.get("testname") == jmeter.PLAN_NAME)
-    _require([n.tag for n, _ in _pairs(top)] == ["CookieManager", "ThreadGroup", _TF,
-                                                 "ResultCollector"])
+    name = plan.get("testname", "")
+    _require(name in {jmeter.PLAN_NAME, jmeter_presentation.PLAN_NAME})
+    _plan_children(top)
     _session(plan, top, variables)
     layout = _object(scenario.get("jmeter_layout"))
     _require(scenario.get("schema_version") == jmeter_layout.LAYOUT_SCHEMA)
-    ids = [node.findtext(_ID) or "" for node in root.iter(_HTTP)]
+    ids = [_sampler_id(node) for node in root.iter(_HTTP)]
     jmeter_layout.validate_layout(layout, ids)
-    return _debug(top, layout)
+    return _debug(top, layout, name)
 
 
 def _index(ids: list[str], mode: str, removed: list[str], before: str | None) -> int:
@@ -207,7 +225,7 @@ def _verified_root(pair: _Pair) -> str:
     # Donor dependency analysis owns property safety. Defend the placement/session
     # invariants here as well: no second execution context, route, UDV or jar.
     forbidden = {_TF, _MODULE, "ThreadGroup", "SetupThreadGroup", "PostThreadGroup",
-                 "TestPlan", "Arguments", "CookieManager", "ConfigTestElement"}
+                 "TestPlan", "Arguments", "CookieManager", "CacheManager", "ConfigTestElement"}
     _require(all(n.tag not in forbidden for n in tree.iter()))
     return node.get("testname", "")
 
@@ -218,7 +236,7 @@ def _insert(target: _Target, pair: _Pair, start: int, count: int) -> None:
     temporary = ET.Element("hashTree")
     module, _ = jmeter._component(temporary, _MODULE, "ModuleControllerGui", module_name)
     path = ET.SubElement(module, "collectionProp", name="ModuleController.node_path")
-    for i, label in enumerate((_SYNTHETIC_ROOT, jmeter.PLAN_NAME, name)):
+    for i, label in enumerate((_SYNTHETIC_ROOT, target.plan_name, name)):
         jmeter._property(path, str(i), label)
     pos = 2 * (target.offset + start)
     target.debug[pos:pos + 2 * count] = list(temporary)

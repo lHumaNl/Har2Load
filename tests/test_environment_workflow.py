@@ -24,7 +24,7 @@ def test_environment_cli_config_reaches_artifact_and_report(tmp_path, capsys):
     assert meta["udv_config_sha256"] == hashlib.sha256(aliases.read_bytes()).hexdigest()
     assert preview["data"]["files"] == result["data"]["files"]
     jmx = ET.parse(dest / "jmeter/scenario.jmx")
-    group = jmx.find(".//Arguments[@testname='UDV — Monitoring']")
+    group = jmx.find(".//Arguments[@testname='UDV Monitoring']")
     assert group is not None and group.find(".//elementProp[@name='visorHost']") is not None
     assert "a.invalid" not in json.dumps(preview)
     md = (dest / "report.md").read_text()
@@ -76,7 +76,7 @@ def test_group_only_config_and_builtin_group_noops(tmp_path, capsys):
     out = tmp_path / "grouped"
     invoke(capsys, "generate", "--workspace", ws, "--udv-config", config, "--output", out)
     tree = ET.parse(out / "jmeter/scenario.jmx")
-    group = tree.find("./hashTree/hashTree/Arguments[@testname='UDV — Text Settings']")
+    group = tree.find("./hashTree/hashTree/Arguments[@testname='UDV Text Settings']")
     assert group is not None and group.find(".//elementProp[@name='encoding']") is not None
 
 
@@ -102,7 +102,9 @@ def test_converted_capture_enters_a_new_workspace_before_generation(tmp_path, ca
     assert har.read_bytes() == original
 
 
-@pytest.mark.parametrize("old_version", ["0.19.0a1", "0.20.0a1", "0.20.0a2"])
+@pytest.mark.parametrize("old_version", [
+    "0.19.0a1", "0.20.0a1", "0.20.0a2", "0.20.0a3", "0.20.0a4",
+])
 def test_prior_audited_workspace_reads_without_migration(tmp_path, monkeypatch, old_version):
     with monkeypatch.context() as patch:
         patch.setattr("har2load.workspace.__version__", old_version)

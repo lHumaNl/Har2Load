@@ -2,12 +2,22 @@
 
 import re
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from typing import cast
 from urllib.parse import urlsplit
 
-from har2load import jmeter, jmeter_hosts, jmeter_udv_groups
-from har2load import jmeter_environment_runtime as runtime
+from har2load import (
+    jmeter,
+    jmeter_arguments,
+    jmeter_hosts,
+    jmeter_native_fields,
+    jmeter_presentation,
+    jmeter_runtime,
+    jmeter_udv_groups,
+)
+from har2load.domain import JSONValue
 from har2load.generation_types import MAX_GENERATED_BYTES, NativeRequest, RequestPlan
+from har2load.jmeter_environment_runtime import relative_path
 from har2load.jmeter_environment_services import (
     EnvironmentRejected,
     HeaderBudget,
@@ -58,11 +68,14 @@ def _request_origin(request: NativeRequest, dynamic: RuntimeRequest | None) -> O
     parts = urlsplit(request.url)
     origin = Origin.parse(parts.scheme, parts.netloc)
     if dynamic:
-        scheme, authority = jmeter_hosts._fixed(dynamic.url)
+        try:
+            scheme, authority = jmeter_hosts._fixed(dynamic.url)
+        except jmeter_hosts.HostLayoutRejected:
+            raise EnvironmentRejected("JMETER_ENVIRONMENT_AUTHORITY_UNSUPPORTED") from None
         netloc = authority.original + (":" + authority.port if authority.port else "")
         if Origin.parse(scheme, netloc) != origin:
             raise EnvironmentRejected(_INVALID)
-    if request.method == "DELETE" and request.body:
+    if request.method == "DELETE" and (request.body or dynamic and dynamic.body is not None):
         # JMeter getUrl() also appends arguments to a relative DELETE path.
         raise EnvironmentRejected("JMETER_ENVIRONMENT_DELETE_BODY_UNSUPPORTED")
     return origin
@@ -91,23 +104,6 @@ def _bound(dynamic: RuntimeRequest, index: int, name: str, value: str) -> bool:
     raise EnvironmentRejected(_HEADER)
 
 
-@dataclass(frozen=True)
-class _Headers:
-    values: tuple[tuple[str, str], ...]
-    runtime_rows: tuple[int, ...]
-
-    def insert_host(self, name: str, position: int, value: str) -> "_Headers":
-        if (name.lower() != "host" or type(position) is not int
-                or not 0 <= position <= len(self.values)):
-            raise EnvironmentRejected(_INVALID)
-        return _Headers((*self.values[:position], (name, value), *self.values[position:]),
-                        self.runtime_rows)
-
-    def row_map(self, host_index: int) -> str:
-        # Configuration rows exclude Host; native HeaderManager indices include it.
-        return ",".join(f"{i}:{i + int(0 <= host_index <= i)}" for i in self.runtime_rows)
-
-
 @dataclass
 class _HeaderSettings:
     known: dict[Origin, Service]
@@ -130,33 +126,35 @@ class _HeaderSettings:
 
 
 def _headers(request: NativeRequest, dynamic: RuntimeRequest | None,
-             settings: _HeaderSettings) -> _Headers:
+             settings: _HeaderSettings, names: dict[str, str]) -> tuple[tuple[str, str], ...]:
     if dynamic and len(dynamic.headers) != len(request.headers):
         raise EnvironmentRejected(_INVALID)
     values: list[tuple[str, str]] = []
-    rows = []
     for i, (name, value) in enumerate(request.headers):
-        bound = dynamic and _bound(dynamic, i, name, value)
+        if dynamic and _bound(dynamic, i, name, value):
+            slot = cast(RuntimeSlot, dynamic.headers[i][1].parts[0])
+            values.append((name, ref(jmeter_native_fields.variable(names[slot.variable_id],
+                                                                   "header"))))
+            continue
         folded = i in request.bound_header_positions
         if folded and not dynamic and name.lower() == "user-agent" and "\\" in value:
             raise EnvironmentRejected(_HEADER)
-        updated = value if bound or folded else settings.value(name, value)
+        updated = value if folded else settings.value(name, value)
         if updated != value and ("${" in value or _JMETER_ESCAPE.search(value)):
             raise EnvironmentRejected(_HEADER)
-        if dynamic and (bound or (updated == value and ("${" in value or "\\" in value))):
-            rows.append(i)  # Keep opaque text and binding values out of the expression compiler.
-            updated = ""
+        if dynamic and updated == value and "${" in value:
+            raise EnvironmentRejected(_HEADER)
         values.append((name, updated))
-    return _Headers(tuple(values), tuple(rows))
+    return tuple(values)
 
 
-def _header_tree(branch: ET.Element, rows: _Headers) -> None:
+def _header_tree(branch: ET.Element, rows: tuple[tuple[str, str], ...]) -> None:
     for i, node in enumerate(branch[::2]):
         if node.tag == "HeaderManager":
             del branch[2 * i:2 * i + 2]
             break
-    if rows.values:
-        jmeter._headers(branch, rows.values)
+    if rows:
+        jmeter._headers(branch, rows)
 
 
 @dataclass(frozen=True)
@@ -164,7 +162,9 @@ class _Layout:
     known: dict[Origin, Service]
     origins: dict[str, Origin]
     dynamic: dict[str, RuntimeRequest]
-    headers: dict[str, _Headers]
+    headers: dict[str, tuple[tuple[str, str], ...]]
+    requests: dict[str, NativeRequest]
+    names: dict[str, str]
     captured_hosts: dict[str, tuple[str, ...]]
     placements: dict[str, tuple[str, int]]
 
@@ -173,17 +173,14 @@ class _Layout:
         assert identifier is not None
         origin = self.origins[identifier]
         _address(node, self.known[origin], inherit=origin == next(iter(self.known)))
-        dynamic = self.dynamic.get(identifier)
         rows = self.headers[identifier]
-        host_index = -1
         if identifier in self.captured_hosts:
             host = _host(self.captured_hosts[identifier], self.known[origin])
-            name, host_index = self.placements.get(identifier, ("Host", len(rows.values)))
-            rows = rows.insert_host(name, host_index, host)
+            name, index = self.placements.get(identifier, ("Host", len(rows)))
+            if name.lower() != "host" or type(index) is not int or not 0 <= index <= len(rows):
+                raise EnvironmentRejected(_INVALID)
+            rows = (*rows[:index], (name, host), *rows[index:])
         _header_tree(branch, rows)
-        if dynamic:
-            _set(node, runtime.ROWS, rows.row_map(host_index))
-            runtime.attach(branch)
 
 
 def _validate_header_layout(plan: RequestPlan, origins: dict[str, Origin]) -> None:
@@ -202,21 +199,56 @@ def _layout(root: ET.Element, plan: RequestPlan, aliases: dict[str, str],
     _validate_header_layout(plan, origins)
     reserved = set(jmeter_hosts._names(plan.runtime)) if plan.runtime else set()
     reserved.update(plan.jmeter_reserved_names)
+    names = {cast(str, v["id"]): cast(str, v["name"]) for v in plan.runtime.variables
+             } if plan.runtime else {}
+    if any(n.startswith("H2L_field_") for n in reserved):
+        raise EnvironmentRejected("JMETER_ENVIRONMENT_NAME_COLLISION")
+    if any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", n) or n.startswith("__")
+           for n in names.values()):
+        raise EnvironmentRejected("JMETER_NATIVE_NAME_RESERVED")
+    reserved.update(jmeter_native_fields.variable(names[p.variable_id], p.encoding)
+                    for r in dynamic.values() for template in jmeter_runtime.templates(r)
+                    for p in template.parts if isinstance(p, RuntimeSlot) and p.encoding != "text")
     known = services(origins.values(), aliases, reserved)
     settings = _HeaderSettings(known, reserved)
     # Assign userAgent ordinals in capture order, before visiting authored sampler geometry.
-    headers = {r.id: _headers(r, dynamic.get(r.id), settings) for r in plan.requests}
+    headers = {r.id: _headers(r, dynamic.get(r.id), settings, names) for r in plan.requests}
     _settings(root, known, settings.agents, groups)
-    return _Layout(known, origins, dynamic, headers, plan.jmeter_captured_hosts,
+    return _Layout(known, origins, dynamic, headers, {r.id: r for r in plan.requests},
+                   names, plan.jmeter_captured_hosts,
                    plan.jmeter_host_placement)
 
 
 def lower(root: ET.Element, plan: RequestPlan, aliases: dict[str, str],
-          groups: dict[str, list[str]] | None = None) -> None:
+          groups: dict[str, list[str]] | None, mode: str,
+          mappings: list[dict[str, JSONValue]]) -> frozenset[str]:
     layout = _layout(root, plan, aliases, groups)
     for branch in root.iter("hashTree"):
         for sampler, tree in zip(branch[::2], branch[1::2], strict=True):
             if sampler.tag == "HTTPSamplerProxy":
                 layout.apply(sampler, tree)
-    if sum(1 for _ in root.iter()) > jmeter.MAX_DOCUMENT_NODES:
-        raise EnvironmentRejected("JMETER_OUTPUT_LIMIT")
+    jmeter_presentation.finalize(root, mappings)
+    plain_bindings: set[str] = set()
+    if layout.dynamic:
+        bounds = jmeter_native_fields.FieldBounds(plan.runtime)
+        # Count the actual raw rows, headers, processors, cache and panels first.
+        available = jmeter.MAX_DOCUMENT_NODES - sum(1 for _ in root.iter())
+        budget = jmeter_arguments.NodeBudget(available)
+        maps = {row["entity_id"]: row for row in mappings if row["kind"] == "request"}
+        key = f"stringProp[@name='{jmeter_presentation.EXCHANGE_PROPERTY}']"
+        for node in root.iter("HTTPSamplerProxy"):
+            identifier = node.findtext(key, "")
+            dynamic = layout.dynamic[identifier]
+            relative = replace(dynamic, url=relative_path(dynamic.url))
+            request = layout.requests[identifier]
+            representation = jmeter_native_fields.render(
+                node, request, relative, layout.names, mode, budget=budget, bounds=bounds)
+            maps[identifier]["argument_representation"] = representation
+            if representation == "editable":
+                # GET rows consume query slots. POST rows consume only body slots:
+                # its separate URL query still requires percent-encoded exports.
+                table = relative.url if request.method == "GET" else relative.body
+                assert table is not None
+                plain_bindings.update(p.binding_id for p in table.parts
+                                      if isinstance(p, RuntimeSlot) and p.encoding == "form")
+    return frozenset(plain_bindings)
