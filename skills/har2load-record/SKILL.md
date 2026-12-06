@@ -87,12 +87,14 @@ to describe secrets or paste response bodies as proof.
 
 Use the [no-config capture recipe](references/capture.md) with one stock MCP and
 your own fresh isolated `about:blank` context. From the same trusted local project
-working directory, run `bootstrap-path`. Pass the exact installed path it prints
-as `filename` to `browser_run_code_unsafe` to obtain the host's `ctx_…`.
-Prefer using the installed `mcp-bootstrap.js` in place: the CLI already gives
-you its path, so there is normally no reason to copy it or paste its contents.
-If MCP denies access to that path, report the blocker before navigating rather
-than using a copy to bypass the denial.
+working directory, run `bootstrap-path`. Prefer passing the installed
+`mcp-bootstrap.js` directly as `filename` to `browser_run_code_unsafe`.
+If the installation is outside the MCP file roots, use a project-local copy
+only with explicit project-owner approval and where local policy permits it.
+Keep it in a trusted tools directory outside the recording output and verify
+its SHA-256 against the installed file before use (see the capture recipe).
+If neither path is permitted and verified, stop before navigation.
+Bootstrap returns the host's `ctx_…`; it does not start recording.
 Start with `--output-dir`
 pointing to a new local recording directory. Pass the trusted CLI's unchanged
 `mcp_action.code` directly to that context and `ack` its exact string receipt.
