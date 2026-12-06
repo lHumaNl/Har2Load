@@ -216,19 +216,26 @@ directory before cleanup. Annotation is not a workspace import preflight: import
 also has separate model and metadata limits.
 
 To **record a new browser UC**, use the separate [har2load-record skill](skills/har2load-record/SKILL.md).
-The default is one stock Playwright MCP, your own fresh isolated `about:blank`
+Use one stock Playwright MCP, your own fresh isolated `about:blank`
 context and the skill's local Node CLI (not part of the Python wheel). No MCP
-configuration changes or registry environment variable are needed. Follow the
-[capture recipe](skills/har2load-record/references/capture.md) from one trusted,
-private working directory. Before navigation, run the file from `bootstrap-path`
-in MCP, then execute and acknowledge the start action returned by the CLI.
+configuration changes are needed. Follow the
+[capture recipe](skills/har2load-record/references/capture.md) from one trusted
+local project directory. The recorder needs write access, not an owner-only
+directory or private ACL. Before navigation, run the installed file from
+`bootstrap-path` in MCP by filename. Start with `--output-dir NEW_DIRECTORY`
+for a fresh recording folder. Pass the trusted CLI's returned `mcp_action.code`
+directly to MCP and acknowledge the exact receipt. No action scripts are loaded from
+the results. Choose access appropriate for the traffic; HAR files are unredacted.
 Mark subsequent steps before their UI actions: execute and acknowledge each
-issued step file so boundaries use the same clock as the live request observer.
-After verifying the business
-result and draining finite responses, execute the stop action **before** closing
-the context. Acknowledge its receipt immediately to pin `raw.har`, close only
-your own tab/context, then `finish` to audit and annotate offline. An existing
-`--init-page` installation has a [separate compatibility workflow](skills/har2load-record/references/capture.md#compatibility-mode-existing-init-page-hook).
+issued step action; check for `recording` and the intended step after start and
+each step change. After verifying the business result and draining finite
+responses, execute the stop action **before** closing the context. Acknowledge
+its receipt immediately to pin `raw.har`, require `closed`, close only your own
+tab/context, then `finish` to verify the pin, audit bodies and annotate offline.
+
+**Upgrading:** Finish any active hook recordings with their original installed
+version before upgrading. Existing user files are untouched; there is no
+migration or implicit fallback.
 
 On finish, review the private full HAR, its digest-pinned display map and the
 annotated copy where available. A step label says when a request **started**,

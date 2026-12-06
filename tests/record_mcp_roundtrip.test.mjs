@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, opendir, readFile, readdir, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -13,6 +14,90 @@ const bin = fileURLToPath(new URL('../skills/har2load-record/bin/har2load-record
 const run = promisify(execFile);
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const json = async path => JSON.parse(await readFile(path));
+
+async function recoveryCli(t) {
+  const cwd = await realpath(await mkdtemp(join(tmpdir(), 'record-discovery-')));
+  t.after(() => rm(cwd, { force: true, recursive: true }));
+  async function cli(expectedExit, ...args) {
+    let response;
+    try { response = await run(process.execPath, [bin, ...args], { cwd }); }
+    catch (error) { response = error; }
+    assert.equal(response.code ?? 0, expectedExit, response.stdout);
+    return JSON.parse(response.stdout);
+  }
+  return { dir: join(cwd, 'capture'), cli };
+}
+
+async function sealedFixture(t, mapped) {
+  const { dir, cli } = await recoveryCli(t);
+  const { id } = await cli(0, 'start', '--context', `ctx_${'a'.repeat(32)}`, '--output-dir', dir, 'empty', '--step', 'open');
+  // Only the post-stop disk state is under test; the ordinary roundtrip below
+  // exercises the receipt protocol with a synthetic browser.
+  const journal = join(dir, 'state.json'), s = await json(journal);
+  const entries = mapped ? [{ startedDateTime: new Date(s.ticket.at + 1).toISOString(),
+    request: { method: 'GET', url: 'https://fixture.invalid/' }, response: { status: 200, content: { size: 2, text: 'ok' } } }] : [];
+  const raw = Buffer.from(JSON.stringify({ log: { version: '1.2', entries } }));
+  await writeFile(join(dir, 'raw.har'), raw);
+  await writeFile(journal, JSON.stringify({ ...s, steps: [{ label: 'open', at: s.ticket.at }],
+    status: 'closed', close_prepared: true, closed_at: s.ticket.at + 2, ticket: null,
+    capture_bytes: raw.length, capture_sha256: digest(raw), request_count: entries.length, pending_count: 0, failed_count: 0 }));
+  return { dir, cli, args: ['--id', id] };
+}
+
+async function lastStage(dir) {
+  // Select *after* enumeration, not by the order we created the names. The
+  // legitimate name must lie beyond the former cutoff on any filesystem.
+  const count = 300;
+  for (let i = 0; i < count; i++) await mkdir(join(dir, `.finish-${String(i).padStart(6, '0')}`));
+  let last;
+  for await (const item of await opendir(dir)) if (item.name.startsWith('.finish-')) last = item.name;
+  return join(dir, last, 'manifest.json');
+}
+
+async function assertVisible({ cli, args }, expected) {
+  assert.equal((await cli(0, 'status', ...args)).status, expected);
+  const listed = await cli(0, 'list');
+  assert.deepEqual(listed.recordings.map(r => [r.id, r.status]), [[args[1], expected]]);
+  assert.equal(listed.partial, undefined);
+}
+
+async function assertRefused({ cli, args }) {
+  await cli(2, 'status', ...args);
+  assert.deepEqual(await cli(0, 'list'), { recordings: [], partial: true, skipped_count: 1 });
+  await cli(2, 'finish', ...args);
+}
+
+test('POSIX discovery verifies an interrupted mapless commit beyond unrelated entries without writing', {
+  skip: process.platform === 'win32',
+}, async t => {
+  const f = await sealedFixture(t, false), manifest = join(f.dir, 'manifest.json');
+  const before = await readdir(f.dir);
+  await assertVisible(f, 'closed');
+  assert.deepEqual(await readdir(f.dir), before);
+  const m = await f.cli(3, 'finish', ...f.args), pending = await lastStage(f.dir);
+  await link(manifest, pending);
+  await assertVisible(f, 'review_required');
+  assert.deepEqual(await f.cli(3, 'finish', ...f.args), m);
+  assert.equal((await stat(pending)).nlink, 2, 'discovery and retry must not clean up evidence');
+  await rename(pending, join(f.dir, 'unrelated'));
+  await assertRefused(f);
+  assert.deepEqual(await json(manifest), m);
+});
+
+test('POSIX discovery verifies an interrupted mapped commit but refuses a redirected stage', {
+  skip: process.platform === 'win32',
+}, async t => {
+  const f = await sealedFixture(t, true);
+  const m = await f.cli(0, 'finish', ...f.args), manifest = join(f.dir, 'manifest.json');
+  const stage = dirname(m.paths.steps), moved = join(dirname(f.dir), 'moved-stage');
+  await link(manifest, join(stage, 'manifest.json'));
+  await assertVisible(f, 'recorded');
+  assert.deepEqual(await f.cli(0, 'finish', ...f.args), m);
+  await rename(stage, moved);
+  await symlink(moved, stage, 'junction');
+  await assertRefused(f);
+  assert.deepEqual(await json(manifest), m);
+});
 
 // Model only the browser boundary: native HAR rows open on request, acquire
 // their body on completion, and reach disk only when the native exporter stops.
@@ -39,11 +124,10 @@ function browser(dir, name, clock) {
       },
     } });
   return {
-    async invoke(filename, sha256) {
-      const source = await readFile(filename);
+    async invoke(source, sha256) {
       if (sha256 !== undefined) assert.equal(digest(source), sha256);
       const fn = runInNewContext(`(${source})`, { crypto: { randomUUID }, Date: { now: clock },
-        setTimeout, clearTimeout }, { filename });
+        setTimeout, clearTimeout });
       return fn(page);
     },
     request(key) {
@@ -68,7 +152,6 @@ test('two native MCP sessions publish independently, recover retries and reject 
   const cwd = await realpath(await mkdtemp(join(parent, 'record-mcp-roundtrip-')));
   t.after(() => rm(cwd, { force: true, recursive: true }));
   const env = { ...process.env, TEMP: cwd, TMP: cwd, TMPDIR: cwd };
-  delete env.HAR2LOAD_RECORD_HOME;
   let now = Date.UTC(2026, 0, 1);
   // Both CLI and action realms see the same scripted wall clock. No sleeps
   // or assumptions about how long it takes to spawn the next CLI process.
@@ -85,21 +168,22 @@ test('two native MCP sessions publish independently, recover retries and reject 
   for (const name of ['east', 'west']) {
     const dir = join(cwd, `${name} recording`);
     const mock = browser(dir, name, () => now);
-    const context = await mock.invoke(bootstrap);
+    const context = await mock.invoke(await readFile(bootstrap));
     const first = await ok('start', '--context', context, '--output-dir', dir, name, '--step', `${name} open`);
     assert.equal(first.status, 'awaiting_start');
     assert.equal(first.context, context);
     const action = ({ mcp_action: a }) => {
       assert.equal(a.tool, 'browser_run_code_unsafe');
-      assert.equal(dirname(a.filename), dir);
-      return mock.invoke(a.filename, a.sha256);
+      assert.equal(a.filename, undefined);
+      assert.equal(typeof a.code,'string');
+      return mock.invoke(a.code, a.sha256);
     };
     sessions.push({ name, dir, mock, context, first, action, id: first.id, args: ['--id', first.id] });
   }
   const [a, b] = sessions;
   assert.notEqual(a.id, b.id);
   assert.notEqual(a.context, b.context);
-  await assert.rejects(b.mock.invoke(a.first.mcp_action.filename), /CAPTURE_UNAVAILABLE/);
+  await assert.rejects(b.mock.invoke(a.first.mcp_action.code), /CAPTURE_UNAVAILABLE/);
   now++;
   const startA = await a.action(a.first);
   await refused('ack', ...b.args, '--receipt', startA);
@@ -152,6 +236,7 @@ test('two native MCP sessions publish independently, recover retries and reject 
     assert.equal((await ok('ack', ...s.args, '--receipt', receipt)).status, 'closed');
     const m = s.manifest = await ok('finish', ...s.args);
     assert.equal(m.status, 'recorded');
+    assert.equal(m.capture_identity_policy, 'project_export_at_stop_ack_v1');
     assert.equal(m.id, s.id);
     assert.equal(m.context, s.context);
     assert.deepEqual([m.request_count, m.assigned_count, m.pending_count, m.body_gap_count], [5, 5, 0, 0]);

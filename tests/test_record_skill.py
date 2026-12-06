@@ -12,8 +12,7 @@ ROOT = Path(__file__).resolve().parents[1] / "skills" / "har2load-record"
 def test_record_skill_package_is_self_contained():
     expected = {"SKILL.md", "references/capture.md", "references/review.md",
                 "scripts/recorder-common.mjs", "scripts/check-bodies.mjs", "bin/har2load-record",
-                "scripts/context-hook.cjs", "scripts/context-rpc.mjs", "scripts/registry.mjs",
-                "scripts/windows-private.cjs", "scripts/windows-private.ps1",
+                "scripts/windows-project.cjs", "scripts/windows-project.ps1",
                 "scripts/mcp-recording.mjs", "scripts/mcp-store.mjs",
                 "scripts/mcp-bootstrap.js", "scripts/mcp-actions.mjs",
                 "scripts/recorder-cli.mjs", "scripts/finish-recording.mjs",
@@ -34,6 +33,11 @@ def test_record_skill_package_is_self_contained():
     for path in files:
         content = (ROOT / path).read_text(encoding="utf-8")
         assert not any(term in content for term in legacy), path
+        if path.startswith("scripts/"):
+            assert not any(term in content for term in (
+                "HAR2LOAD_RECORD_HOME", "GetAccessControl(", "./context-rpc.mjs",
+                "./context-hook.cjs", "./registry.mjs",
+            )), path
     for doc in ROOT.rglob("*.md"):
         content = doc.read_text(encoding="utf-8")
         assert "TODO" not in content and "/Users/" not in content

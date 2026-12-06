@@ -1,9 +1,9 @@
-// Private storage for local, cooperating CLI processes. A stop receipt is a
+// Project storage for local, cooperating CLI processes. A stop receipt is a
 // protocol precondition of sealing, not something the filesystem can attest.
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
-import windowsPrivate from './windows-private.cjs';
+import windows from './windows-project.cjs';
 import { renderMcpAction } from './mcp-actions.mjs';
 import { digest, json, MiB } from './recorder-common.mjs';
 
@@ -12,7 +12,6 @@ const INDEX = '.har2load-record-index', LOCK = '.session.lock';
 const RAW = 'raw.har', SEAL = '.raw-seal.json';
 const JOURNAL = 'state.json', NATIVE = /^native-[a-f0-9]{32}\.har$/;
 const MAX_HAR = 64 * MiB, MAX_META = 256 * 1024;
-const PRIVATE_DIR = 0o700, PRIVATE_FILE = 0o600;
 const STATS = { bigint: true };
 const ID = /^rec_[0-9a-f]{32}$/, CONTEXT = /^ctx_[0-9a-f]{32}$/;
 const DEVICE = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|CLOCK\$|(?:COM|LPT)[0-9¹²³]) *(?:\.|$)/i;
@@ -73,33 +72,28 @@ function systemAlias(dir) {
   return `/private${dir}`;
 }
 
-function posixDirectory(dir, cwd) {
-  const uid = BigInt(process.getuid());
+function posixDirectory(dir) {
   for (let p = dir;; p = path.dirname(p)) {
     const st = fs.lstatSync(p, STATS);
-    need(st.isDirectory() && (st.uid === uid || st.uid === 0n));
-    if (p === dir) need(st.uid === uid && !(st.mode & (cwd ? 0o022n : 0o077n)));
-    // A trusted sticky ancestor (e.g. /tmp) cannot replace an owned child.
-    else need(!(st.mode & 0o022n) || (st.mode & 0o1000n));
+    need(st.isDirectory());
     if (p === path.dirname(p)) break;
   }
 }
 
-function directory(dir, cwd = false) {
+function directory(dir) {
   need(typeof dir === 'string' && path.isAbsolute(dir) && path.resolve(dir) === dir);
   const canonical = systemAlias(dir);
-  if (WIN) windowsPrivate.assertPrivateWindowsPath(canonical, 'directory');
-  else posixDirectory(canonical, cwd);
+  if (WIN) windows.assertPath(canonical, 'directory');
+  else posixDirectory(canonical);
   const pinned = knownSessions.get(canonical);
   if (pinned) need(identity(fs.lstatSync(canonical, STATS)) === pinned, 'DIRECTORY_CHANGED');
   return canonical;
 }
 
-function fileStat(file, native = false) {
-  if (WIN) windowsPrivate.assertPrivateWindowsPath(file, 'file');
+function fileStat(file) {
+  if (WIN) windows.assertPath(file, 'file');
   const st = fs.lstatSync(file, STATS);
   need(st.isFile() && st.nlink === 1n && st.ino > 0n, 'UNSAFE_FILE');
-  if (!WIN) need(st.uid === BigInt(process.getuid()) && !(st.mode & (native ? 0o022n : 0o077n)), 'UNSAFE_FILE');
   return st;
 }
 
@@ -116,11 +110,11 @@ function readBytes(fd, size) {
   return bytes;
 }
 
-function snapshot(dir, name, max, native = false) {
+function snapshot(dir, name, max) {
   need(Number.isSafeInteger(max) && max >= 0, 'INVALID_READ_LIMIT');
   const file = child(directory(dir), name);
   if (!optionalStat(file)) need(false, 'ENOENT');
-  const before = fileStat(file, native);
+  const before = fileStat(file);
   need(before.size <= BigInt(max), 'FILE_TOO_LARGE');
   const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
   const fd = fs.openSync(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
@@ -128,7 +122,7 @@ function snapshot(dir, name, max, native = false) {
     const expected = stamp(before);
     need(stamp(fs.fstatSync(fd, STATS)) === expected, 'FILE_CHANGED');
     const bytes = readBytes(fd, Number(before.size));
-    need(stamp(fs.fstatSync(fd, STATS)) === expected && stamp(fileStat(file, native)) === expected, 'FILE_CHANGED');
+    need(stamp(fs.fstatSync(fd, STATS)) === expected && stamp(fileStat(file)) === expected, 'FILE_CHANGED');
     return { bytes, stamp: expected };
   } finally { fs.closeSync(fd); }
 }
@@ -136,9 +130,9 @@ function snapshot(dir, name, max, native = false) {
 function createFile(dir, name, bytes) {
   need(typeof bytes === 'string' || bytes instanceof Uint8Array, 'INVALID_BYTES');
   const file = child(directory(dir), name);
-  // Keep the exclusive handle across the child DACL/mode check and write;
+  // Keep the exclusive handle across the child identity check and write;
   // verify the name still denotes that handle's object after close.
-  const fd = fs.openSync(file, 'wx', PRIVATE_FILE);
+  const fd = fs.openSync(file, 'wx');
   let original;
   try {
     const opened = fs.fstatSync(fd, STATS);
@@ -159,7 +153,7 @@ export function writeNew(dir, name, bytes) {
   });
 }
 
-export function readPrivate(dir, name, maxBytes) {
+export function readChecked(dir, name, maxBytes) {
   return io(() => {
     const read = snapshot(dir, name, maxBytes);
     locks.get(dir)?.set(name, read.stamp);
@@ -167,7 +161,7 @@ export function readPrivate(dir, name, maxBytes) {
   });
 }
 
-export function replacePrivate(dir, name, bytes) {
+export function replaceJournal(dir, name, bytes) {
   io(() => {
     const expected = locks.get(dir)?.get(name);
     need(expected && name === JOURNAL, 'LOCKED_READ_REQUIRED');
@@ -198,12 +192,12 @@ export async function withSessionLock(dir, fn) {
 
 function registry(create) {
   const cwd = process.cwd();
-  // Legacy lookup needs no private cwd unless there is actually an index.
+  // A read-only lookup in a new project does not create an index.
   // lstat also detects a dangling index link; never treat it as absent.
   if (!create && !optionalStat(path.join(cwd, INDEX))) return null;
-  const root = path.join(directory(cwd, true), INDEX);
+  const root = path.join(directory(cwd), INDEX);
   if (create && !optionalStat(root)) {
-    try { fs.mkdirSync(root, { mode: PRIVATE_DIR }); }
+    try { fs.mkdirSync(root); }
     catch (e) { if (e.code !== 'EEXIST') throw e; }
   }
   return directory(root);
@@ -234,7 +228,7 @@ export function createSession(outputDir, context) {
     // Never reclaim an uncertain claim after a crash. A losing claimant
     // cannot create its output; an existing output is never opened for writing.
     createFile(root, context, claim(id, context, dir));
-    fs.mkdirSync(dir, { mode: PRIVATE_DIR });
+    fs.mkdirSync(dir);
     directory(dir);
     const key = identity(fs.lstatSync(dir, STATS));
     createFile(root, id, json({ id, dir, context, key }));
@@ -278,7 +272,7 @@ const captureInfo = bytes => ({ capture_sha256: digest(bytes), capture_bytes: by
 
 function verifySeal(dir, name) {
   const record = metadata(dir, SEAL);
-  need(record?.name === name && stamp(fileStat(child(dir, name), true)) === record.native, 'SEAL_MISMATCH');
+  need(record?.name === name && stamp(fileStat(child(dir, name))) === record.native, 'SEAL_MISMATCH');
   const raw = snapshot(dir, RAW, MAX_HAR);
   const result = captureInfo(raw.bytes);
   need(raw.stamp === record.raw && result.capture_sha256 === record.capture_sha256 &&
@@ -292,7 +286,7 @@ export function sealNativeRaw(dir, name) {
     need(NATIVE.test(name), 'INVALID_NATIVE_NAME');
     if (optionalStat(child(dir, SEAL))) return verifySeal(dir, name);
     need(!optionalStat(child(dir, RAW)), 'RAW_ALREADY_EXISTS');
-    const native = snapshot(dir, name, MAX_HAR, true);
+    const native = snapshot(dir, name, MAX_HAR);
     need(native.bytes.length > 0, 'EMPTY_NATIVE_HAR');
     const info = captureInfo(native.bytes), raw = createFile(dir, RAW, native.bytes);
     const copy = snapshot(dir, RAW, MAX_HAR);

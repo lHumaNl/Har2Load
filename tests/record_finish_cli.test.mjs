@@ -1,19 +1,20 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import childProcess, { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { access, link, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, truncate, writeFile } from 'node:fs/promises';
+import { access, link, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import { finishRecording } from '../skills/har2load-record/scripts/finish-recording.mjs';
-import windowsPrivate from '../skills/har2load-record/scripts/windows-private.cjs';
 
 const EPOCH = Date.UTC(2026, 0, 1);
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const readJson = async path => JSON.parse(await readFile(path));
 const marker = 'private-fixture-marker';
-const rejection = /^Error: Offline finalization failed; preserve the private recording directory\.$/;
+const rejection = /^Error: Offline finalization failed; preserve the recording directory\.$/;
+const nativeSeal = { mode: 'mcp_native_v1', capture_identity_policy: 'project_export_at_stop_ack_v1',
+  clock_policy: 'mcp_observed_boundaries_v1' };
 const entry = offset => ({ startedDateTime: new Date(EPOCH + offset).toISOString(),
   request: { method: 'GET', url: `https://fixture.invalid/${marker}` },
   response: { status: 200, content: { text: marker, size: marker.length } } });
@@ -23,14 +24,14 @@ async function fixture(t, rows, patch = {}) {
   const root = await mkdtemp(join(tmpdir(), 'h2l-finish-'));
   t.after(() => rm(root, { force: true, recursive: true }));
   const raw = Buffer.from(JSON.stringify({ log: { version: '1.2', entries: rows } }, null, 2));
-  const state = { context: `ctx_${'a'.repeat(32)}`, id: `rec_${'b'.repeat(32)}`, scenario: marker, status: 'closed',
+  const state = { ...nativeSeal, context: `ctx_${'a'.repeat(32)}`, id: `rec_${'b'.repeat(32)}`, scenario: marker, status: 'closed',
     steps: [step('first', 0), step('local UI', 10), step('last', 20)], closed_at: EPOCH + 30,
     close_prepared: true, capture_sha256: digest(raw), capture_bytes: raw.length,
     pending_count: 0, failed_count: 0, request_count: rows.length, ...patch };
   const dir = join(root, state.context);
-  await mkdir(dir, { mode: 0o700 });
-  await writeFile(join(dir, 'raw.har'), raw, { mode: 0o600 });
-  await writeFile(join(dir, 'state.json'), JSON.stringify(state), { mode: 0o600 });
+  await mkdir(dir);
+  await writeFile(join(dir, 'raw.har'), raw);
+  await writeFile(join(dir, 'state.json'), JSON.stringify(state));
   return { root, dir, raw, state, terminal: join(dir, 'manifest.json'), finish: () => finishRecording(dir, state) };
 }
 
@@ -304,14 +305,85 @@ test('Windows finish retry verifies the winner after losing its move acknowledge
   skip: process.platform !== 'win32',
 }, async t => {
   const f = await fixture(t, [entry(1)]);
-  const move = windowsPrivate.moveNewPrivateFile;
-  const simulated = t.mock.method(windowsPrivate, 'moveNewPrivateFile', (...args) => {
-    move(...args);
-    throw new Error('ACK_LOST');
+  const spawn = childProcess.spawnSync;
+  const simulated = t.mock.method(childProcess, 'spawnSync', (exe, args, options) => {
+    const result = spawn(exe, args, options);
+    return args.includes('-MoveManifest') ? { ...result, stdout: '' } : result;
   });
   await assert.rejects(f.finish(), rejection);
   simulated.mock.restore();
   await matchesBytes(f, await f.finish());
+});
+
+test('ordinary folder uses its standard creation permissions', { skip: process.platform === 'win32' }, async t => {
+  const f = await fixture(t, [entry(1)]);
+  const result = await f.finish();
+  assert.equal(result.capture_identity_policy, nativeSeal.capture_identity_policy);
+  assert.equal(result.clock_policy, nativeSeal.clock_policy);
+  const control = join(f.dir, 'control');
+  await mkdir(control);
+  await writeFile(join(control, 'ordinary'), marker);
+  const mode = async path => (await stat(path)).mode & 0o777;
+  assert.equal(await mode(dirname(result.paths.steps)), await mode(control));
+  for (const path of [result.paths.steps, result.paths.annotated, f.terminal])
+    assert.equal(await mode(path), await mode(join(control, 'ordinary')));
+});
+
+test('project retry verifies the exact manifest from a historical native finish', async t => {
+  const policy = 'private_export_at_stop_ack_v1';
+  const f = await fixture(t, [], { capture_identity_policy: policy });
+  const manifest = { id: f.state.id, context: f.state.context, directory: f.dir, status: 'review_required',
+    incomplete: false, clock_conflict: false, assignment_policy: 'request_start_interval_display_v1',
+    pending_count: 0, failed_count: 0, request_count: 0, entry_count: 0, step_count: 3, mapped_step_count: 0,
+    assigned_count: 0, unassigned_count: 0, body_audit_status: 'review_required', body_gap_count: 0,
+    state_sha256: digest(await readFile(join(f.dir, 'state.json'))), capture_sha256: digest(f.raw),
+    capture_bytes: f.raw.length, steps_sha256: null, capture_identity_policy: policy, clock_policy: nativeSeal.clock_policy,
+    paths: { raw: join(f.dir, 'raw.har'), steps: null, annotated: null }, annotated_sha256: null };
+  const original = Buffer.from(`${JSON.stringify(manifest)}\n`);
+  await writeFile(f.terminal, original);
+  assert.deepEqual(await f.finish(), manifest);
+  assert.deepEqual(await readFile(f.terminal), original);
+});
+
+test('project finish rejects a non-native or unknown-policy journal before staging', async t => {
+  for (const patch of [{ mode: 'other' }, { capture_identity_policy: 'unknown' }, { mode: undefined }]) {
+    const f = await fixture(t, [], patch);
+    await assert.rejects(finishRecording(f.dir, await readJson(join(f.dir, 'state.json'))), rejection);
+    assert.deepEqual((await readdir(f.dir)).sort(), ['raw.har', 'state.json']);
+  }
+});
+
+test('project finish rejects aliased directories and hardlinked derived artifacts', async t => {
+  const f = await fixture(t, [entry(1)]);
+  const alias = join(f.root, 'alias');
+  await symlink(f.dir, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  await assert.rejects(finishRecording(alias, f.state), rejection);
+  const m = await f.finish();
+  await link(m.paths.annotated, join(f.root, 'extra'));
+  await assert.rejects(f.finish(), rejection);
+  assert.deepEqual(await readJson(f.terminal), m);
+});
+
+test('interrupted POSIX project commit accepts only its staging alias, including mapless output', {
+  skip: process.platform === 'win32',
+}, async t => {
+  for (const rows of [[entry(1)], []]) {
+    const f = await fixture(t, rows);
+    const m = await f.finish();
+    const stage = m.paths.steps ? dirname(m.paths.steps) : join(f.dir, '.finish-old001');
+    if (!m.paths.steps) await mkdir(stage);
+    const pending = join(stage, 'manifest.json');
+    await link(f.terminal, pending);
+    assert.deepEqual(await f.finish(), m);
+    const outside = join(f.root, 'outside-stage');
+    await rename(stage, outside);
+    await symlink(outside, stage, 'junction');
+    await assert.rejects(f.finish(), rejection);
+    await rm(stage);
+    await rename(outside, stage);
+    await rename(pending, join(f.dir, 'unexpected-link'));
+    await assert.rejects(f.finish(), rejection);
+  }
 });
 
 test('sidecar over 1 MiB fails without dropping steps or creating a terminal manifest', async t => {

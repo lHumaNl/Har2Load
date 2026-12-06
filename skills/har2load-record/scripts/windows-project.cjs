@@ -8,7 +8,6 @@ const FAILURE = 'UNSAFE_WINDOWS_PATH';
 const COLLISION = Symbol('exclusive destination collision');
 const MANIFEST = 'manifest.json';
 const STAGE = /^\.finish-[A-Za-z0-9]{6}$/;
-const MAX_BATCH = 128;
 const MAX_PATH_UNITS = 32_767;
 const TIMEOUT_MS = 15_000;
 const RESERVED = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|CLOCK\$|(?:COM|LPT)[0-9¹²³]) *(?:\.|$)/i;
@@ -21,16 +20,11 @@ function localName(value) {
     !/[\p{Cs}]/u.test(p) && !/[. ]$/.test(p) && !RESERVED.test(p));
 }
 
-function checkedEntry({ path: name, kind, maxLinks = 1 }) {
-  if (!localName(name) || !['file', 'directory'].includes(kind) || maxLinks !== 1) fail();
-  return { path: name, kind };
-}
-
 function nativeRequest(data, args = []) {
   const system = process.env.SystemRoot;
   if (!localName(system)) fail();
   const exe = path.join(system, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  const helper = path.join(__dirname, 'windows-private.ps1');
+  const helper = path.join(__dirname, 'windows-project.ps1');
   // Only ASCII data crosses stdin. Neither paths nor caller values are PowerShell source.
   const input = Buffer.from(JSON.stringify(data)).toString('base64');
   const result = childProcess.spawnSync(exe, ['-NoLogo', '-NoProfile', '-NonInteractive', '-File', helper, ...args], {
@@ -50,26 +44,18 @@ function verifyIdentity({ path: name, kind }) {
   return st;
 }
 
-// Snapshot of existing objects, not a durable capability. For creation: validate
-// the existing immediate parent, create EXCLUSIVELY with ordinary inheritance
-// (no supplied descriptor), then check the new object before writing secrets.
+// A snapshot, not a durable capability. Creation also checks the opened handle.
 function checkedStats(entries) {
   try {
-    if (process.platform !== 'win32' || !Array.isArray(entries) ||
-        !entries.length || entries.length > MAX_BATCH) fail();
-    const items = Array.from(entries, checkedEntry);
-    if (nativeRequest(items) !== `PRIVATE:${items.length}`) fail();
-    return items.map(verifyIdentity);
-  } catch { fail(); } // Never disclose an OS diagnostic, path or descriptor.
+    if (process.platform !== 'win32' ||
+        entries.some(({ path, kind }) => !localName(path) || !['file', 'directory'].includes(kind))) fail();
+    if (nativeRequest(entries) !== `PROJECT:${entries.length}`) fail();
+    return entries.map(verifyIdentity);
+  } catch { fail(); } // Never disclose an OS diagnostic or path.
 }
 
-function assertPrivateWindowsPaths(entries) {
-  checkedStats(entries);
-}
-
-// Explicit 1 remains valid; no caller can relax the single-link policy.
-function assertPrivateWindowsPath(name, kind, maxLinks = 1) {
-  assertPrivateWindowsPaths([{ path: name, kind, maxLinks }]);
+function assertPath(name, kind) {
+  checkedStats([{ path: name, kind }]);
 }
 
 function reportFailure(error) {
@@ -88,10 +74,10 @@ function sameSingleFile(a, b) {
 }
 
 // Keep the handle from CREATE_NEW: validation never authorizes reopening a name.
-function writeNewPrivateFile(name, bytes) {
+function writeNewFile(name, bytes) {
   try {
     if (!localName(name) || !(typeof bytes === 'string' || bytes instanceof Uint8Array)) fail();
-    assertPrivateWindowsPath(path.dirname(name), 'directory');
+    assertPath(path.dirname(name), 'directory');
     const fd = openExclusive(name);
     try {
       const [named] = checkedStats([{ path: name, kind: 'file' }]);
@@ -113,19 +99,16 @@ function moveSource(source, dest) {
   return file;
 }
 
-function moveNewPrivateFile(source, dest) {
+function moveNewFile(source, dest) {
   try {
     const before = moveSource(source, dest);
     const result = nativeRequest({ source }, ['-MoveManifest']);
     if (result !== 'MOVED' && result !== 'EXISTS') fail();
     const leaf = name => verifyIdentity({ path: name, kind: 'file' });
-    const after = leaf(dest); // The helper checked the actual destination DACL.
+    const after = leaf(dest); // The helper already rechecked the destination path chain.
     if (result === 'EXISTS' && sameSingleFile(before, leaf(source))) throw COLLISION;
     if (result !== 'MOVED' || !sameSingleFile(before, after)) fail();
   } catch (error) { reportFailure(error); }
 }
 
-exports.assertPrivateWindowsPath = assertPrivateWindowsPath;
-exports.assertPrivateWindowsPaths = assertPrivateWindowsPaths;
-exports.writeNewPrivateFile = writeNewPrivateFile;
-exports.moveNewPrivateFile = moveNewPrivateFile;
+module.exports = { assertPath, writeNewFile, moveNewFile };

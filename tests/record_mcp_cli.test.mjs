@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,15 +8,22 @@ import { promisify } from 'node:util';
 import test from 'node:test';
 
 const bin = fileURLToPath(new URL('../skills/har2load-record/bin/har2load-record', import.meta.url));
+test('POSIX launcher runs bootstrap-path directly', {skip:process.platform === 'win32'}, async () => {
+  const {stdout} = await promisify(execFile)(bin,['bootstrap-path']);
+  assert.equal(stdout.trimEnd(),fileURLToPath(new URL('../skills/har2load-record/scripts/mcp-bootstrap.js',import.meta.url)));
+});
 test('no-config CLI refuses unacknowledged starts, wrong receipts and missing flushes', async t => {
   const cwd = await mkdtemp(join(tmpdir(), 'h2l-mcp-cli-'));
   t.after(() => rm(cwd,{recursive:true,force:true}));
-  const env = {...process.env}; delete env.HAR2LOAD_RECORD_HOME;
+  const env = {...process.env};
   const cli = async (...argv) => {
     try { return JSON.parse((await promisify(execFile)(process.execPath,[bin,...argv],{cwd,env})).stdout); }
     catch(e) { if(e.code !== 2) throw e; return JSON.parse(e.stdout); }
   };
   const ctx = 'ctx_'+'a'.repeat(32), dir = join(cwd,'new recording');
+  for (const op of ['hook-path','contexts']) assert.equal((await cli(op)).error,'UNKNOWN_COMMAND');
+  assert.equal((await cli('start','--context',ctx,'Scenario','--step','One')).error,'INVALID_ARGUMENTS');
+  assert.deepEqual(await readdir(cwd),[]);
   const first = await cli('start','--context',ctx,'--output-dir',dir,'Scenario','--step','One');
   assert.equal(first.status,'awaiting_start');
   const id = first.id, args = ['--id',id];
@@ -42,9 +49,12 @@ test('no-config CLI refuses unacknowledged starts, wrong receipts and missing fl
   assert.ok((await cli('finish',...args)).error);
   const receipt = `h2l1:${await ticket()}:stop:${Date.now()}:0:0:0`;
   assert.ok((await cli('ack',...args,'--receipt',receipt)).error); // No native export was written.
-  await writeFile(first.mcp_action.filename,'not recorder code');
-  await writeFile(stop.mcp_action.filename,'not recorder code');
-  assert.ok((await cli('status',...args)).error); // never recommend an altered runnable file
+  assert.ok(!(await readdir(dir)).some(name=>name.endsWith('.mcp.js')));
+  assert.equal(stop.mcp_action.filename,undefined);
+  assert.equal(typeof stop.mcp_action.code,'string');
+  // An old or unrelated file in the project is not a source of MCP code.
+  await writeFile(join(dir,'stop.mcp.js'),'not recorder code');
+  assert.deepEqual((await cli('status',...args)).mcp_action,stop.mcp_action);
 
   const otherDir = join(cwd,'abort test');
   const other = await cli('start','--context','ctx_'+'b'.repeat(32),'--output-dir',otherDir,'Other','--step','One');
@@ -55,10 +65,10 @@ test('no-config CLI refuses unacknowledged starts, wrong receipts and missing fl
   assert.equal((await cli('abort',...otherArgs)).status,'awaiting_abort');
   assert.ok((await cli('ack',...otherArgs,'--receipt',accepted)).error);
   assert.equal((await cli('ack',...otherArgs,'--receipt',`h2l1:${await otherTicket()}:abort`)).status,'aborted');
-  // An inaccessible compatibility store does not hide native recordings.
+  // The retired registry location is never used, even if an old environment sets it.
   env.HAR2LOAD_RECORD_HOME = join(cwd,'not-a-directory');
   await writeFile(env.HAR2LOAD_RECORD_HOME,'');
   const listing = await cli('list');
   assert.ok(listing.recordings.some(row=>row.id === other.id));
-  assert.equal(listing.partial,true);
+  assert.equal(listing.partial,undefined);
 });

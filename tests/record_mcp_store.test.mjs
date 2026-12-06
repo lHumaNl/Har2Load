@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { createSession, listSessionIds, readPrivate, replacePrivate, resolveSession,
+import { createSession, listSessionIds, readChecked, replaceJournal, resolveSession,
   sealNativeRaw, withSessionLock, writeNew } from '../skills/har2load-record/scripts/mcp-store.mjs';
 import { digest } from '../skills/har2load-record/scripts/recorder-common.mjs';
 
@@ -71,7 +71,7 @@ test('registry and indexed directory replacement are not treated as unknown IDs'
   assert.throws(() => listSessionIds());
 });
 
-test('legacy lookup from unsuitable cwd bypasses privacy checks only for an absent index', t => {
+test('absent index requires no writes; a redirected project with an index is refused', t => {
   const root = fixture(t), alias = path.join(root, 'alias'), actual = path.join(root, 'actual');
   fs.mkdirSync(actual, { mode: 0o700 }); makeAlias(actual, alias);
   t.mock.method(process, 'cwd', () => alias);
@@ -123,14 +123,14 @@ test('journal replacement requires a locked observation and cannot clobber a sub
   const dir = fixture(t);
   writeNew(dir, JOURNAL, 'before');
   assert.throws(() => writeNew(dir, JOURNAL, 'clobber'), { code: 'EEXIST' });
-  assert.throws(() => replacePrivate(dir, JOURNAL, 'clobber'));
+  assert.throws(() => replaceJournal(dir, JOURNAL, 'clobber'));
   await withSessionLock(dir, () => {
-    assert.equal(readPrivate(dir, JOURNAL, 8).toString(), 'before');
-    replacePrivate(dir, JOURNAL, 'after');
+    assert.equal(readChecked(dir, JOURNAL, 8).toString(), 'before');
+    replaceJournal(dir, JOURNAL, 'after');
     assert.equal(get(dir, JOURNAL).toString(), 'after');
     fs.renameSync(JOURNAL, 'saved');
     write(JOURNAL, 'manual');
-    assert.throws(() => replacePrivate(dir, JOURNAL, 'clobber'), { code: 'FILE_CHANGED' });
+    assert.throws(() => replaceJournal(dir, JOURNAL, 'clobber'), { code: 'FILE_CHANGED' });
     assert.equal(get(dir, JOURNAL).toString(), 'manual');
   });
 });
@@ -139,12 +139,12 @@ test('basenames, hardlinks and read limits are checked before reading or writing
   const dir = fixture(t);
   write('actual', 'abc');
   for (const name of ['', '.', '..', '../leaf', 'a/b', 'a\\b', 'CON.txt', 'x:stream', 'x.']) {
-    assert.throws(() => readPrivate(dir, name, 32));
+    assert.throws(() => readChecked(dir, name, 32));
     assert.throws(() => writeNew(dir, name, 'no'));
   }
-  assert.throws(() => readPrivate(dir, 'actual', 2), { code: 'FILE_TOO_LARGE' });
+  assert.throws(() => readChecked(dir, 'actual', 2), { code: 'FILE_TOO_LARGE' });
   fs.linkSync('actual', NATIVE);
-  assert.throws(() => readPrivate(dir, 'actual', 8));
+  assert.throws(() => readChecked(dir, 'actual', 8));
   assert.throws(() => sealNativeRaw(dir, NATIVE));
   absent(RAW);
 });
@@ -214,16 +214,15 @@ test('replacement of the source name during the bounded descriptor read fails cl
   absent(RAW);
 });
 
-test('POSIX cwd may be traversable; parent must be private and existing modes are not rewritten',
+test('ordinary POSIX project permissions are accepted and existing modes are not rewritten',
   { skip: WIN }, t => {
-    const root = fixture(t);
+    fixture(t);
     fs.mkdirSync('project', { mode: 0o755 });
-    fs.mkdirSync('private', { mode: 0o700 });
     process.chdir('project');
+    fs.chmodSync('.',0o775);
     const mode = fs.statSync('.').mode;
     assert.deepEqual(listSessionIds(), []);
-    if (mode & 0o077) assert.throws(() => createSession('direct', CTX));
-    const { dir } = createSession(path.join(root, 'private', 'out'), CTX);
-    for (const p of [dir, INDEX]) assert.equal(fs.statSync(p).mode & 0o777, 0o700);
+    const { dir } = createSession('direct', CTX);
+    for (const p of [dir, INDEX]) assert.equal(fs.statSync(p).mode & 0o777, 0o777 & ~process.umask());
     assert.equal(fs.statSync('.').mode, mode);
   });

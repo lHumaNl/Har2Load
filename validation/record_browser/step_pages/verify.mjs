@@ -6,14 +6,14 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { assignStepIntervals } from '../../../skills/har2load-record/scripts/finish-recording.mjs';
 import { renderAnnotation } from '../../../skills/har2load-record/scripts/annotation.mjs';
 import { auditBodies } from '../../../skills/har2load-record/scripts/body-audit.mjs';
-import windows from '../../../skills/har2load-record/scripts/windows-private.cjs';
+import windows from '../../../skills/har2load-record/scripts/windows-project.cjs';
 
 const published = process.argv[2] === '--published';
 const [directory, first, second, stop] = process.argv.slice(published ? 3 : 2);
 const dir = resolve(directory), path = name => join(dir, name);
-if (process.platform === 'win32') windows.assertPrivateWindowsPath(dir, 'directory');
-else { const d = statSync(dir); assert.ok(d.isDirectory() && d.uid === process.getuid() && !(d.mode & 0o077)); }
-const put = (name, data) => process.platform === 'win32' ? windows.writeNewPrivateFile(path(name),data) :
+if (process.platform === 'win32') windows.assertPath(dir, 'directory');
+else assert.ok(statSync(dir).isDirectory());
+const put = (name, data) => process.platform === 'win32' ? windows.writeNewFile(path(name),data) :
   writeFileSync(path(name),data,{flag:'wx',mode:0o600});
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const state = published && JSON.parse(readFileSync(path('state.json')));
@@ -63,7 +63,7 @@ if (published) {
   assert.match(basename(stage),/^\.finish-[a-zA-Z0-9]{6}$/);
   assert.deepEqual(m.paths,{raw:path('raw.har'),steps:join(stage,'steps.json'),annotated:join(stage,'annotated.har')});
   assert.deepEqual(state.steps,steps);
-  assert.equal(m.capture_identity_policy,'private_export_at_stop_ack_v1');
+  assert.ok(['project_export_at_stop_ack_v1','private_export_at_stop_ack_v1'].includes(m.capture_identity_policy));
   assert.equal(m.status,'recorded');
   assert.equal(m.capture_sha256,sha(src));
   assert.equal(m.request_count,8);

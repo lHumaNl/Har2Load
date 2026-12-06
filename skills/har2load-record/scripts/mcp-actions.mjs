@@ -1,5 +1,5 @@
-// Only this generator runs on the CLI side. The caller establishes ownership,
-// privacy and nonexistence of the export path; the VM never inspects the filesystem.
+// Only this generator runs on the CLI side. The caller reserves a fresh
+// destination in the trusted project; the VM never inspects the filesystem.
 const contextId = /^ctx_[0-9a-f]{32}$/;
 const recordingId = /^rec_[0-9a-f]{32}$/;
 const operationNonce = /^[0-9a-f]{32}$/;

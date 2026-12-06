@@ -1,30 +1,50 @@
 // Offline only. A window is a display bucket, not evidence that a step caused a request.
+import { randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
-import { link, lstat, mkdtemp, open, realpath, rm, unlink, writeFile } from 'node:fs/promises';
+import { link, lstat, mkdir, open, opendir, realpath, rm, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { MAX_REQUESTS, MAX_STEPS, MiB, PRIVATE_FILE, digest, json, validLabel } from './recorder-common.mjs';
-import { publishAnnotation, renderAnnotation, validateHarBytes } from './annotation.mjs';
+import { MAX_REQUESTS, MAX_STEPS, MiB, digest, json, validLabel } from './recorder-common.mjs';
+import { renderAnnotation, validateHarBytes } from './annotation.mjs';
 import { auditBodies } from './body-audit.mjs';
-import windowsPrivate from './windows-private.cjs';
+import windowsProject from './windows-project.cjs';
 
 const LIMIT = { har: 64 * MiB, state: 6 * MiB, map: MiB, manifest: 64 * 1024 };
 const GENERATION = '.finish-';
-const failure = () => new Error('Offline finalization failed; preserve the private recording directory.');
+const STAGE_NAME = /^\.finish-[a-zA-Z0-9]{6}$/;
+const OLD_POLICY = 'private_export_at_stop_ack_v1';
+const PROJECT_POLICY = 'project_export_at_stop_ack_v1';
+const WINDOWS = process.platform === 'win32';
+const failure = () => new Error('Offline finalization failed; preserve the recording directory.');
 const check = ok => { if (!ok) throw failure(); };
 const parse = bytes => JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
 const natural = value => Number.isSafeInteger(value) && value >= 0;
 const epoch = value => natural(value) && Number.isFinite(new Date(value).getTime());
 
-async function privateDir(dir) {
+async function checkDir(dir) {
   check(isAbsolute(dir) && !/^[/\\]{2}/.test(dir) && resolve(dir) === dir);
-  if (process.platform === 'win32') return windowsPrivate.assertPrivateWindowsPath(dir, 'directory');
+  if (WINDOWS) return windowsProject.assertPath(dir, 'directory');
   const resolved = await realpath(dir);
   // macOS's system temporary directory has an OS-owned /var -> /private/var alias.
   check(resolved === dir || (process.platform === 'darwin' && /^\/(?:tmp|var)\//.test(dir) &&
     resolved === `/private${dir}`));
-  const info = await lstat(dir);
-  check(info.isDirectory() && info.uid === process.getuid() && !(info.mode & 0o077));
+  check((await lstat(dir)).isDirectory());
+}
+
+async function createStage(dir) {
+  // Match historical stage names without mkdtemp's owner-only mode.
+  const stage = join(dir, GENERATION + randomBytes(3).toString('hex'));
+  await mkdir(stage);
+  return stage;
+}
+
+async function writeNew(path, bytes) {
+  if (WINDOWS) return windowsProject.writeNewFile(path, bytes);
+  await writeFile(path, bytes, { flag: 'wx' });
+}
+
+async function commit(source, dest) {
+  return WINDOWS ? windowsProject.moveNewFile(source, dest) : link(source, dest);
 }
 
 async function boundedBytes(file, limit, maxLinks) {
@@ -39,16 +59,19 @@ async function boundedBytes(file, limit, maxLinks) {
   }
   const after = await file.stat();
   // The winning publisher may unlink its staging name while another process verifies its manifest.
-  check(after.size === info.size && after.mtimeMs === info.mtimeMs &&
-    (after.ctimeMs === info.ctimeMs || after.nlink !== info.nlink));
+  check(after.nlink >= 1 && after.nlink <= maxLinks && after.size === info.size && after.mtimeMs === info.mtimeMs &&
+    (after.ctimeMs === info.ctimeMs || (info.nlink === 2 && after.nlink === 1)));
   return bytes;
 }
 
-async function read(path, limit, maxLinks = 1) {
+async function read(path, limit, maxLinks = 1, expected) {
   check((await lstat(path)).isFile());
-  if (process.platform === 'win32') windowsPrivate.assertPrivateWindowsPath(path, 'file', maxLinks);
+  if (WINDOWS) windowsProject.assertPath(path, 'file');
   const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
-  try { return await boundedBytes(file, limit, maxLinks); } finally { await file.close(); }
+  try {
+    if (expected) check(sameManifest(expected, await file.stat({ bigint: true })));
+    return await boundedBytes(file, limit, maxLinks);
+  } finally { await file.close(); }
 }
 
 function validSteps(steps) {
@@ -64,6 +87,7 @@ async function sealed(dir, supplied) {
   check(supplied?.status === 'closed');
   const bytes = await read(join(dir, 'state.json'), LIMIT.state);
   const state = parse(bytes);
+  check(state.mode === 'mcp_native_v1' && [OLD_POLICY, PROJECT_POLICY].includes(state.capture_identity_policy));
   check(isDeepStrictEqual(state, supplied) && typeof state.context === 'string' && state.context.length === 36 &&
     /^ctx_[0-9a-f]{32}$/.test(state.context) && typeof state.id === 'string' && state.id.length === 36 &&
     /^rec_[0-9a-f]{32}$/.test(state.id) && typeof state.scenario === 'string' && epoch(state.closed_at));
@@ -137,6 +161,17 @@ async function readPinned(path, { capture_bytes, capture_sha256 }) {
   return bytes;
 }
 
+function renderSteps(bytes, entries, mapping, capture_sha256) {
+  const map = mapping.groups.length ? json({ schema_version: '1.0', capture_sha256, steps: mapping.groups }) : null;
+  check(!map || map.length <= LIMIT.map);
+  const rendered = map ? renderAnnotation(bytes, map) : null;
+  if (rendered) check(rendered.capture_sha256 === capture_sha256 && rendered.steps_sha256 === digest(map) &&
+    rendered.entry_count === entries.length && rendered.assigned_count === mapping.assigned_count &&
+    rendered.step_count === mapping.groups.length);
+  else check(validateHarBytes(bytes) === entries.length); // Even a mapless review must not hide duplicate keys.
+  return { map, rendered };
+}
+
 async function prepare(dir, state, state_sha256) {
   const raw = join(dir, 'raw.har');
   const bytes = await readPinned(raw, state);
@@ -145,20 +180,11 @@ async function prepare(dir, state, state_sha256) {
   check(Array.isArray(entries) && entries.length <= MAX_REQUESTS);
   const mapping = assignStepIntervals(entries, state);
   const body = auditBodies(entries);
-  const map = mapping.groups.length ? json({ schema_version: '1.0', capture_sha256, steps: mapping.groups }) : null;
-  check(!map || map.length <= LIMIT.map);
-  const rendered = map ? renderAnnotation(bytes, map) : null;
-  if (rendered) check(rendered.capture_sha256 === capture_sha256 && rendered.steps_sha256 === digest(map) &&
-    rendered.entry_count === entries.length && rendered.assigned_count === mapping.assigned_count &&
-    rendered.step_count === mapping.groups.length);
-  else check(validateHarBytes(bytes) === entries.length); // Even a mapless review must not hide duplicate keys.
+  const { map, rendered } = renderSteps(bytes, entries, mapping, capture_sha256);
   const base = { id: state.id, context: state.context, directory: dir, ...summary(state, mapping, body),
-    state_sha256, capture_sha256, capture_bytes, steps_sha256: map && digest(map) };
-  if (state.mode === 'mcp_native_v1') {
-    check(state.capture_identity_policy === 'private_export_at_stop_ack_v1');
-    base.capture_identity_policy = state.capture_identity_policy;
-    if (state.clock_policy === 'mcp_observed_boundaries_v1') base.clock_policy = state.clock_policy;
-  }
+    state_sha256, capture_sha256, capture_bytes, steps_sha256: map && digest(map),
+    capture_identity_policy: state.capture_identity_policy };
+  if (state.clock_policy === 'mcp_observed_boundaries_v1') base.clock_policy = state.clock_policy;
   return { base, rendered, raw, map };
 }
 
@@ -176,14 +202,8 @@ async function derivedDigest(plan, paths) {
 }
 
 async function annotate(plan, paths) {
-  if (process.platform === 'win32') {
-    // The generation is not reachable until the manifest commit.
-    windowsPrivate.writeNewPrivateFile(paths.steps, plan.map);
-    windowsPrivate.writeNewPrivateFile(paths.annotated, plan.rendered.bytes);
-  } else {
-    await writeFile(paths.steps, plan.map, PRIVATE_FILE);
-    await publishAnnotation(paths.annotated, plan.rendered.bytes);
-  }
+  await writeNew(paths.steps, plan.map);
+  await writeNew(paths.annotated, plan.rendered.bytes);
   return derivedDigest(plan, paths);
 }
 
@@ -193,19 +213,60 @@ async function unchanged(plan) {
   check(digest(state) === plan.base.state_sha256);
 }
 
-async function terminal(path) {
-  try { return await read(path, LIMIT.manifest, process.platform === 'win32' ? 1 : 2); }
-  catch (error) { if (error.code === 'ENOENT') return undefined; throw error; }
+function sameManifest(before, after) {
+  return after.isFile() && before.ino > 0n && after.ino === before.ino && after.dev === before.dev &&
+    after.size === before.size && after.mtimeNs === before.mtimeNs &&
+    ((after.ctimeNs === before.ctimeNs && after.birthtimeNs === before.birthtimeNs && after.nlink === before.nlink) ||
+      (!WINDOWS && before.nlink === 2n && after.nlink === 1n));
 }
 
-async function verify(plan, manifestBytes) {
+async function terminal(path) {
+  let info;
+  try { info = await lstat(path, { bigint: true }); }
+  catch (error) { if (error.code === 'ENOENT') return undefined; throw error; }
+  check(info.isFile());
+  return { bytes: await read(path, LIMIT.manifest, WINDOWS ? 1 : 2, info), info };
+}
+
+async function sameStagedManifest(stage, info) {
+  try {
+    if (!(await lstat(stage)).isDirectory()) return false;
+    const pending = await lstat(join(stage, 'manifest.json'), { bigint: true });
+    return pending.isFile() && pending.nlink === 2n && pending.ino === info.ino && pending.dev === info.dev;
+  } catch (error) { if (['ENOENT','ENOTDIR','EACCES'].includes(error.code)) return false; throw error; }
+}
+
+async function hasMaplessStage(dir, info) {
+  // Mapless historical manifests do not name their stage. Stream candidates;
+  // unrelated entries cannot impose an ordering-dependent cutoff on recovery.
+  for await (const item of await opendir(dir)) {
+    if (item.isDirectory() && STAGE_NAME.test(item.name) && await sameStagedManifest(join(dir, item.name), info))
+      return true;
+  }
+  return false;
+}
+
+async function checkProjectManifestLinks(dir, stage, original) {
+  const path = join(dir, 'manifest.json');
+  const info = await lstat(path, { bigint: true });
+  check(sameManifest(original, info));
+  if (info.nlink === 1n) return;
+  // POSIX link-then-unlink can briefly (or after interruption, persistently)
+  // leave the winner's staging name. Never accept an unrelated second link.
+  check(!WINDOWS && info.nlink === 2n);
+  if (stage ? await sameStagedManifest(stage, info) : await hasMaplessStage(dir, info)) return;
+  const after = await lstat(path, { bigint: true });
+  check(sameManifest(info, after) && after.nlink === 1n);
+}
+
+async function verify(plan, { bytes: manifestBytes, info }) {
   const found = parse(manifestBytes);
   const dir = plan.base.directory;
   let stage;
   if (plan.map) {
     stage = dirname(found.paths.steps);
-    check(dirname(stage) === dir && /^\.finish-[a-zA-Z0-9]{6}$/.test(basename(stage)));
-    await privateDir(stage);
+    check(dirname(stage) === dir && STAGE_NAME.test(basename(stage)));
+    await checkDir(stage);
   }
   const paths = pathsFor(plan, stage);
   check(isDeepStrictEqual(paths, found.paths));
@@ -213,49 +274,62 @@ async function verify(plan, manifestBytes) {
   const expected = { ...plan.base, paths, annotated_sha256 };
   check(manifestBytes.equals(json(expected)));
   await unchanged(plan);
+  await checkProjectManifestLinks(dir, stage, info);
   return expected;
 }
 
+async function stageManifest(plan, stage) {
+  await checkDir(stage);
+  const paths = pathsFor(plan, stage);
+  const annotated_sha256 = plan.map ? await annotate(plan, paths) : null;
+  const result = { ...plan.base, paths, annotated_sha256 };
+  const pending = join(stage, 'manifest.json');
+  await writeNew(pending, json(result));
+  await unchanged(plan);
+  return { result, pending };
+}
+
 async function publish(plan, dest) {
-  const stage = await mkdtemp(join(plan.base.directory, GENERATION));
-  let committed = false;
-  let uncertainMove = false;
+  const stage = await createStage(plan.base.directory);
+  let keepStage = false;
   try {
-    if (process.platform === 'win32') await privateDir(stage);
-    const paths = pathsFor(plan, stage);
-    const annotated_sha256 = plan.map ? await annotate(plan, paths) : null;
-    const result = { ...plan.base, paths, annotated_sha256 };
-    const pending = join(stage, 'manifest.json');
-    if (process.platform === 'win32') windowsPrivate.writeNewPrivateFile(pending, json(result));
-    else await writeFile(pending, json(result), PRIVATE_FILE);
-    await unchanged(plan);
-    // Atomic no-clobber commit. Concurrent finishers can compute independently; only
-    // one generation is reachable. A process killed before link cannot block a retry.
-    try {
-      if (process.platform === 'win32') windowsPrivate.moveNewPrivateFile(pending, dest);
-      else await link(pending, dest);
-    }
+    const { result, pending } = await stageManifest(plan, stage);
+    try { await commit(pending, dest); }
     catch (err) {
       if (err.code === 'EEXIST') return await verify(plan, await terminal(dest));
       // The helper could have moved the manifest before its acknowledgement
       // was lost. Never delete outputs referenced by a possible winner.
-      uncertainMove = process.platform === 'win32';
+      keepStage = WINDOWS;
       throw err;
     }
-    committed = true;
-    if (process.platform !== 'win32') await unlink(pending).catch(() => {});
+    keepStage = !!plan.map;
+    if (!WINDOWS) await unlink(pending).catch(() => {});
     return result;
   } finally {
-    if (!uncertainMove && (!committed || !plan.map)) await rm(stage, { recursive: true, force: true }).catch(() => {});
+    if (!keepStage) await rm(stage, { recursive: true, force: true }).catch(() => {});
   }
 }
 
-/** Verify the sealed state and return the published manifest (absolute paths, null for absent outputs). */
+async function sealedPlan(dir, state) {
+  const source = await sealed(dir, state);
+  return prepare(dir, source.state, source.state_sha256);
+}
+
+// Strict read-only fallback for discovery during a POSIX link-then-unlink
+// commit. Absence or invalid evidence never enters the publisher.
+export async function inspectStagedPublication(dir, state) {
+  try {
+    await checkDir(dir);
+    const published = await terminal(join(dir, 'manifest.json'));
+    check(published !== undefined);
+    return await verify(await sealedPlan(dir, state), published);
+  } catch { throw failure(); }
+}
+
 export async function finishRecording(dir, state) {
   try {
-    await privateDir(dir);
-    const source = await sealed(dir, state);
-    const plan = await prepare(dir, source.state, source.state_sha256);
+    await checkDir(dir);
+    const plan = await sealedPlan(dir, state);
     const dest = join(dir, 'manifest.json');
     const found = await terminal(dest);
     return found === undefined ? await publish(plan, dest) : await verify(plan, found);

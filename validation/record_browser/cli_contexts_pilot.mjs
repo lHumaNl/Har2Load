@@ -17,9 +17,7 @@ assert(args.length === 3 && args.every(x => path.isAbsolute(x)), 'supply absolut
 const [mcp, sdk, chromium] = args;
 const { join } = path;
 const root = fileURLToPath(new URL('../../', import.meta.url));
-const hook = join(root, 'skills/har2load-record/scripts/context-hook.cjs');
 const recorder = join(root, 'skills/har2load-record/bin/har2load-record');
-await access(hook, constants.R_OK);
 await access(recorder, constants.X_OK);
 const pkg = JSON.parse(await readFile(join(path.dirname(mcp), 'package.json')));
 assert(pkg.name === '@playwright/mcp' && pkg.version === '0.0.86' && path.basename(mcp) === 'cli.js');
@@ -28,11 +26,9 @@ const { StdioClientTransport } = await import(pathToFileURL(join(sdk, 'dist/esm/
 process.umask(0o077);
 await mkdir(join(root, 'workspaces'), { recursive: true, mode: 0o700 });
 const dir = await mkdtemp(join(root, 'workspaces/cli-contexts-'));
-const home = join(dir, 'registry');
-await mkdir(home);
 const tmp = await realpath(await mkdtemp('/tmp/h2lp-')); // short Unix socket and Chromium temp paths on Darwin
 const env = { PATH: process.env.PATH, HOME: dir, TMPDIR: tmp, XDG_CACHE_HOME: tmp,
-  PWTEST_SOCKETS_DIR: tmp, HAR2LOAD_RECORD_HOME: home };
+  PWTEST_SOCKETS_DIR: tmp };
 // Exercise the real shebang with only Node discoverable by the recorder.
 const nodeOnly = join(dir, 'bin');
 await mkdir(nodeOnly); await symlink(process.execPath, join(nodeOnly, 'node'));
@@ -46,6 +42,13 @@ function event(s) { evidence.events.push(s); stage = s; }
 const check = (v, msg) => { if (!v) throw Error(msg); };
 const limited = (p, ms) => Promise.race([p, delay(ms, null, { ref: false }).then(() => { throw Error('deadline'); })]);
 const scenario = 'Parallel checkout';
+const unsafeTool = 'browser_run_code_unsafe';
+const receipts = {
+  start: /^h2l1:[a-f0-9]{32}:start:[1-9]\d*$/,
+  step: /^h2l1:[a-f0-9]{32}:step:[1-9]\d*$/,
+  stop: /^h2l1:[a-f0-9]{32}:stop:[1-9]\d*:2:0:0$/, // Two completed requests per clean fixture.
+  abort: /^h2l1:[a-f0-9]{32}:abort$/,
+};
 function cli(args, denial = null) {
   const began = performance.now();
   return new Promise((resolve, reject) => {
@@ -54,10 +57,10 @@ function cli(args, denial = null) {
         try {
           const exit = error ? error.code : 0;
           check(Number.isInteger(exit) && !error?.signal, 'CLI did not exit normally');
-          const reply = JSON.parse(stdout);
+          const reply = args[0] === 'bootstrap-path' && !exit ? stdout.replace(/\n$/, '') : JSON.parse(stdout);
           evidence.cmds.push({ args, began, ended: performance.now(), exit, reply });
           check(!stderr && exit === (denial ? 2 : 0), 'unexpected CLI exit/stderr');
-          if (denial) check([denial].flat().includes(reply.error), 'unexpected refusal reason');
+          if (denial) assert.equal(reply.error, denial);
           resolve(reply);
         } catch (e) { reject(e); }
       });
@@ -96,12 +99,11 @@ async function setup(f) {
   f.dir = join(dir, f.name); await mkdir(f.dir);
   await new Promise((ok, fail) => f.site.once('error', fail).listen(0, '127.0.0.1', ok));
   f.origin = `http://127.0.0.1:${f.site.address().port}`;
-  const cfg = join(f.dir, 'config.json');
-  await save(cfg, { browser: { browserName: 'chromium', isolated: true, initPage: [hook],
-    launchOptions: { executablePath: chromium, chromiumSandbox: true, headless: true } },
-    network: { allowedOrigins: [f.origin] }, outputDir: f.dir });
-  f.transport = new StdioClientTransport({ command: process.execPath, args: [mcp, '--config', cfg, '--caps=vision'],
-    cwd: f.dir, env, stderr: 'pipe' });
+  f.output = join(f.dir, 'recording');
+  // Both the installed bootstrap and the private output are inside this workspace root.
+  f.transport = new StdioClientTransport({ command: process.execPath, args: [mcp, '--isolated', '--headless',
+    '--executable-path', chromium, '--allowed-origins', f.origin, '--output-dir', f.dir, '--caps=vision',
+    '--codegen', 'none'], cwd: root, env, stderr: 'pipe' });
   f.transport.stderr.resume();
   f.client = new Client({ name: `context-pilot-${f.name}`, version: '1' });
   await limited(f.client.connect(f.transport), 10000);
@@ -112,14 +114,40 @@ async function tool(f, name, args) {
   if (r.isError) { await save(join(f.dir, 'tool-error.json'), r); throw Error(`${name} returned error`); }
   return r.content.filter(x => x.type === 'text').map(x => x.text).join('\n');
 }
-async function blank(f) {
-  const snapshot = await tool(f, 'browser_snapshot', {});
-  const contexts = [...new Set(snapshot.match(/\bctx_[a-f0-9]{32}\b/g) || [])];
-  if (!snapshot.includes('about:blank') || contexts.length !== 1) {
-    await save(join(f.dir, 'unexpected-blank.json'), { snapshot });
-    throw Error('blank snapshot did not identify one context');
-  }
-  return contexts[0];
+async function hostResult(f, args, pattern) {
+  const text = await tool(f, unsafeTool, args);
+  // Only the leading host Result is authoritative; never mine page text or echoed source.
+  const match = /^### Result\n("[^"\r\n]*")(?=\n### |$)/.exec(text);
+  check(match, 'missing scalar host result');
+  const value = JSON.parse(match[1]);
+  assert.match(value, pattern);
+  return value;
+}
+async function blank(f, filename) {
+  return hostResult(f, { filename }, /^ctx_[a-f0-9]{32}$/);
+}
+async function acknowledge(f, pending, op, status, step) {
+  assert.deepEqual([pending.context, pending.id, pending.scenario, pending.status],
+    [f.context, f.id, scenario, `awaiting_${op}`]);
+  const action = pending.mcp_action;
+  assert.deepEqual(Object.keys(action).sort(), ['code', 'sha256', 'tool']);
+  assert.equal(action.tool, unsafeTool);
+  assert.equal(sha(action.code), action.sha256);
+  const receipt = await hostResult(f, { code: action.code }, receipts[op]);
+  const ack = await cli(['ack', '--id', f.id, '--receipt', receipt]);
+  assert.deepEqual([ack.context, ack.id, ack.scenario, ack.status, ack.step_number, ack.step_label],
+    [f.context, f.id, scenario, status, step, f.labels[step - 1]]);
+  return receipt;
+}
+async function start(f) {
+  const pending = await cli(['start', '--context', f.context, '--output-dir', f.output, scenario, '--step', f.labels[0]]);
+  assert.match(pending.id, /^rec_[a-f0-9]{32}$/);
+  f.id = pending.id;
+  await acknowledge(f, pending, 'start', 'recording', 1);
+}
+async function mark(f) {
+  const pending = await cli(['step', '--id', f.id, f.labels[1]]);
+  await acknowledge(f, pending, 'step', 'recording', 2);
 }
 async function navigate(f) {
   await tool(f, 'browser_navigate', { url: `${f.origin}/` });
@@ -128,9 +156,10 @@ async function navigate(f) {
   check(f.ref, 'missing Submit ref');
 }
 async function privateTool(f, name, args) {
-  const result = await tool(f, name, args);
-  check(result.includes(`(./${args.filename})`) && !result.includes(f.origin) && !result.includes(f.body), 'expected private file reference');
-  return privateBytes(join(f.dir, args.filename), f.dir);
+  const file = join(f.dir, args.filename), filename = path.relative(root, file);
+  const result = await tool(f, name, { ...args, filename });
+  check(result.includes(`(${filename})`) && !result.includes(f.origin) && !result.includes(f.body), 'expected private file reference');
+  return privateBytes(file, f.dir);
 }
 async function privateBytes(file, parent) {
   const st = await lstat(file);
@@ -155,17 +184,21 @@ async function gate(f) {
   assert.deepEqual(f.hits, [['GET', '/', ''], ['POST', '/submit', f.name]]);
 }
 async function closeSeal(f) {
-  const parent = join(home, f.context);
+  const parent = f.output;
   const sealed = JSON.parse(await privateBytes(join(parent, 'state.json'), parent));
   const raw = await privateBytes(join(parent, 'raw.har'), parent);
   assert.deepEqual([sealed.id, sealed.context, sealed.status, sealed.close_prepared, sealed.capture_sha256, sealed.capture_bytes],
     [f.id, f.context, 'closed', true, sha(raw), raw.length]);
+  assert.deepEqual([sealed.capture_identity_policy, sealed.last_receipt, sealed.request_count, sealed.pending_count, sealed.failed_count],
+    ['project_export_at_stop_ack_v1', f.stopReceipt, 2, 0, 0]);
   return { sha256: sealed.capture_sha256, bytes: sealed.capture_bytes };
 }
 async function verify(f, finish) {
   const { paths, status } = finish;
   check(status === 'recorded', `clean fixture did not record: ${status}`);
-  const readArtifact = key => privateBytes(paths[key], home);
+  assert.equal(finish.directory, f.output);
+  assert.deepEqual(JSON.parse(await privateBytes(join(f.output, 'manifest.json'), f.output)), finish);
+  const readArtifact = key => privateBytes(paths[key], f.output);
   const [raw, ann, side] = await Promise.all(['raw', 'annotated', 'steps'].map(readArtifact));
   assert.deepEqual([finish.id, finish.context, finish.capture_sha256, finish.capture_bytes, finish.annotated_sha256, finish.steps_sha256],
     [f.id, f.context, sha(raw), raw.length, sha(ann), sha(side)]);
@@ -190,29 +223,29 @@ async function verify(f, finish) {
   return { context: f.context, id: f.id, origin: f.origin, paths, status, labels: f.labels, hits: f.hits.length,
     browser: rawHar.log.browser, raw_sha256: sha(raw), annotated_sha256: sha(ann), steps_sha256: sha(side), terminal_sha256: sha(f.body) };
 }
-async function interrupt(f, withGet) {
-  const context = await blank(f);
-  check(pair.every(x => x.context !== context), 'unexpected reused context');
-  const started = await cli(['start', '--context', context, 'Disconnect control', '--step', 'Open control']);
-  const id = started.id;
-  assert.equal(started.context, context);
-  const priorHits = f.hits.length;
-  if (withGet) {
-    await navigate(f);
-    const body = await privateTool(f, 'browser_network_request', { index: 1, part: 'response-body', filename: 'interrupted-get.html' });
-    check(body.equals(Buffer.from(f.html)), 'incomplete interrupted fixture GET');
-  }
-  assert.deepEqual(f.hits.slice(priorHits), withGet ? [['GET', '/', '']] : []);
-  event(`${f.name}:SDK close without prepare-close or browser_close`);
-  await limited(f.client.close(), 10000);
-  f.client = null;
-  const reply = await cli(['finish', '--id', id], ['NOT_FINALIZABLE', 'CLOSE_REQUIRED']);
-  const observed = await cli(['status', '--id', id]);
-  check(observed.id === id && observed.context === context && ['unavailable', 'unreachable', 'aborted'].includes(observed.status),
-    'interrupted context must not be finalizable');
-  await assert.rejects(lstat(join(home, context, 'manifest.json')), { code: 'ENOENT' });
-  return { context, id, finish_error: reply.error, status: observed.status, manifest_absent: true, requests: f.hits.length - priorHits,
-    ...(withGet ? { complete_GET_sha256: sha(f.html) } : {}) };
+async function abortControl(f, bootstrap) {
+  const control = { ...f, context: await blank(f, bootstrap), output: join(f.dir, 'abandoned'), labels: ['Abort control'] };
+  check(pair.every(other => other.context !== control.context), 'expected fresh abort context');
+  await start(control);
+  const pending = await cli(['abort', '--id', control.id]);
+  const receipt = await acknowledge(control, pending, 'abort', 'aborted', 1);
+  await tool(control, 'browser_close', {});
+  const refusal = await cli(['finish', '--id', control.id], 'MCP_STOP_ACK_REQUIRED');
+  await assert.rejects(lstat(join(control.output, 'manifest.json')), { code: 'ENOENT' });
+  return { id: control.id, context: control.context, receipt, finish_error: refusal.error };
+}
+async function finalize(f) {
+  await gate(f);
+  const pending = await cli(['prepare-close', '--id', f.id]);
+  await cli(['finish', '--id', f.id], 'MCP_STOP_ACK_REQUIRED');
+  f.stopReceipt = await acknowledge(f, pending, 'stop', 'closed', 2);
+  const seal = await closeSeal(f); // Pinned at stop ACK, not at browser_close or finish.
+  await tool(f, 'browser_close', {});
+  const finish = await cli(['finish', '--id', f.id]);
+  const checked = await verify(f, finish);
+  assert.deepEqual(await cli(['finish', '--id', f.id]), finish);
+  assert.deepEqual(await closeSeal(f), seal);
+  return { ...checked, seal };
 }
 const pair = [fixture('alpha'), fixture('bravo')], [a, b] = pair;
 async function listing(expected) {
@@ -225,65 +258,39 @@ async function listing(expected) {
 }
 try {
   evidence.inputs.harness_sha256 = sha(await readFile(fileURLToPath(import.meta.url)));
-  evidence.inputs.hook_sha256 = sha(await readFile(hook));
+  const bootstrap = await cli(['bootstrap-path']);
+  assert.equal(bootstrap, join(path.dirname(recorder), '../scripts/mcp-bootstrap.js'));
+  evidence.inputs.bootstrap_sha256 = sha(await readFile(bootstrap));
   evidence.inputs.recorder_sha256 = sha(await readFile(recorder));
-  for (const f of pair) { await setup(f); f.context = await blank(f); }
+  for (const f of pair) { await setup(f); f.context = await blank(f, bootstrap); }
   assert.notEqual(a.context, b.context);
-  const free = async () => (await cli(['contexts'])).contexts.map(row => row.context).sort();
-  assert.deepEqual(await free(), pair.map(f => f.context).sort());
   assert.deepEqual((await cli(['list'])).recordings, []);
-  await cli(['start', '--context', `ctx_${'0'.repeat(32)}`, scenario, '--step', a.labels[0]], 'UNKNOWN_CONTEXT');
-  await Promise.all(pair.map(async f => {
-    event(`${f.name}:start`);
-    const result = await cli(['start', '--context', f.context, scenario, '--step', f.labels[0]]);
-    check(result.id && result.context === f.context, 'start identity mismatch');
-    f.id = result.id;
-  }));
+  const started = await Promise.allSettled(pair.map(start));
+  for (const result of started) if (result.status === 'rejected') throw result.reason;
   const starts = evidence.cmds.filter(c => c.args[0] === 'start' && c.exit === 0);
   check(starts.length === 2 && Math.max(...starts.map(c => c.began)) < Math.min(...starts.map(c => c.ended)),
     'distinct-context CLI processes must overlap');
   assert.notEqual(a.id, b.id);
-  assert.deepEqual(await free(), []);
-  await cli(['start', '--context', a.context, scenario, '--step', 'Duplicate'], 'ALREADY_CLAIMED');
-  await cli(['finish', '--id', b.id], 'CLOSE_REQUIRED');
+  await cli(['finish', '--id', b.id], 'MCP_STOP_ACK_REQUIRED');
   await listing([[a, 1, 'recording'], [b, 1, 'recording']]);
   await navigate(a);
-  await cli(['step', '--id', a.id, a.labels[1]]);
+  await mark(a);
   await navigate(b);
   await listing([[a, 2, 'recording'], [b, 1, 'recording']]);
   await tool(a, 'browser_click', { element: 'Submit', target: a.ref });
-  await cli(['step', '--id', b.id, b.labels[1]]);
+  await mark(b);
   await tool(b, 'browser_click', { element: 'Submit', target: b.ref });
   for (const f of pair) {
-    await gate(f);
-    event(`${f.name}:prepare-close`);
-    const armed = await cli(['prepare-close', '--id', f.id]);
-    assert.deepEqual([armed.id, armed.context, armed.close_prepared], [f.id, f.context, true]);
-    await tool(f, 'browser_close', {});
-    const seal = await closeSeal(f);
-    event(`${f.name}:finish-and-verify`);
-    const finish = await cli(['finish', '--id', f.id]);
-    const checked = await verify(f, finish);
-    const repeat = await cli(['finish', '--id', f.id]);
-    assert.deepEqual(await verify(f, repeat), checked);
-    assert.deepEqual(await closeSeal(f), seal);
-    evidence.results[f.name] = { ...checked, seal };
+    evidence.results[f.name] = await finalize(f);
     if (f === a) await listing([[a, 2, 'recorded'], [b, 2, 'recording']]);
   }
   const proofs = Object.values(evidence.results);
   for (const key of ['raw_sha256', 'annotated_sha256', 'steps_sha256', 'terminal_sha256'])
     assert.notEqual(proofs[0][key], proofs[1][key]);
   for (const k of ['raw','annotated','steps']) assert.notEqual(proofs[0].paths[k], proofs[1].paths[k]);
-  event('late-start negative control');
-  const late = await blank(a);
-  check(pair.every(f => f.context !== late), 'expected fresh context after browser_close');
-  assert.deepEqual(await free(), [late]);
-  await navigate(a);
-  assert.deepEqual(await free(), []);
-  await cli(['start', '--context', late, scenario, '--step', 'Late'], 'CONTEXT_NOT_FRESH');
   await listing([[a, 2, 'recorded'], [b, 2, 'recorded']]);
-  await tool(a, 'browser_close', {});
-  evidence.interruptions = { after_GET: await interrupt(b, true), idle: await interrupt(a, false) };
+  evidence.abort_control = await abortControl(a, bootstrap);
+  for (const f of pair) assert.deepEqual(f.hits, [['GET', '/', ''], ['POST', '/submit', f.name]]);
   await save(join(dir, 'proof.json'), { result: 'PASS', ...evidence });
   console.log('PASS', dir);
 } catch (e) {
