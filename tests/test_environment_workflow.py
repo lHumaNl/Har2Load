@@ -103,7 +103,7 @@ def test_converted_capture_enters_a_new_workspace_before_generation(tmp_path, ca
 
 
 @pytest.mark.parametrize("old_version", [
-    "0.19.0a1", "0.20.0a1", "0.20.0a2", "0.20.0a3", "0.20.0a4",
+    "0.19.0a1", "0.20.0a1", "0.20.0a2", "0.20.0a3", "0.20.0a4", "0.20.0a5",
 ])
 def test_prior_audited_workspace_reads_without_migration(tmp_path, monkeypatch, old_version):
     with monkeypatch.context() as patch:

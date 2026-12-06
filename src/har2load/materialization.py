@@ -5,6 +5,7 @@ Authorization prerequisite, upload and compressed body. Cookies use native jars.
 model remain immutable. Managed-header and constant-folding decisions are explicit.
 """
 
+import json
 import re
 from typing import cast
 from urllib.parse import quote, quote_plus, urlsplit, urlunsplit
@@ -13,11 +14,11 @@ from har2load.binding_locations import BindingLocations, SourceViews
 from har2load.cookies import COOKIE_POLICY
 from har2load.domain import Capture, Diagnostic, Exchange, Grouping, Har2LoadError, JSONValue
 from har2load.generation_types import NativeGroup, NativeRequest, RequestPlan
+from har2load.json_token_spans import json_token_spans
 from har2load.media import mime_signature
 from har2load.parameters import ParameterModel
-from har2load.presentation import resolve_pointer
 from har2load.serialization import canonical_bytes
-from har2load.values import MAX_TEXT_BYTES, check_text, parse_json_text
+from har2load.values import MAX_TEXT_BYTES, check_text
 
 MAX_REQUESTS = 1000
 MAX_TOTAL_BODY_BYTES = 4 * MAX_TEXT_BYTES
@@ -104,47 +105,6 @@ def _encoded(text: str, replacements: dict[int, str]) -> str:
             raise _bad("GENERATION_LIMIT")
         parts[position] = name + "=" + encoded
     return "&".join(parts)
-
-
-def _json_bytes(value: JSONValue) -> bytes:
-    """Measure canonical scalar leaves before serializing an amplified JSON tree."""
-    size = 0
-
-    def measure(item: JSONValue) -> None:
-        nonlocal size
-        if isinstance(item, (dict, list)):
-            size += 2 + max(0, len(item) - 1)
-            if size > MAX_TEXT_BYTES:
-                raise _bad("GENERATION_LIMIT")
-            if isinstance(item, dict):
-                for key, child in item.items():
-                    size += len(canonical_bytes(key)) + 1
-                    measure(child)
-            else:
-                for child in item:
-                    measure(child)
-        else:
-            size += len(canonical_bytes(item))
-        if size > MAX_TEXT_BYTES:
-            raise _bad("GENERATION_LIMIT")
-
-    measure(value)
-    return canonical_bytes(value)
-
-
-def _set_pointer(document: JSONValue, pointer: str, value: JSONValue) -> JSONValue:
-    if not pointer:
-        return value
-    parent, _, encoded_key = pointer.rpartition("/")
-    container = resolve_pointer(document, parent)
-    key = encoded_key.replace("~1", "/").replace("~0", "~")
-    if isinstance(container, list):
-        container[int(key)] = value
-    elif isinstance(container, dict):
-        container[key] = value
-    else:
-        raise _bad("GENERATION_BINDING_INVALID")
-    return document
 
 
 class _Request:
@@ -257,15 +217,7 @@ class _Request:
         text, media = body.text, self.views.media(self.exchange.id)
         check_text(text)
         if media == "application/json" or media.endswith("+json"):
-            document = parse_json_text(text)
-            replacements = self.bindings_for("request_json")
-            for binding in replacements:
-                document = _set_pointer(
-                    document, cast(str, _object(binding["location"])["pointer"]),
-                    self.value(binding),
-                )
-            encoded = _json_bytes(document) if replacements else text.encode("utf-8")
-            kind = "json"
+            encoded, kind = self.json_body(text), "json"
         elif media == "application/x-www-form-urlencoded":
             if re.search(r"%(?![0-9a-fA-F]{2})", text):
                 raise _bad("GENERATION_BODY_UNSUPPORTED")
@@ -277,6 +229,28 @@ class _Request:
         if len(encoded) > MAX_TEXT_BYTES:
             raise _bad("GENERATION_LIMIT")
         return encoded, kind, body.mime_type or media
+
+    def json_body(self, text: str) -> bytes:
+        bindings = {cast(str, _object(b["location"])["pointer"]): b
+                    for b in self.bindings_for("request_json")}
+        spans = json_token_spans(text, bindings)
+        parts: list[bytes] = []
+        size = position = 0
+        for span in spans:
+            literal = text[position:span.start].encode("utf-8")
+            value = self.value(bindings[span.pointer])
+            token = (json.dumps(value, ensure_ascii=False).encode("utf-8")
+                     if isinstance(value, str) else canonical_bytes(value))
+            size += len(literal) + len(token)
+            if size > MAX_TEXT_BYTES:
+                raise _bad("GENERATION_LIMIT")
+            parts.extend((literal, token))
+            position = span.end
+        tail = text[position:].encode("utf-8")
+        if size + len(tail) > MAX_TEXT_BYTES:
+            raise _bad("GENERATION_LIMIT")
+        parts.append(tail)
+        return b"".join(parts)
 
     def text_body(self, text: str) -> bytes:
         bindings = sorted(self.bindings_for("request_text"),

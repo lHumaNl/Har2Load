@@ -4,12 +4,14 @@ Property contracts were inspected in Apache JMeter rel/v5.5 source; see metadata
 XML structure is not evidence of native loading, wire parity, or runtime safety.
 """
 
+from __future__ import annotations
+
 import io
 import re
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator
-from dataclasses import replace
-from typing import cast
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, cast
 from urllib.parse import urlsplit
 
 from har2load import jmeter_arguments, jmeter_labels, jmeter_native_runtime
@@ -38,6 +40,9 @@ from har2load.runtime_types import (
     RUNTIME_STATUS_POLICY,
     RuntimePlan,
 )
+
+if TYPE_CHECKING:
+    from har2load.jmeter_json_extractor import Candidate
 
 ARTIFACT = "jmeter/scenario.jmx"
 TARGET = "jmeter"
@@ -71,16 +76,45 @@ class _Rejected(Exception):
     """Only fixed diagnostic codes cross the generation boundary."""
 
 
+@dataclass
+class _RuntimePlacement:
+    plan: RequestPlan
+    configs: dict[tuple[str, str], str]
+    selection: tuple[Candidate, ...]
+
+    @classmethod
+    def prepare(cls, plan: RequestPlan, *, ordinary: bool, json_extractor: str
+                ) -> _RuntimePlacement:
+        if plan.runtime is None:
+            return cls(plan, {}, ())
+        model = plan.runtime
+        selected: tuple[Candidate, ...] = ()
+        if json_extractor == "native":
+            from har2load.jmeter_json_extractor import split
+
+            runtime.validate_runtime(model)
+            model, selected = split(model, reserved_names=plan.jmeter_reserved_names)
+        if selected:
+            ids = {v["id"] for v in model.variables}
+            order = plan.jmeter_variable_order
+            plan = replace(plan, runtime=model, jmeter_variable_order=(
+                tuple(v for v in order if v in ids) if order is not None else None))
+        prepare = jmeter_native_runtime.pending_configs if ordinary else runtime.prepare
+        return cls(plan, prepare(model, MAX_GENERATED_BYTES), selected)
+
+
 class JMeterGenerator:
     """Build all samplers or return a blocked target with no partial artifact."""
 
     def __init__(self, *, host_defaults: bool = False, legacy_sampler_labels: bool = False,
                  include_query: bool = False, argument_mode: str = "auto",
                  environment_aliases: dict[str, str] | None = None,
-                 udv_groups: dict[str, list[str]] | None = None) -> None:
+                 udv_groups: dict[str, list[str]] | None = None,
+                 json_extractor: str = "strict") -> None:
         self.host_defaults = host_defaults
         self.environment_aliases = environment_aliases
         self.udv_groups = udv_groups
+        self.json_extractor = json_extractor
         self.legacy_sampler_labels = legacy_sampler_labels
         self.include_query = include_query and not legacy_sampler_labels
         self.argument_mode = "raw" if legacy_sampler_labels else argument_mode
@@ -92,6 +126,7 @@ class JMeterGenerator:
             metadata["environment_policy"] = environment.POLICY
             metadata["sampler_field_policy"] = "native_editable_v1"
             metadata["cache_policy"] = "clear_each_iteration_v1"
+            metadata["json_extractor_requested"] = self.json_extractor
             limits = cast(list[JSONValue], metadata["limitations"])
             if plan.runtime:
                 limits.remove(runtime.ASSEMBLY_LIMITATION)
@@ -105,6 +140,9 @@ class JMeterGenerator:
         if any(item.severity == "error" for item in diagnostics):
             return TargetBuild(TARGET, diagnostics=diagnostics, metadata=metadata)
         try:
+            if self.json_extractor not in ("strict", "native") or (
+                    self.json_extractor == "native" and self.environment_aliases is None):
+                raise _Rejected("JMETER_OPTIONS_INVALID")
             if self.udv_groups is not None and self.environment_aliases is None:
                 raise _Rejected("JMETER_UDV_GROUPS_REQUIRE_ENVIRONMENT")
             if plan.jmeter_layout is not None:
@@ -114,24 +152,24 @@ class JMeterGenerator:
             if plan.jmeter_layout is not None and self.legacy_sampler_labels:
                 raise _Rejected("JMETER_LAYOUT_INVALID")
             native = self.environment_aliases is not None
-            prepare = jmeter_native_runtime.pending_configs if native else runtime.prepare
-            configs = prepare(plan.runtime, MAX_GENERATED_BYTES) if plan.runtime else {}
+            runtime_work = _RuntimePlacement.prepare(plan, ordinary=native,
+                                                     json_extractor=self.json_extractor)
             root, mappings = _document(plan, legacy_sampler_labels=self.legacy_sampler_labels,
                                        include_query=self.include_query,
                                        native_fields=native,
                                        argument_mode=("raw" if self.environment_aliases is not None
                                                       else self.argument_mode))
-            if plan.runtime is not None:
-                placement.attach_plan(root, plan, configs, mappings, native=native)
+            if runtime_work.plan.runtime is not None:
+                placement.attach_plan(root, runtime_work.plan, runtime_work.configs, mappings,
+                                      native=native)
             if self.environment_aliases is not None:
-                plain = environment.lower(root, plan, self.environment_aliases, self.udv_groups,
-                                          self.argument_mode, mappings)
-                if plan.runtime is not None:
-                    finalized = jmeter_native_runtime.prepare_native(
-                        plan.runtime, MAX_GENERATED_BYTES, plain_binding_ids=plain)
-                    _install_configs(root, configs, finalized)
-                if plan.runtime is None and self.argument_mode != "raw":
-                    _editable_tables(root, plan, mappings, self.argument_mode, reserve=0)
+                self._ordinary(root, plan, mappings, self.environment_aliases, runtime_work)
+                metadata["native_json_extractor_count"] = len(runtime_work.selection)
+                if runtime_work.selection:
+                    cast(list[JSONValue], metadata["limitations"]).append(
+                        "Native JSONPath exports JMeter text, not typed response tokens; "
+                        "source types, duplicate-key handling and numeric precision can differ "
+                        "from strict extraction. See extraction_policy in source maps.")
                 if sum(1 for _ in root.iter()) > MAX_DOCUMENT_NODES:
                     raise _Rejected("JMETER_OUTPUT_LIMIT")
             elif self.host_defaults:
@@ -145,19 +183,40 @@ class JMeterGenerator:
             return TargetBuild(TARGET, diagnostics=(*diagnostics, diagnostic), metadata=metadata)
         return TargetBuild(TARGET, {ARTIFACT: data}, tuple(mappings), diagnostics, metadata)
 
+    def _ordinary(self, root: ET.Element, plan: RequestPlan, maps: list[dict[str, JSONValue]],
+                  aliases: dict[str, str], work: _RuntimePlacement) -> None:
+        if plan.runtime is None:
+            environment.lower(root, plan, aliases, self.udv_groups, self.argument_mode, maps)
+            if self.argument_mode != "raw":
+                _editable_tables(root, plan, maps, self.argument_mode, reserve=0)
+            return
+        model = work.plan.runtime
+        assert model is not None
+        producers = [node for node in root.iter() if node.tag in {
+            "JSR223Sampler", "JSR223PreProcessor", "JSR223PostProcessor"}]
+        if work.selection:
+            from har2load.jmeter_json_extractor import attach
 
-def _install_configs(root: ET.Element, pending: dict[tuple[str, str], str],
-                     finalized: dict[tuple[str, str], str]) -> None:
+            attach(root, plan.runtime, work.selection, maps)
+        plain = environment.lower(root, plan, aliases, self.udv_groups, self.argument_mode, maps)
+        programs = jmeter_native_runtime.prepare_native(model, MAX_GENERATED_BYTES,
+                                                       plain_binding_ids=plain)
+        _install_configs(producers, work.configs, programs)
+
+
+def _install_configs(producers: list[ET.Element], pending: dict[tuple[str, str], str],
+                     finalized: dict[tuple[str, str], jmeter_native_runtime.Program]) -> None:
     """Resolve each generated lifecycle parameter token exactly once, before serialization."""
     if pending.keys() != finalized.keys():
         raise _Rejected("JMETER_RUNTIME_PLAN_INVALID")
     values = {token: finalized[event] for event, token in pending.items()}
-    for node in root.iter():
-        if node.tag in {"JSR223Sampler", "JSR223PreProcessor", "JSR223PostProcessor"}:
-            prop = node.find("stringProp[@name='parameters']")
-            if prop is None or prop.text not in values:
-                raise _Rejected("JMETER_RUNTIME_PLAN_INVALID")
-            prop.text = values.pop(prop.text)
+    for node in producers:
+        prop = node.find("stringProp[@name='parameters']")
+        script = node.find("stringProp[@name='script']")
+        if script is None or prop is None or prop.text not in values:
+            raise _Rejected("JMETER_RUNTIME_PLAN_INVALID")
+        program = values.pop(prop.text)
+        prop.text, script.text = program.parameters, program.script
     if values:
         raise _Rejected("JMETER_RUNTIME_PLAN_INVALID")
 

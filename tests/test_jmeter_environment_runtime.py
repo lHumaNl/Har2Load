@@ -14,6 +14,19 @@ from tests.test_jmeter_runtime import config, plan, prop
 from tests.test_jmeter_sources import external
 
 
+@pytest.mark.parametrize(("kind", "expected"), [
+    ("string", '{"x":"${token}"}'), ("integer", '{"x":${token}}'),
+])
+def test_json_only_export_uses_declared_name_and_destination_quotes(kind, expected):
+    declaration = {**external(key="INPUT"), "value_type": kind}
+    root = tree(plan(declaration))
+    node, = root.iter("HTTPSamplerProxy")
+    assert node.findtext(".//stringProp[@name='Argument.value']") == expected
+    producer, = root.iter("JSR223Sampler")
+    var, = config(producer)["variables"]
+    assert var["json_export"] == kind and "native_fields" not in var
+
+
 def test_authored_business_plan_keeps_opaque_source_and_bindings_with_environment() -> None:
     source = "emit('v1', 'https://example.invalid/${opaque}')"
     original = _layout(authored(source))

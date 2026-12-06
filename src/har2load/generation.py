@@ -151,7 +151,7 @@ def _validate_runtime_maps(
 def _target(
     name: str, plan: RequestPlan, scenario: dict[str, JSONValue], host_layout: str | None,
     include_query: bool, argument_mode: str, har_order: bool,
-    config: UdvConfig | None,
+    config: UdvConfig | None, json_extractor: str,
 ) -> TargetBuild:
     extensions = cast(
         dict[str, JSONValue], scenario.get("target_extensions", TargetExtensions.empty())
@@ -178,7 +178,8 @@ def _target(
     if host_layout is None:
         built = JMeterGenerator(include_query=include_query, argument_mode=argument_mode,
                                 environment_aliases=config.aliases if config else {},
-                                udv_groups=config.groups if config else None).generate(prepared)
+                                udv_groups=config.groups if config else None,
+                                json_extractor=json_extractor).generate(prepared)
         return replace(built, metadata={**built.metadata, "host_layout_requested": "grouped_udv",
             "host_layout_fallback": None, "udv_config_sha256": config.sha256 if config else None,
             "host_layout": "grouped_udv" if built.files else "not_generated"})
@@ -358,12 +359,17 @@ class GenerationBuilder:
         base_report: ReportArtifact, targets: tuple[str, ...],
         initial_cookies: tuple[str, ...] = (), *, host_layout: str | None = None,
         include_query: bool = False, argument_mode: str = "auto",
-        udv_config: Path | None = None,
+        udv_config: Path | None = None, json_extractor: str = "strict",
     ) -> GenerationArtifact:
         if (not targets or len(set(targets)) != len(targets)
                 or any(t not in TARGETS for t in targets)):
             raise Har2LoadError("GENERATION_TARGET_INVALID", "Invalid target selection.", 2)
         selected = tuple(target for target in TARGETS if target in targets)
+        grouped_jmeter = "jmeter" in selected and host_layout is None
+        if json_extractor not in ("strict", "native") or (
+                json_extractor == "native" and not grouped_jmeter):
+            raise Har2LoadError("JMETER_OPTIONS_INVALID",
+                                "Native JSON extraction requires ordinary JMeter generation.", 2)
         if (type(include_query) is not bool or argument_mode not in ("auto", "editable", "raw")
                 or "jmeter" not in selected and (include_query or argument_mode != "auto")):
             raise Har2LoadError("JMETER_OPTIONS_INVALID", "Invalid JMeter generation options.", 2)
@@ -388,7 +394,7 @@ class GenerationBuilder:
                    else GENERATION_PROFILE)
         har_order = grouping.ordered_exchange_ids == tuple(ex.id for ex in capture.exchanges)
         builds = tuple(_target(target, plan, snapshot.scenario, host_layout, include_query,
-                               argument_mode, har_order, config)
+                               argument_mode, har_order, config, json_extractor)
                        for target in selected)
         files = {path: data for build in builds for path, data in build.files.items()}
         if any(not path.startswith(build.target + "/")

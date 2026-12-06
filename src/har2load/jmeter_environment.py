@@ -11,6 +11,7 @@ from har2load import (
     jmeter_arguments,
     jmeter_hosts,
     jmeter_native_fields,
+    jmeter_native_runtime,
     jmeter_presentation,
     jmeter_runtime,
     jmeter_udv_groups,
@@ -230,6 +231,8 @@ def lower(root: ET.Element, plan: RequestPlan, aliases: dict[str, str],
     jmeter_presentation.finalize(root, mappings)
     plain_bindings: set[str] = set()
     if layout.dynamic:
+        assert plan.runtime is not None
+        direct = jmeter_native_runtime.json_exports(plan.runtime)
         bounds = jmeter_native_fields.FieldBounds(plan.runtime)
         # Count the actual raw rows, headers, processors, cache and panels first.
         available = jmeter.MAX_DOCUMENT_NODES - sum(1 for _ in root.iter())
@@ -242,7 +245,8 @@ def lower(root: ET.Element, plan: RequestPlan, aliases: dict[str, str],
             relative = replace(dynamic, url=relative_path(dynamic.url))
             request = layout.requests[identifier]
             representation = jmeter_native_fields.render(
-                node, request, relative, layout.names, mode, budget=budget, bounds=bounds)
+                node, request, relative, layout.names, mode, budget=budget, bounds=bounds,
+                direct_json=direct)
             maps[identifier]["argument_representation"] = representation
             if representation == "editable":
                 # GET rows consume query slots. POST rows consume only body slots:

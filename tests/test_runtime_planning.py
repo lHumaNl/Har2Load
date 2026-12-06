@@ -62,7 +62,22 @@ def test_json_templates_preserve_type_and_unbound_decimal_precision():
     plan = GenerationPlanner().build(*values)
     assert not plan.diagnostics
     assert plan.runtime.requests[1].body.parts == (
-        '{"precise":9007199254740993.5,"same":7,"x":', RuntimeSlot("b", "v", "json"), "}")
+        '{"x":', RuntimeSlot("b", "v", "json"), ',"same":7,"precise":9007199254740993.5}')
+
+
+def test_slots_replace_only_whole_tokens_in_source_order() -> None:
+    prefix = '\r\n{"z": [ "雪🌱", "\\u96eA", "\\/", -0.00e+1 ], "a/b~": [\r\n\t'
+    middle, suffix = ', "old", ', ']}\r\n'
+    values = fixture({"method": "POST", "postData": {"mimeType": "application/json",
+        "text": prefix + '"\\u006fld"' + middle + '"old"' + suffix}})
+    bindings = values[2]["parameters"]["bindings"]
+    bindings[0]["location"] = {"area": "request_json", "pointer": "/a~1b~0/2"}
+    bindings.append({**bindings[0], "id": "early",
+                     "location": {"area": "request_json", "pointer": "/a~1b~0/0"}})
+    plan = GenerationPlanner().build(*values)
+    assert not plan.diagnostics
+    assert plan.runtime.requests[1].body.parts == (
+        prefix, RuntimeSlot("early", "v", "json"), middle, RuntimeSlot("b", "v", "json"), suffix)
 
 
 def test_text_literal_and_dynamic_spans_never_shift_offsets():
@@ -147,13 +162,13 @@ def test_root_json_scalar_destination(value, value_type):
     assert plan.runtime.requests[1].body.parts == (RuntimeSlot("b", "v", "json"),)
 
 
-def test_runtime_plan_limits_expansion_before_full_json_template(monkeypatch):
+def test_runtime_plan_limits_preserved_utf8_bytes_not_character_count(monkeypatch):
     import har2load.runtime_planning as module
 
     values = fixture({"method": "POST", "postData": {"mimeType": "application/json",
         "text": json.dumps({"a": "雪" * 20, "b": "old"}, ensure_ascii=False)}})
     values[2]["parameters"]["bindings"][0]["location"] = {"area": "request_json", "pointer": "/b"}
-    monkeypatch.setattr(module, "MAX_RUNTIME_FIELD_BYTES", 100)
+    monkeypatch.setattr(module, "MAX_RUNTIME_FIELD_BYTES", 70)
     plan = GenerationPlanner().build(*values)
     assert any(d.code == "GENERATION_RUNTIME_LIMIT" for d in plan.diagnostics)
 

@@ -150,6 +150,9 @@ def parser() -> argparse.ArgumentParser:
     generate.add_argument("--workspace", required=True, type=Path)
     generate.add_argument("--revision", type=int)
     generate.add_argument("--target", choices=("both", "jmeter", "loadrunner"), default="both")
+    generate.add_argument("--jmeter-json-extractor", choices=("strict", "native"), default="strict",
+                          help="Use JMeter JSONPath text for eligible JSON-only bindings "
+                               "or retain strict source-type validation (default)")
     generate.add_argument("--sampler-label-query", action="store_true",
                           help="Include readable URL query fields in private JMeter labels")
     generate.add_argument("--jmeter-arguments", choices=("auto", "editable", "raw"), default="auto",
@@ -258,6 +261,7 @@ def main(argv: list[str] | None = None) -> int:
                 initial_cookies=tuple(args.initial_cookie),
                 host_layout=args.host_layout, include_query=args.sampler_label_query,
                 argument_mode=args.jmeter_arguments, udv_config=args.udv_config,
+                json_extractor=args.jmeter_json_extractor,
             )
             if result["status"] == "error":
                 exit_code = 3

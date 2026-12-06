@@ -2,9 +2,11 @@
 
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
 from typing import cast
 from xml.sax.saxutils import escape
 
+from har2load import jmeter_compact_reset
 from har2load import jmeter_extensions as extensions
 from har2load import jmeter_runtime as runtime
 from har2load import jmeter_sources as sources
@@ -64,19 +66,34 @@ def _slots(plan: RuntimePlan) -> Iterator[tuple[str, RuntimeSlot]]:
                     yield request.id, part
 
 
+def json_exports(plan: RuntimePlan) -> dict[str, str]:
+    """Use the declared name when no raw-value consumer can see the JSON encoding."""
+    if extensions.enabled(plan):
+        return {}  # Authored code can read thread variables, not just declared slot locations.
+    uses: dict[str, set[str]] = defaultdict(set)
+    for _, slot in _slots(plan):
+        uses[slot.variable_id].add(slot.encoding)
+    return {cast(str, v["id"]): cast(str, v["value_type"]) for v in plan.variables
+            if uses.get(cast(str, v["id"])) == {"json"}}
+
+
 def _variables(plan: RuntimePlan, plain_binding_ids: frozenset[str]) -> Iterator[_Row]:
     derived: dict[str, dict[str, str]] = defaultdict(dict)
     headers: dict[str, list[str]] = defaultdict(list)
     declarations = cast(list[_Row], runtime._variables(plan))
     names = {cast(str, var["id"]): cast(str, var["name"]) for var in declarations}
+    direct = json_exports(plan)
     for _, slot in _slots(plan):
-        if slot.encoding != "text" and slot.binding_id not in plain_binding_ids:
+        if (slot.variable_id not in direct and slot.encoding != "text"
+                and slot.binding_id not in plain_binding_ids):
             derived[slot.variable_id][slot.encoding] = field_name(names[slot.variable_id],
                                                                   slot.encoding)
         if slot.encoding == "header":
             headers[slot.variable_id].append(slot.binding_id)
     for var in declarations:
         identifier = cast(str, var["id"])
+        if identifier in direct:
+            var["json_export"] = direct[identifier]
         if identifier in derived:
             var["native_fields"] = cast(JSONValue, derived[identifier])
         if identifier in headers:
@@ -143,29 +160,48 @@ def pending_configs(plan: RuntimePlan, budget: int) -> dict[_Key, str]:
     """Reserve only occupied scripts. Caller must replace every token before serialization."""
     _validate(plan)
     blocks = declarations(plan, "jmeter", "blocks")
-    keys = dict.fromkeys(key for key, _, _ in _placements(plan, plan.variables,
-                                                          plan.extractors, blocks))
+    keys: dict[_Key, bool] = {}
+    for key, kind, row in _placements(plan, plan.variables, plan.extractors, blocks):
+        reset_only = (key[0] == "before_request" and kind == "variables"
+                      and _placement(row["initialize"]) != key)
+        keys[key] = keys.get(key, True) and reset_only
     _check_keys(plan, keys)
     if extensions.enabled(plan):
-        keys = {_SETUP: None, **keys}
-    if sum(_SETUP_BYTES if key == _SETUP else _SCRIPT_BYTES for key in keys) > budget:
+        keys = {_SETUP: False, **keys}
+    reserved = sum(jmeter_compact_reset.MIN_SCRIPT_BYTES if small else
+                   _SETUP_BYTES if key == _SETUP else _SCRIPT_BYTES for key, small in keys.items())
+    if reserved > budget:
         raise runtime.RuntimeRejected("JMETER_OUTPUT_LIMIT")
     return {key: str(i) for i, key in enumerate(keys)}
 
 
+@dataclass(frozen=True)
+class Program:
+    script: str
+    parameters: str
+
+
 def prepare_native(plan: RuntimePlan, budget: int, *,
-                   plain_binding_ids: frozenset[str] = frozenset()) -> dict[_Key, str]:
+                   plain_binding_ids: frozenset[str] = frozenset()) -> dict[_Key, Program]:
     """Encode occupied events; explicitly editable native form rows use plain exports."""
     _validate(plan)
     if plain_binding_ids and not plain_binding_ids.issubset(
         slot.binding_id for _, slot in _slots(plan) if slot.encoding == "form"
     ):
         raise runtime.RuntimeRejected(_INVALID)
-    result: dict[_Key, str] = {}
+    result: dict[_Key, Program] = {}
     for key, config in _configs(plan, plain_binding_ids):
-        budget -= _SETUP_BYTES if key == _SETUP else _SCRIPT_BYTES
-        result[key] = runtime._encode_configuration(config, budget)
-        budget -= len(result[key])
+        small = jmeter_compact_reset.script(config) if key[0] == "before_request" else None
+        if small is not None:
+            budget -= len(escape(small).encode("utf-8"))
+            if budget < 0:
+                raise runtime.RuntimeRejected("JMETER_OUTPUT_LIMIT")
+            result[key] = Program(small, "")
+        else:
+            budget -= _SETUP_BYTES if key == _SETUP else _SCRIPT_BYTES
+            parameters = runtime._encode_configuration(config, budget)
+            budget -= len(parameters)
+            result[key] = Program(extensions.SETUP_SCRIPT if key == _SETUP else SCRIPT, parameters)
     return result
 
 
@@ -200,7 +236,18 @@ _EXPORT = r'''def derived = { v, value, encoding ->
     encoding == 'path' ? encoded.replace('+', '%20') : encoded
 }
 def publish = { v, value, ok ->
-    vars.put(v.name, scalarText(value))
+    def text = scalarText(value)
+    if (v.json_export == 'string') {
+        // The quotes live in Body Data. Ordinary Unicode text needs no transformation.
+        if (text.indexOf('"') >= 0 || text.indexOf('\\') >= 0 ||
+            text.toCharArray().any { (int) it < 32 }) {
+            def quoted = jsonScalar(value)
+            text = quoted.substring(1, quoted.length() - 1)
+        }
+    } else if (v.json_export && !ok) {
+        text = jsonScalar(value) // A failed numeric/boolean/null binding is a quoted marker.
+    }
+    vars.put(v.name, text)
     v.native_fields?.each { encoding, name -> vars.put(name, derived(v, value, encoding)) }
     state.values[v.id] = [ok: ok, value: value]
 }

@@ -62,7 +62,7 @@ extraction, complete verified VuGen projects,
 runnable bundle export/handoff/redaction,
 per-workspace native validation, and replay. Both JMeter and LoadRunner
 remain required for the first complete release. Alpha workspaces are not a stable
-interchange format. Version `0.20.0a5` writes workspace schema `2.1` with scenario
+interchange format. Version `0.20.0a6` writes workspace schema `2.1` with scenario
 schema `1.5` by default; declaring a [JMeter business layout](#declared-jmeter-business-layout)
 requires an explicit upgrade to scenario `1.6`. Existing `0.2.0a1` workspaces/scenario `1.1` remain readable and support
 their previous edits; parameters require an explicit `upgrade_parameters` change.
@@ -522,8 +522,8 @@ unresolved request conflicts block generation. Response-only conflicts remain in
 the evidence report but do not block this request-only profile.
 
 Literal variables may be bound to exact request locations. JSON bindings retain
-scalar types and decimal precision; only JSON bodies with a binding are structurally
-reserialized. Unbound body bytes and unaffected query/form occurrences retain their
+scalar types and decimal precision; only the selected scalar token is replaced.
+Unbound body bytes and unaffected query/form occurrences retain their
 recorded spelling. A path replacement is encoded as one segment. Selected HAR query
 and form arrays preserve order, duplicate names and empty values. Text replacements
 use the recorded character spans. Raw HAR bytes and scenario revisions never change.
@@ -755,10 +755,18 @@ For example, a GET `/items?page=1` with a binding on `page` has Path `/items`
 and a Parameters row `page` = `${pageNumber}`. A POST keeps its URL query in
 Path; its form fields appear in Parameters or its text/JSON in Body Data.
 Editable dynamic rows use JMeter's native form encoding (`*` literal, `~` as `%7E`);
-use `raw` when the declared runtime percent-encoding is required. Typed JSON,
-escaped path segments and safe header values can refer to `H2L_field_…`
-variables formed when the source variable changes. A JSON reference represents a
-**complete JSON value**: do not add another pair of quotes. Do not use the
+use `raw` when the declared runtime percent-encoding is required. A JSON binding
+replaces **only the selected value token**: neighboring Cyrillic, existing `\u` escapes,
+whitespace, key order and number spelling stay as recorded in the selected body.
+If a literal and a reference in the same sampler property cannot be combined
+without JMeter interpreting the literal as an expression or escape, generation
+refuses that field rather than rewriting the other JSON tokens.
+A JSON-only variable appears as `"${buildingId}"` for a string or `${buildingId}`
+for an integer. The producer escapes string contents when needed; numeric failure
+exports a quoted error marker rather than invalid JSON. When a variable also feeds
+another field, or authored code may read it raw, the JSON slot instead uses a separate
+`H2L_field_json_…` reference representing a complete JSON token (no extra quotes).
+Escaped path segments and safe header values can also have derived exports. Do not use the
 `H2L_field_` prefix for your own variable or input names. Literal-only models
 still fold immutable values; `${…}` refers to **runtime** bindings. If the
 worst-case substitutions cannot fit the 1 MiB runtime field budget, generation
@@ -771,6 +779,19 @@ still affect repeated requests **within** an iteration. No `Prepare request`
 script overwrites the editable fields. Lifecycle, extraction and explicitly
 authored scripts may still appear on the requests where they are needed.
 Existing output files are not changed; regenerate to a new directory.
+
+**JSON Extractor for editable plans.** For a native JSONPath producer, pass
+`--jmeter-json-extractor native` on both `generate --check` and `generate --output`.
+This is an output policy for ordinary JMeter generation, not a model edit.
+Eligible simple body paths use a native JSON Extractor with short guards, without a
+generic Base64 dispatcher for that extraction. See `targets.jmeter.native_json_extractor_count`
+and the source maps rather than assuming every declared selector was converted.
+Unsupported cases keep the strict implementation. The authoring skill selects
+`native` for ordinary editable plans; the standalone CLI default is `strict`:
+unlike the typed reader, native JSONPath returns **text**. For example, a JSON string
+`"123"` and the number `123` can produce the same JMeter variable. Use `strict`
+when the response's exact type, parsing rules or numeric precision are significant.
+Neither option changes the type of the original request destination.
 
 **Redirects:** `har2load inspect --workspace WS --section redirects` looks for
 later requests matching an HTTP 301/302/303/307/308 target (`Location` and/or
@@ -911,7 +932,7 @@ uniqueness across the whole recording.
 
 ### Compose independent JMeter use cases
 
-Use the `0.20.0a5` CLI with 2–16 **trusted local output directories** from `generate --output`,
+Use the `0.20.0a6` CLI with 2–16 **trusted local output directories** from `generate --output`,
 each containing a generated JMeter plan, its report and completion manifest. For a common
 plan, generate these source bundles specifically with `--host-layout defaults` or `literal`;
 the composer does not combine independently editable Target/Base panels. For example,
@@ -936,7 +957,7 @@ The composer qualifies input keys internally; identical exported names such as
 UC, regenerate it, and compose into a new directory. Do not move the module calls
 into one shared thread and expect the same isolation.
 
-Accepted producers are `0.11.0a1` through `0.20.0a1` (alpha-1 releases), `0.20.0a2`, `0.20.0a3`, `0.20.0a4` and `0.20.0a5`; supported profiles are
+Accepted producers are `0.11.0a1` through `0.20.0a1` (alpha-1 releases), `0.20.0a2`, `0.20.0a3`, `0.20.0a4`, `0.20.0a5` and `0.20.0a6`; supported profiles are
 `static_literals_v1` version 1 and `scalar_runtime_v1` version 5 without extensions.
 The CLI verifies source manifests and file digests. Matching hashes detect changes
 relative to a manifest; they do **not** authenticate its author or make an unknown
@@ -1060,16 +1081,18 @@ are not fallback live values. Unbound fields remain capture-derived data.
   still emitted and checked rather than silently discarded.
 - `response_headers` with `name_v1` uses those same variables, bindings and lifecycle;
   header names have no special semantic rules. See the bounded native profile below.
-- JSON extraction distinguishes missing from null and strings from numeric tokens.
+- Strict JSON extraction distinguishes missing from null and strings from numeric tokens.
   Duplicate keys, invalid Unicode, non-scalar results and resource-limit violations
-  fail extraction; no binary-float conversion is used for decimal values.
+  fail extraction; no binary-float conversion is used for decimal values. The opt-in
+  JMeter native JSON Extractor instead applies JMeter JSONPath text semantics.
 - Boundary extraction follows Har2Load's first-left/nearest-right, non-overlapping
   algorithm. It is **not** a direct mapping to LoadRunner's last-left native boundary
   matching. LoadRunner captures the response and uses a controlled scanner.
 - Destinations: exact path/query/form/header/text/JSON locations. JSON success retains
   scalar type; path/query/form encode only the substituted value. Unchanged encoded
-  occurrences keep their spelling. JSON bodies with bindings are structurally
-  serialized; text spans refer to original character offsets.
+  occurrences keep their spelling. JSON slots replace whole value tokens at their
+  original positions without normalizing neighboring JSON; text spans refer to original
+  character offsets.
 - Runtime binding to Content-Type, Content-Encoding, authentication, cookies or
   managed/Connection-nominated headers is blocked. Header names remain static.
   Unsafe live header values become binding error markers, not injected header lines.
@@ -1899,7 +1922,7 @@ include the development wheels only if needed. In the disconnected environment:
 ```sh
 python -m venv .venv
 # Activate the environment, then:
-python -m pip install --no-index --find-links wheelhouse har2load==0.20.0a5
+python -m pip install --no-index --find-links wheelhouse har2load==0.20.0a6
 # Optional development installation:
 python -m pip install --no-index --find-links wheelhouse -r requirements-dev.txt
 python -m pip install --no-index --no-build-isolation --no-deps -e .

@@ -145,6 +145,24 @@ def test_json_literal_binding_remains_numeric_and_does_not_replace_equal_strings
     assert result == {"a/b": Decimal("1000000000000000000.5"), "other": 7, "string": "7"}
 
 
+def test_json_literal_edits_preserve_selected_utf8_and_original_token_spelling() -> None:
+    prefix = ' \t{\r\n "z": [ "雪🌱", "\\u96eA", -0.000e+01, "\\/" ],\r\n "a\\u002fb": ['
+    suffix = ', "old", "${untrusted}"]\r\n} \r\n'
+    values = fixture({"method": "POST", "postData": {
+        "mimeType": "application/json", "text": prefix + '"old"' + suffix}})
+    literal(values[2], values[0], "request_json", 'Москва"\r\n\\b', pointer="/a~1b/0")
+    plan = build(values)
+    assert not plan.diagnostics
+    assert plan.requests[0].body == (prefix + r'"Москва\"\r\n\\b"' + suffix).encode("utf-8")
+
+
+def test_root_literal_keeps_outer_whitespace() -> None:
+    values = fixture({"method": "POST", "postData": {"mimeType": "application/json",
+                                                      "text": "\r\n\t false  \r\n"}})
+    literal(values[2], values[0], "request_json", True, "boolean", pointer="")
+    assert build(values).requests[0].body == b"\r\n\t true  \r\n"
+
+
 def test_managed_headers_are_omitted_with_explicit_decisions():
     values = fixture({"headers": [{"name": "Host", "value": "captured.invalid"},
                                    {"name": "Connection", "value": "X-Remove"},

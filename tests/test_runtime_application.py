@@ -7,7 +7,8 @@ from har2load.application import Application
 from har2load.cli import main
 
 
-def setup(tmp_path, *, value_type="string", selector=None, area="response_body", unused=False):
+def setup(tmp_path, *, value_type="string", selector=None, area="response_body", unused=False,
+          consumer_body=None):
     app = Application()
     source = tmp_path / "source.har"
     value = {"string": "recorded", "integer": 7, "number": 1.5, "boolean": True,
@@ -19,7 +20,8 @@ def setup(tmp_path, *, value_type="string", selector=None, area="response_body",
                                   "text": json.dumps({"id": value})}}},
         {"request": {"method": "POST", "url": "https://example.invalid/next",
                      "postData": {"mimeType": "application/json",
-                                  "text": json.dumps({"id": value})}},
+                                  "text": consumer_body if consumer_body is not None
+                                  else json.dumps({"id": value})}},
          "response": {"status": 200}},
     ]}}))
     workspace = tmp_path / "workspace"

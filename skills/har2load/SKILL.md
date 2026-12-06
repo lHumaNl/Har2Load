@@ -23,7 +23,7 @@ language. Do not require the user to run `import` before invoking this skill.
   [review.md](references/review.md); do not import, apply, generate outputs or edit files.
 - Read [intake.md](references/intake.md) before interpreting multiple recordings.
 - Read [cli.md](references/cli.md) before invoking the tool; it defines discovery,
-  commands, continuation and recovery for 0.20.0a5, including how to check HTTP/1 compatibility
+  commands, continuation and recovery for 0.20.0a6, including how to check HTTP/1 compatibility
   before import and how to organize the generated JMeter variables.
 - Read [model.md](references/model.md) before authoring a changeset.
 - **Load-test handoff:** unless the engineer opts out, include a private Fiddler
@@ -185,9 +185,13 @@ Regular Expression Extractor when a pattern is needed. Attach the extractor to
 the producing sampler. Name it `varName <<< ExtractorType` (e.g.
 `taskId <<< JSON Extractor`) and set its default to `ERROR_varName`.
 Use JSR223 only for a transformation or selection the native components cannot
-express reliably; document why. The CLI's current scalar runtime uses JSR223:
-do not imply it generates native extractors or merely replace a post-processor
-while consumers still depend on that runtime's state.
+express reliably; document why. For ordinary editable JMeter authoring, pass
+`--jmeter-json-extractor native` on **both** check and output, unless the
+engineer needs strict response typing/precision; then use `strict` instead.
+Explain that eligible native paths use JMeter text semantics. Do not apply
+this option to historical composition inputs.
+Inspect the actual JSON Extractor count and source maps, report any strict
+fallback, and never just delete a processor that other consumers depend on.
 
 For authored multi-output extractors and JSR223 Pre/PostProcessors use ordered
 names without spaces, e.g. `taskId,taskJob <<< JSR223 PostProcessor`. With no

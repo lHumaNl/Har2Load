@@ -3,7 +3,7 @@
 Contents: [Discovery](#locate-the-executable) · [Recipes](#exact-command-recipes) ·
 [Responses](#read-responses-accurately) · [Recovery](#writes-failures-and-resuming)
 
-Baseline: Har2Load **0.20.0a5**, new workspace schema 2.1, default scenario schema 1.5;
+Baseline: Har2Load **0.20.0a6**, new workspace schema 2.1, default scenario schema 1.5;
 `upgrade_jmeter_layout` explicitly enables 1.6.
 Existing 0.11.0a1/0.12.0a1 workspaces need no migration. The 0.11.0a1 CLI
 cannot compose; 0.12.0a1 can compose but has no `--shared-steps FILE`.
@@ -132,6 +132,11 @@ Check the `Test Plan` root and the plan-scoped HTTP Cache Manager (`clearEachIte
 enabled). In ordinary plans edit the native request fields, not a Groovy
 request builder: GET parameters in Parameters, POST query in Path, body in
 Body Data or form rows. Guarded raw fallback and literal-only folding still apply.
+For ordinary editable JMeter authoring with this skill, add
+`--jmeter-json-extractor native` to both generation commands. Verify the count
+in the target metadata and the extractor/consumer locations in `report.json`.
+Native results are text; keep the default `strict` when response type or numeric
+precision must not be coerced. Neither policy rewrites the rest of the JSON body.
 Optional `--udv-config FILE` organizes generated variables, not their values:
 `{"schema_version":"1.0","aliases":{"https://example.test:8443":"visor"},"groups":{"Browser":["userAgent"]}}`.
 Only name variables that exist in the plan; unassigned variables stay in their

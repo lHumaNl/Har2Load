@@ -128,12 +128,20 @@ _UNKNOWN = FieldBounds()
 
 
 def template(value: RuntimeTemplate, names: dict[str, str], *,
-             bounds: FieldBounds = _UNKNOWN) -> str:
+             bounds: FieldBounds = _UNKNOWN, direct_json: dict[str, str] | None = None) -> str:
     """Serialize a single field (including a header); never substitute model values."""
     parts = _normalized(value)
     if sum(map(bounds.size, parts)) > MAX_RUNTIME_FIELD_BYTES:
         raise EnvironmentRejected(_LIMIT)
-    return "".join(p if isinstance(p, str) else _reference(p, names, p.encoding) for p in parts)
+    def field(part: _Part) -> str:
+        if isinstance(part, str):
+            return part
+        if part.encoding == "json" and direct_json and part.variable_id in direct_json:
+            expression = _reference(part, names, "text")
+            return f'"{expression}"' if direct_json[part.variable_id] == "string" else expression
+        return _reference(part, names, part.encoding)
+
+    return "".join(map(field, parts))
 
 
 def _query(value: RuntimeTemplate) -> RuntimeTemplate | None:
@@ -246,14 +254,15 @@ def _replace(sampler: ET.Element, prepared: ET.Element, path: str) -> None:
 
 def render(sampler: ET.Element, request: NativeRequest, relative: RuntimeRequest,
            names: dict[str, str], mode: str, *, budget: arguments.NodeBudget | None = None,
-           bounds: FieldBounds = _UNKNOWN) -> str:
+           bounds: FieldBounds = _UNKNOWN, direct_json: dict[str, str] | None = None) -> str:
     """Install path/body/table only. Optional node budget is headroom above the full raw layout."""
     if mode not in {"auto", "editable", "raw"}:
         raise EnvironmentRejected("JMETER_ARGUMENT_MODE_INVALID")
     path = template(relative.url, names, bounds=bounds)
     if request.id != relative.id or not path.startswith("/"):
         raise EnvironmentRejected(_INVALID)
-    body = template(relative.body, names, bounds=bounds) if relative.body is not None else None
+    body = (template(relative.body, names, bounds=bounds, direct_json=direct_json)
+            if relative.body is not None else None)
     if (request.body is None) != (body is None):
         raise EnvironmentRejected(_INVALID)
     prepared = ET.Element("HTTPSamplerProxy")

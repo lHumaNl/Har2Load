@@ -14,6 +14,7 @@ from har2load.binding_locations import BindingLocations, SourceViews
 from har2load.domain import Capture, Diagnostic, Grouping, Har2LoadError, JSONValue
 from har2load.extensions import TargetExtensions
 from har2load.generation_types import NativeRequest, RequestPlan
+from har2load.json_token_spans import json_token_spans
 from har2load.materialization import RequestMaterializer
 from har2load.parameters import ParameterModel
 from har2load.runtime_types import (
@@ -24,7 +25,6 @@ from har2load.runtime_types import (
     RuntimeTemplate,
 )
 from har2load.serialization import canonical_bytes
-from har2load.values import parse_json_text
 
 _CONTROL_HEADERS = frozenset({
     "host", "content-length", "connection", "keep-alive", "transfer-encoding", "te",
@@ -123,27 +123,14 @@ def _url(request: NativeRequest, bindings: list[dict[str, JSONValue]]) -> Runtim
 
 
 def _json(
-    output: _Template, value: JSONValue, replacements: dict[str, dict[str, JSONValue]],
-    pointer: str = "",
+    output: _Template, text: str, replacements: dict[str, dict[str, JSONValue]],
 ) -> None:
-    if pointer in replacements:
-        output.add(_slot(replacements[pointer], "json"))
-    elif isinstance(value, (dict, list)):
-        output.add("{" if isinstance(value, dict) else "[")
-        keys = sorted(value) if isinstance(value, dict) else range(len(value))
-        for index, key in enumerate(keys):
-            if index:
-                output.add(",")
-            if isinstance(value, dict):
-                name = cast(str, key)
-                output.add(canonical_bytes(name).decode() + ":")
-                token, child = name.replace("~", "~0").replace("/", "~1"), value[name]
-            else:
-                token, child = str(key), value[cast(int, key)]
-            _json(output, child, replacements, pointer + "/" + token)
-        output.add("}" if isinstance(value, dict) else "]")
-    else:
-        output.add(canonical_bytes(value).decode())
+    position = 0
+    for span in json_token_spans(text, replacements):
+        output.add(text[position:span.start])
+        output.add(_slot(replacements[span.pointer], "json"))
+        position = span.end
+    output.add(text[position:])
 
 
 def _body(request: NativeRequest, bindings: list[dict[str, JSONValue]]) -> RuntimeTemplate | None:
@@ -155,7 +142,7 @@ def _body(request: NativeRequest, bindings: list[dict[str, JSONValue]]) -> Runti
                      if _obj(b["location"])["area"] == "request_json"}
     text_bindings = [b for b in bindings if _obj(b["location"])["area"] == "request_text"]
     if json_bindings:
-        _json(output, parse_json_text(text), json_bindings)
+        _json(output, text, json_bindings)
     elif text_bindings:
         position = 0
         for binding in sorted(text_bindings, key=lambda b: cast(int, _obj(b["location"])["start"])):

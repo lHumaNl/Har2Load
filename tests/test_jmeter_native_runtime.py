@@ -6,6 +6,7 @@ import xml.etree.ElementTree as ET
 from copy import deepcopy
 from dataclasses import replace
 from hashlib import sha256
+from xml.sax.saxutils import escape
 
 import pytest
 
@@ -25,8 +26,10 @@ from tests.test_jmeter_runtime import config, correlation, plan, prop, resolve_p
 def _attach(candidate: RequestPlan) -> tuple[ET.Element, list[dict[str, JSONValue]]]:
     root, maps = jmeter._document(candidate, legacy_sampler_labels=False, include_query=False,
                                   argument_mode="raw")
-    configs = native.prepare_native(candidate.runtime, MAX_GENERATED_BYTES)
+    configs = native.pending_configs(candidate.runtime, MAX_GENERATED_BYTES)
     placement.attach_plan(root, candidate, configs, maps, native=True)
+    jmeter._install_configs([n for n in root.iter() if n.tag.startswith("JSR223")], configs,
+                            native.prepare_native(candidate.runtime, MAX_GENERATED_BYTES))
     return root, maps
 
 
@@ -36,8 +39,11 @@ def test_sparse_producer_maps_and_native_consumer_with_no_processor(business: bo
     tree, rows = _attach(_layout(candidate) if business else candidate)
     nodes = [node for node in tree.iter() if node.tag.startswith("JSR223")]
     assert len(nodes) == 3
-    assert {(c["event"], (c["request"] or {}).get("id")) for c in map(config, nodes)} == {
-        ("iteration_start", None), ("before_request", "r1"), ("after_response", "r1")}
+    large = [n for n in nodes if prop(n, "parameters")]
+    assert {(c["event"], (c["request"] or {}).get("id")) for c in map(config, large)} == {
+        ("iteration_start", None), ("after_response", "r1")}
+    small, = [n for n in nodes if not prop(n, "parameters")]
+    assert small.tag == "JSR223PreProcessor" and "ERROR_token" in prop(small, "script")
     for row in rows:
         loc = row["locator"]
         node = resolve_path(tree, loc["component_path"], loc.get("request_exchange_id")
@@ -47,7 +53,7 @@ def test_sparse_producer_maps_and_native_consumer_with_no_processor(business: bo
             assert node.tag == "HTTPSamplerProxy" and loc["request_exchange_id"] == "r2"
         if row["kind"] == "reset":
             assert loc["additional_request_exchange_ids"] == ["r1"]
-    assert all(c["request"] in (None, {"id": "r1"}) for c in map(config, nodes))
+    assert all(c["request"] in (None, {"id": "r1"}) for c in map(config, large))
 
 
 def test_request_scoped_invalidation_runs_before_each_sampler_including_idle_ones() -> None:
@@ -78,7 +84,8 @@ def test_only_consumed_derivatives_are_published_on_mark_and_success() -> None:
     original = deepcopy(model)
     configs = native.prepare_native(model, MAX_GENERATED_BYTES)
     assert model == original and list(configs) == [("iteration_start", "")]
-    first, second = json.loads(base64.b64decode(next(iter(configs.values()))))["variables"]
+    program, = configs.values()
+    first, second = json.loads(base64.b64decode(program.parameters))["variables"]
     assert first["native_fields"] == {e: "H2L_field_" + e + "_token"
                                       for e in ("json", "form", "header", "path")}
     assert first["header_bindings"] == ["h"]
@@ -92,7 +99,7 @@ def test_explicit_native_encoding_does_not_compute_an_unused_form_derivative() -
     model = replace(model, requests=(replace(request, url=RuntimeTemplate(("/?q=", slot))),))
     configs = native.prepare_native(model, MAX_GENERATED_BYTES, plain_binding_ids=frozenset({
         "query"}))
-    record, = json.loads(base64.b64decode(next(iter(configs.values()))))["variables"]
+    record, = json.loads(base64.b64decode(next(iter(configs.values())).parameters))["variables"]
     assert record["native_fields"] == {"json": "H2L_field_json_token"}
     with pytest.raises(runtime.RuntimeRejected, match="^JMETER_RUNTIME_PLAN_INVALID$"):
         native.prepare_native(model, MAX_GENERATED_BYTES, plain_binding_ids=frozenset({"b1"}))
@@ -172,7 +179,7 @@ def test_legacy_script_bytes_and_native_budget_boundary() -> None:
         "f8aecb732d7883dd2298104eff5c180ce694de39f7baf7e4d58be4d796197ede")
     model = correlation().runtime
     configs = native.prepare_native(model, MAX_GENERATED_BYTES)
-    budget = len(configs) * native._SCRIPT_BYTES + sum(map(len, configs.values()))
+    budget = sum(len(escape(p.script).encode()) + len(p.parameters) for p in configs.values())
     assert native.prepare_native(model, budget) == configs
     with pytest.raises(runtime.RuntimeRejected, match="^JMETER_OUTPUT_LIMIT$"):
         native.prepare_native(model, budget - 1)
