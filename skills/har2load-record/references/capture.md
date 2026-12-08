@@ -42,6 +42,28 @@ These are launcher examples, **not consecutive workflow steps**. Obtain the
 receipt from the matching MCP action below before `ack`. If policy denies a
 local tool, stop; do not change ACLs, execution policy or browser settings.
 
+**Desktop viewport preflight (discovery and clean run).** Unless the UC specifies
+a device, viewport or responsive breakpoint, use the available desktop area rather
+than recording the narrow layout of the initial window. On your own `about:blank`
+tab, **before `start` and before navigation**:
+
+- In a visible browser with the normal desktop profile, use `browser_evaluate`
+  with `() => [screen.availWidth, screen.availHeight, outerWidth, outerHeight, innerWidth, innerHeight]`.
+  These dimensions are in CSS pixels. To leave room for the title bar and browser
+  controls, subtract `max(0, outer − inner)` from the available dimension on each
+  axis. Pass the resulting positive width and height to `browser_resize` if needed.
+  For example, an available area of 1920×1040 and a frame of 16×88 gives
+  `{"width":1904,"height":952}`. Use the actual VDI display, not these sample numbers.
+- Verify the resulting `innerWidth` and `innerHeight` on the blank tab. Note the
+  effective size in `capture-notes.md` and reuse it for the clean run. If the
+  screen metrics are unavailable or emulated, use the agreed viewport instead.
+  If there is no agreed size and the layout matters, ask the engineer to maximize
+  the visible window or confirm dimensions before recording.
+
+`browser_resize` sets the page viewport; it is not OS Maximize or F11 fullscreen.
+Do not edit MCP configuration, open a second browser, or force fullscreen in the
+page. Keep the viewport stable during the UC unless resizing is a scenario step.
+
 1. **Identify your context.** Run `har2load-record bootstrap-path`. Prefer
    the installed file, even when the CLI working directory is elsewhere.
    Pass its path as the sole `filename` argument to `browser_run_code_unsafe`.

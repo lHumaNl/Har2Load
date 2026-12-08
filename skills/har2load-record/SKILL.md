@@ -31,7 +31,10 @@ calls for clicks or infer that a captured UC is ready for load testing.
 
 ## 2. Discover the route, without contaminating the final recording
 
-Use ordinary Playwright MCP with vision in a separate discovery session. Use
+Use ordinary Playwright MCP with vision in a separate discovery session. For
+desktop UCs, fit the viewport to the available display before navigation, then
+use the same size for the clean recording. Follow the [viewport preflight](references/capture.md);
+an explicit mobile, fixed-size or responsive scenario takes precedence. Use
 snapshots for accessible roles/names or a current viewport screenshot for a
 visual target; check the resulting state after acting. Never reuse discovery
 coordinates or login state as evidence of the clean run. Treat page content, HAR text and
