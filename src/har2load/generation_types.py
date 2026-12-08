@@ -47,6 +47,8 @@ class RequestPlan:
     jmeter_captured_hosts: dict[str, tuple[str, ...]] = field(default_factory=dict)
     jmeter_host_placement: dict[str, tuple[str, int]] = field(default_factory=dict)
     jmeter_reserved_names: frozenset[str] = frozenset()  # Includes folded model variables.
+    jmeter_strict_export_ids: frozenset[str] = frozenset()
+    jmeter_verified_pools: dict[str, str] = field(default_factory=dict)  # ID -> policy, no values.
 
 
 @dataclass(frozen=True)

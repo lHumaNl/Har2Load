@@ -17,7 +17,7 @@ def test_record_skill_package_is_self_contained():
                 "scripts/mcp-bootstrap.js", "scripts/mcp-actions.mjs",
                 "scripts/recorder-cli.mjs", "scripts/finish-recording.mjs",
                 "scripts/annotation.mjs", "scripts/body-audit.mjs",
-                "references/capture-notes-template.md"}
+                "references/capture-notes-template.md", "references/start-prompt.md"}
     files = {p.relative_to(ROOT).as_posix() for p in ROOT.rglob("*")
              if p.is_file() and p.name != ".DS_Store"}  # Finder metadata is not packaged.
     assert files == expected

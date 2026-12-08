@@ -48,7 +48,8 @@ def test_skill_metadata_and_local_resources_are_complete():
             assert target.is_relative_to(SKILL.resolve()) and target.is_file(), link
             references.add(target)
     assert set((SKILL / "references").glob("*.md")) <= references
-    assert not list(SKILL.rglob("*.py"))  # The skill orchestrates the CLI; no hidden runner.
+    # One explicit read-only helper for existing results, never a JMeter runner.
+    assert set(SKILL.rglob("*.py")) == {SKILL / "scripts" / "jtl_summary.py"}
 
 
 def test_documented_cli_recipes_parse_with_the_current_cli(capsys):

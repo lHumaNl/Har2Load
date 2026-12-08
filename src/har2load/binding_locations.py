@@ -11,6 +11,7 @@ from decimal import Decimal
 from typing import cast
 from urllib.parse import parse_qsl, urlsplit
 
+from har2load.change_diagnostics import model_record
 from har2load.domain import Body, Capture, Exchange, Har2LoadError, JSONValue
 from har2load.importer import HarImporter
 from har2load.media import mime_signature
@@ -19,8 +20,10 @@ from har2load.serialization import canonical_bytes
 from har2load.values import MAX_TEXT_BYTES, check_text, matches_type, parse_json_text
 
 
-def _bad(code: str = "BINDING_TARGET_INVALID") -> Har2LoadError:
-    return Har2LoadError(code, "Binding destination is unavailable, incompatible or ambiguous.", 3)
+def _bad(code: str = "BINDING_TARGET_INVALID", *,
+         message: str = "Binding destination is unavailable, incompatible or ambiguous.",
+         location: str | None = None) -> Har2LoadError:
+    return Har2LoadError(code, message, 3, location=location)
 
 
 def _object(value: JSONValue) -> dict[str, JSONValue]:
@@ -265,24 +268,32 @@ class BindingLocations:
         bindings = _objects(parameters.get("bindings", []))
         views = SourceViews(capture, selections)
         json_cache: dict[str, JSONValue] = {}
-        for binding in bindings:
-            variable = variables.get(binding.get("variable_id"))
-            if variable is None:
-                raise _bad()
-            value = self._target(binding, views, json_cache)
-            location = _object(binding["location"])
-            value_type = cast(str, variable["value_type"])
-            if location["area"] == "request_json":
-                if not matches_type(value, value_type):
-                    raise _bad("BINDING_TYPE_MISMATCH")
-            elif value_type == "null":
-                raise _bad("BINDING_TYPE_MISMATCH")
+        for index, binding in enumerate(bindings):
+            with model_record("binding", index, binding, views.exchanges, field="/location"):
+                self._validate_target(binding, variables.get(binding.get("variable_id")),
+                                      views, json_cache)
         for index, left in enumerate(bindings):
             for right in bindings[index + 1:]:
                 if left["exchange_id"] == right["exchange_id"] and self._overlap(
                     _object(left["location"]), _object(right["location"])
                 ):
-                    raise _bad("BINDING_OVERLAP")
+                    raise Har2LoadError("BINDING_OVERLAP", "Final binding destinations overlap.", 3,
+                                        entity_id=cast(str, left["exchange_id"]),
+                                        location="/parameters/bindings")
+
+    def _validate_target(self, binding: dict[str, JSONValue], variable: dict[str, JSONValue] | None,
+                         views: SourceViews, json_cache: dict[str, JSONValue]) -> None:
+        if variable is None:
+            raise _bad(message="Referenced variable does not exist.", location="/variable_id")
+        value = self._target(binding, views, json_cache)
+        location = _object(binding["location"])
+        value_type = cast(str, variable["value_type"])
+        if location["area"] == "request_json":
+            if not matches_type(value, value_type):
+                raise _bad("BINDING_TYPE_MISMATCH", location="/location/pointer",
+                           message="JSON destination does not match the declared scalar type.")
+        elif value_type == "null":
+            raise _bad("BINDING_TYPE_MISMATCH", message="Destination does not accept a null value.")
 
     @staticmethod
     def _url(request: dict[str, JSONValue]) -> str:
@@ -337,11 +348,12 @@ class BindingLocations:
                 try:
                     json_cache[entity] = parse_json_text(body.text)
                 except Har2LoadError:
-                    raise _bad() from None
+                    raise _bad(message="Request body is not a supported JSON document.") from None
             try:
                 return resolve_pointer(json_cache[entity], cast(str, location["pointer"]))
             except Har2LoadError:
-                raise _bad() from None
+                raise _bad(message="JSON pointer does not exist in the selected request body.",
+                           location="/location/pointer") from None
         if area == "request_form" and media == "application/x-www-form-urlencoded":
             pairs = _form(body.text)
             return pairs[self._index(location, len(pairs))][1]
@@ -357,7 +369,8 @@ class BindingLocations:
     def _index(location: dict[str, JSONValue], length: int) -> int:
         index = location.get("index")
         if type(index) is not int or not 0 <= index < length:
-            raise _bad()
+            raise _bad(message="Index does not identify a destination in the selected request.",
+                       location="/location/index")
         return index
 
     @staticmethod

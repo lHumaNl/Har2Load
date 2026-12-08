@@ -534,7 +534,8 @@ class Application:
         safe_checks: list[JSONValue] = [
             {key: item[key] for key in ("variable_id", "extractor_id", "status", "match_count",
                                        "failure_marker", "verification", "source_view",
-                                       "check_kind")}
+                                       "check_kind", "selection_policy", "value_selected")
+             if key in item}
             for item in checks[offset:offset + limit]
         ]
         continuation: JSONValue = None
@@ -688,7 +689,7 @@ class Application:
         targets: tuple[str, ...] = ("jmeter", "loadrunner"),
         initial_cookies: tuple[str, ...] = (), host_layout: str | None = None,
         include_query: bool = False, argument_mode: str = "auto",
-        udv_config: Path | None = None, json_extractor: str = "strict",
+        udv_config: Path | None = None, json_extractor: str | None = None,
     ) -> dict[str, JSONValue]:
         snapshot, capture, grouping = self._load(workspace, revision)
         artifact = self._generation_artifact(
@@ -708,7 +709,7 @@ class Application:
         if len(artifact.diagnostics) > 10:
             data = cast(dict[str, JSONValue], result["data"])
             if (initial_cookies or host_layout is not None or udv_config is not None
-                    or include_query or argument_mode != "auto" or json_extractor != "strict"):
+                    or include_query or argument_mode != "auto" or json_extractor is not None):
                 # inspect recomputes default options, not this flag-specific artifact set.
                 data["diagnostics_continuation"] = None
                 data["diagnostics_complete_in"] = (
@@ -724,7 +725,7 @@ class Application:
         targets: tuple[str, ...],
         initial_cookies: tuple[str, ...] = (), host_layout: str | None = None,
         include_query: bool = False, argument_mode: str = "auto",
-        udv_config: Path | None = None, json_extractor: str = "strict",
+        udv_config: Path | None = None, json_extractor: str | None = None,
     ) -> GenerationArtifact:
         baseline = (self._load(workspace, snapshot.scenario_revision - 1)[0]
                     if snapshot.scenario_revision > 1 else None)
@@ -737,8 +738,15 @@ class Application:
 
 
 def error_response(operation: str, error: Har2LoadError) -> dict[str, JSONValue]:
-    return envelope(
+    result = envelope(
         operation, {}, diagnostics=(Diagnostic(error.code, "error", str(error),
                                                 error.entity_id, error.location),), error=True,
         workspace_id=error.workspace_id, scenario_revision=error.scenario_revision,
     )
+    if operation in ("changes.validate", "changes.apply"):
+        diagnostic = cast(list[dict[str, JSONValue]], result["diagnostics"])[0]
+        if error.operation_index is not None:
+            diagnostic["operation_index"] = error.operation_index
+        if error.record_id is not None:
+            diagnostic["record_id"] = error.record_id
+    return result

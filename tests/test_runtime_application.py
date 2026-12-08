@@ -79,6 +79,12 @@ def test_two_target_scalar_runtime_generation_and_maps(tmp_path, value_type):
             rows = [r for r in report["source_map"] if r["kind"] == kind
                     and r["entity_id"] == entity and r["target"] == target]
             assert len(rows) == 1, rows
+            if target == "jmeter" and kind == "reset" and value_type in {
+                    "string", "integer", "number"}:
+                assert rows[0]["status"] == "not_emitted"
+                assert rows[0]["disposition"] == "no_explicit_reset"
+                assert rows[0]["artifact"] is None and rows[0]["locator"] is None
+                continue
             assert rows[0]["status"] == "generated" and rows[0]["locator"]
             assert rows[0]["artifact_sha256"] == manifest["files"][rows[0]["artifact"]]
         assert report["targets"][target]["profile"] == "scalar_runtime_v1"

@@ -75,11 +75,22 @@ drop requests to manufacture a combined scenario.
 
 ## Choosing from a live response
 
-Ask about the **current UC**, not the field names used in another project.
-For example: “The recorded request uses two items from this response. Does the
-response already contain only eligible items, or what makes an item eligible
-here? Should each iteration draw two distinct items at random from the latest
-response, or is the recorded choice intentional?” Reuse any answers already given.
+Read the **current scenario first**. If it names a specific object, use its stable
+attributes in a predicate and extract the current ID. If it leaves the choice open,
+the agent chooses from the step's purpose, eligible rows and consumer shape; a
+specific row in a HAR proves neither “always this row” nor “always random.” Ask
+only when the choice is material and the evidence cannot resolve it.
+
+| Intent | JMeter design | Har2Load 0.21.0a4 |
+|---|---|---|
+| Exactly one named item | Confirm a unique response match, e.g. `$.items[?(@.kind == 'chosen')].id`, match `1`. | Supported for eligible single scalar exports. |
+| Any one eligible item | Use e.g. `$.items[*].id` if all qualify, otherwise filter first; match `0` draws one. Draw once at the producer and reuse downstream. | `cardinality: random_one` + `json_path_candidates_v1` for eligible direct scalar JSON exports. |
+| All IDs in one comma-separated text field | Match `-1` with Compute concatenation var; reference the `_ALL` export. Keep the random extractor separate if needed. | `all_concat` supports this string, not a JSON array. |
+| Several distinct items or array of objects | Match `-1` retrieves **all matches**, not a random subset. Select the required number of distinct rows; serialize only if needed. | No native collection binding or automatic array builder. |
+
+Never lower an unsupported choice to match `1`, a fixed index, or a generated
+random integer. Surface the capability gap; get agreement before changing the
+job or using a separately scoped authored/manual implementation.
 
 Keep fields from the same selected record together (for example ID and display
 name); never sample each column independently or synthesize an ID. If the use
@@ -95,8 +106,8 @@ field; leave any unproven field unchanged and flag it. Treat “probably” as a
 hypothesis, not approval of eligibility predicates or a shortage policy.
 
 Record confirmed behavior for this UC only. If unanswered, leave that decision
-open and continue independent work. The scalar analyzer can check a named
-path, not implement filtering, random row selection or concurrency control.
+open and continue independent work. Har2Load verifies eligible scalar pools and emits
+the declared choice in JMX; it does not draw during preparation or control concurrency.
 
 ## Bounded parameter choices
 

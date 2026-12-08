@@ -9,6 +9,11 @@ Use it only for a separately identified proposed changeset check against HEAD,
 recording the actual revision; never present it as historical-revision validation.
 `generate --check` is read-only but recomputes output: distinguish it from inspecting
 the actual delivered files, especially when initial-cookie options differ.
+For an already delivered native-editable JMeter bundle, use `review exchanges`
+with that bundle and workspace. Compare its reported revision with the requested
+one; stop on mismatch. Supply both original HAR and selection directory only for
+an exact direct derivative. Follow the [pinned review pages](cli.md#explicit-selection-and-exchange-review);
+a project's private path or a raw-to-selected index map is not public handoff data.
 Likewise, `compose jmeter --check` checks the ordered source directories and labels;
 use the supplied `--shared-steps FILE` only for an authorized shared-step check.
 It does not verify an already delivered derived directory. Never create or edit a plan,

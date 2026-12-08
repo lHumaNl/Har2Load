@@ -13,8 +13,9 @@ from decimal import Decimal
 from typing import NoReturn, Self, cast
 from urllib.parse import urlsplit
 
-from har2load import jmeter_layout
+from har2load import change_diagnostics, jmeter_layout
 from har2load.binding_locations import BindingLocations
+from har2load.change_diagnostics import lookup as _lookup
 from har2load.domain import Capture, Exchange, Grouping, Har2LoadError, JSONValue
 from har2load.extensions import TargetExtensions
 from har2load.parameters import ParameterModel
@@ -88,30 +89,15 @@ def _integer(value: JSONValue, minimum: int) -> int:
     return value
 
 
-def _pointer(value: JSONValue) -> str:
-    pointer = _text(value, _MAX_POINTER, blank=True)
-    _require(not pointer or pointer.startswith("/"))
-    _require(re.search(r"~(?![01])", pointer) is None)
-    return pointer
-
-
-def _lookup(value: JSONValue, pointer: str) -> JSONValue:
-    for part in pointer.split("/")[1:] if pointer else []:
-        token = part.replace("~1", "/").replace("~0", "~")
-        if isinstance(value, dict) and token in value:
-            value = value[token]
-        elif isinstance(value, list) and re.fullmatch(r"0|[1-9][0-9]*", token):
-            index = int(token)
-            _require(index < len(value))
-            value = value[index]
-        else:
-            _invalid()
-    return value
-
-
 def _reference(value: dict[str, JSONValue]) -> None:
-    _text(value.get("exchange_id"))
-    _pointer(value.get("location"))
+    exchange, pointer = value.get("exchange_id"), value.get("location")
+    if not isinstance(exchange, str) or not exchange.strip():
+        raise Har2LoadError("SCENARIO_INVALID", "Expected an exchange ID.", 3,
+                            location="/exchange_id")
+    if (not isinstance(pointer, str) or len(pointer) > _MAX_POINTER
+            or pointer and not pointer.startswith("/") or re.search(r"~(?![01])", pointer)):
+        raise Har2LoadError("SCENARIO_INVALID", "Expected a bounded RFC 6901 JSON pointer.", 3,
+                            location="/location")
 
 
 def _choice(value: dict[str, JSONValue]) -> None:
@@ -165,12 +151,14 @@ def _change_document(value: JSONValue) -> dict[str, JSONValue]:
     _text(document["rationale"], _MAX_RATIONALE)
     evidence, operations = _array(document["evidence"]), _array(document["operations"])
     _require(0 < len(evidence) <= _MAX_EVIDENCE and 0 < len(operations) <= _MAX_OPERATIONS)
-    for item in evidence:
-        reference = _object(item)
-        _require(reference.keys() == _REFERENCE_KEYS)
-        _reference(reference)
-    for operation in operations:
-        _operation(operation)
+    for index, item in enumerate(evidence):
+        with change_diagnostics.parsing(f"/evidence/{index}"):
+            reference = _object(item)
+            _require(reference.keys() == _REFERENCE_KEYS)
+            _reference(reference)
+    for index, operation in enumerate(operations):
+        with change_diagnostics.parsing(f"/operations/{index}", index):
+            _operation(operation)
     return document
 
 
@@ -186,7 +174,9 @@ class ChangeSet:
     def parse(cls, value: JSONValue) -> Self:
         try:
             document = deepcopy(_change_document(value))
-        except Har2LoadError:
+        except Har2LoadError as exc:
+            if exc.code == "CHANGE_INVALID":
+                raise
             raise Har2LoadError(
                 "CHANGE_INVALID", "Invalid or unsupported change document.", 3,
             ) from None
@@ -207,7 +197,8 @@ class _Source:
     def exchange(self, entity_id: JSONValue) -> Exchange:
         exchange = self.exchanges.get(_text(entity_id))
         if exchange is None:
-            _invalid()
+            raise Har2LoadError("SCENARIO_INVALID", "Unknown exchange reference.", 3,
+                                location="/exchange_id")
         return exchange
 
     def conflict(self, value: dict[str, JSONValue]) -> Exchange:
@@ -247,9 +238,14 @@ def _header(raw: JSONValue, selection: dict[str, JSONValue]) -> None:
     side = _text(selection["location"]).split("/")[1]
     headers = _array(_lookup(raw, f"/{side}/headers"))
     index = _integer(selection.get("header_index"), 0)
-    _require(index < len(headers))
+    if index >= len(headers):
+        raise Har2LoadError("SCENARIO_INVALID", "Selected header index is out of range.", 3,
+                            location="/header_index")
     header = _object(headers[index])
-    _require(_text(header.get("name")).lower() == "content-type")
+    name = header.get("name")
+    if not isinstance(name, str) or name.lower() != "content-type":
+        raise Har2LoadError("SCENARIO_INVALID", "Selected header is not Content-Type.", 3,
+                            location="/header_index")
     _text(header.get("value"))
 
 
@@ -328,26 +324,13 @@ def _selections(value: JSONValue, source: _Source) -> None:
     _require(selections == sorted(selections, key=source.order))
 
 
-def _evidence(document: dict[str, JSONValue], source: _Source) -> None:
-    for item in _array(document["evidence"]):
-        reference = _object(item)
-        exchange = source.exchange(reference["exchange_id"])
-        pointer = _pointer(reference["location"])
-        try:
-            _lookup(exchange.raw, pointer)
-        except Har2LoadError:
-            raise Har2LoadError("EVIDENCE_PATH_MISSING",
-                                "Evidence pointer does not exist in this original HAR entry.", 3,
-                                entity_id=exchange.id, location=pointer) from None
-
-
 def _rename(scenario: dict[str, JSONValue], operation: dict[str, JSONValue]) -> None:
     for item in _array(scenario["groups"]):
         group = _object(item)
         if group["id"] == operation["group_id"]:
             group["name"] = operation["name"]
             return
-    _invalid()
+    raise Har2LoadError("SCENARIO_INVALID", "Unknown group reference.", 3, location="/group_id")
 
 
 def _edit(scenario: dict[str, JSONValue], operation: dict[str, JSONValue],
@@ -401,7 +384,7 @@ def _edit(scenario: dict[str, JSONValue], operation: dict[str, JSONValue],
             if group.id == operation["group_id"]:
                 _rename(scenario, {"group_id": group.id, "name": group.name})
                 return
-        _invalid()
+        raise Har2LoadError("SCENARIO_INVALID", "Unknown group reference.", 3, location="/group_id")
     source.conflict(operation)
     selections = [item for item in _array(scenario["representation_selections"])
                   if _key(_object(item)) != _key(operation)]
@@ -487,12 +470,16 @@ class ScenarioEditor:
         if validated.base_revision != scenario["revision"]:
             raise Har2LoadError("CHANGE_STALE", "Change base revision is stale.", 4)
         source = _Source(capture)
-        _evidence(validated.document, source)
+        change_diagnostics.verify_evidence(_array(validated.document["evidence"]), source.exchanges)
         result = deepcopy(scenario)
-        for operation in _array(validated.document["operations"]):
-            _edit(result, _object(operation), source, validated.change_id, grouping)
+        operations = _array(validated.document["operations"])
+        for index, operation in enumerate(operations):
+            record = _object(operation)
+            with change_diagnostics.editing(index, record, source.exchanges):
+                _edit(result, record, source, validated.change_id, grouping)
         result["revision"] = validated.base_revision + 1
-        self.validate(result, capture, grouping)
+        change_diagnostics.validate_final(lambda: self.validate(result, capture, grouping),
+                                          result, operations)
         return result
 
     def conflicts(self, scenario: dict[str, JSONValue], capture: Capture) -> list[JSONValue]:

@@ -90,6 +90,7 @@ class Har2LoadError(Exception):
         self, code: str, message: str, exit_code: int = 2, *,
         workspace_id: str | None = None, scenario_revision: int | None = None,
         entity_id: str | None = None, location: str | None = None,
+        operation_index: int | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
@@ -99,3 +100,7 @@ class Har2LoadError(Exception):
         self.scenario_revision = scenario_revision
         self.entity_id = entity_id
         self.location = location
+        self.operation_index = operation_index
+        self.record_id: str | None = None
+        # Internal final-model coordinates, never raw changeset values.
+        self.model_record: tuple[str, int] | None = None

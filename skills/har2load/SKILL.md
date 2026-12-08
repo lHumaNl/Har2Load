@@ -11,6 +11,8 @@ language. Do not require the user to run `import` before invoking this skill.
 
 ## Choose the mode and read the relevant references
 
+- **Prepare instructions for a later capture session** (not a HAR or JMX now):
+  use the start-prompt mode of `har2load-record`; do not run the CLI.
 - **Prepare offline** when given a HAR or workspace. If the task is to **make a
   new recording**, use `har2load-record` with an authorized browser scope first;
   a request for a JMX is not permission to visit the site.
@@ -23,7 +25,7 @@ language. Do not require the user to run `import` before invoking this skill.
   [review.md](references/review.md); do not import, apply, generate outputs or edit files.
 - Read [intake.md](references/intake.md) before interpreting multiple recordings.
 - Read [cli.md](references/cli.md) before invoking the tool; it defines discovery,
-  commands, continuation and recovery for 0.20.0a6, including how to check HTTP/1 compatibility
+  commands, continuation and recovery for 0.21.0a4, including how to check HTTP/1 compatibility
   before import and how to organize the generated JMeter variables.
 - Read [model.md](references/model.md) before authoring a changeset.
 - **Load-test handoff:** unless the engineer opts out, include a private Fiddler
@@ -98,6 +100,10 @@ a different file. If the pin or map is missing or stale, set those references
 aside and verify independently. Trace proposed producer/consumer fields, distinguish
 UI observations from HAR facts, and keep unconfirmed choices open. An existing HAR
 without notes remains valid input: proceed offline and do not invent UI history.
+Use [explicit selection and exchange review](references/cli.md#explicit-selection-and-exchange-review)
+instead of a temporary filtering script. Confirm exclusions with the engineer. An unfamiliar host,
+repetition or a `.js` suffix (even with `text/html`) is not a decision. After generation review
+the identity-pinned sampler rows before handing off; do not infer a login failure from a warning.
 Any new HAR digest (including annotation or HTTP/1 conversion) needs a new
 workspace. [Remap the evidence](references/model.md#remap-after-reimport)
 before reauthoring changes; the previous audit still describes the old bytes.
@@ -188,6 +194,25 @@ Use JSR223 only for a transformation or selection the native components cannot
 express reliably; document why. For ordinary editable JMeter authoring, pass
 `--jmeter-json-extractor native` on **both** check and output, unless the
 engineer needs strict response typing/precision; then use `strict` instead.
+For a simple ID expect **one** JSON Extractor, **Main sample only**, actual
+export name and literal default, directly on its producer. No `Read JSON source`,
+`Format …`, producer reset, or DebugTG iteration reset solely for these exports.
+Prefer a confirmed business predicate over a recorded array index. Match the
+selected row on stable fields and return its current ID; verify one match on
+the recorded response. For example `$.store.book[?(@.category == 'fiction')].id`
+in `json_path_filter_v1`. If the scenario does not name a particular object,
+choose a strategy from its purpose and eligibility evidence. Ask only about
+material ambiguity; neither the recorded choice nor random is an implicit default.
+If any one eligible scalar is appropriate, author `random_one` with
+`json_path_candidates_v1`, verify the whole recorded pool and one native Match No. `0`.
+Reuse that export; do not make separate draws for related fields of one object.
+Only when a consumer needs all IDs as comma-separated text, use `all_concat`
+with match `-1` and **Compute concatenation var**. If both are needed, declare
+two extractors with identical JSONPath and different reference names: one
+`random_one`, one `all_concat`. No JSR223 or automatic change to an existing UC.
+Do not make the captured ID itself the condition. Keep any justified post-extraction transform
+separate: e.g. native extraction of multiple IDs followed by building the required
+array of objects (not an automatically supported collection binding).
 Explain that eligible native paths use JMeter text semantics. Do not apply
 this option to historical composition inputs.
 Inspect the actual JSON Extractor count and source maps, report any strict

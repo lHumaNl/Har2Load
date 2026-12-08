@@ -10,8 +10,10 @@ from copy import deepcopy
 from datetime import date
 from typing import cast
 
+from har2load.change_diagnostics import ParameterFieldError, model_record, public_record_id
 from har2load.domain import Capture, Grouping, Har2LoadError, JSONValue
 from har2load.extraction import (
+    ALL_CONCAT,
     ExtractionResult,
     ExtractorChecker,
     validate_cardinality,
@@ -49,6 +51,11 @@ def _require(condition: bool) -> None:
         raise Har2LoadError("PARAMETER_INVALID", "Invalid parameter declaration.", 3)
 
 
+def _field(condition: bool, path: str, message: str) -> None:
+    if not condition:
+        raise Har2LoadError("PARAMETER_INVALID", message, 3, location=path)
+
+
 def _object(value: JSONValue) -> dict[str, JSONValue]:
     _require(isinstance(value, dict))
     return cast(dict[str, JSONValue], value)
@@ -56,7 +63,8 @@ def _object(value: JSONValue) -> dict[str, JSONValue]:
 
 def _shape(value: JSONValue, keys: set[str]) -> dict[str, JSONValue]:
     record = _object(value)
-    _require(set(record) == keys)
+    if set(record) != keys:
+        raise ParameterFieldError("", "Invalid shape: required fields are missing or unexpected.")
     return record
 
 
@@ -151,7 +159,8 @@ def _source(source: dict[str, JSONValue], value_type: str) -> None:
     kind = source.get("kind")
     if kind == "literal":
         _shape(source, {"kind", "value"})
-        _require(matches_type(source["value"], value_type))
+        if not matches_type(source["value"], value_type):
+            raise ParameterFieldError("/source/value", "Literal does not match the declared type.")
         if isinstance(source["value"], str):
             _string(source["value"], MAX_LITERAL_LENGTH)
     elif kind == "external":
@@ -171,44 +180,60 @@ def _source(source: dict[str, JSONValue], value_type: str) -> None:
 def _variable(record: dict[str, JSONValue]) -> None:
     _identifier(record["name"])
     value_type = record["value_type"]
-    _require(isinstance(value_type, str) and value_type in SCALAR_TYPES)
+    if not isinstance(value_type, str) or value_type not in SCALAR_TYPES:
+        raise ParameterFieldError("/value_type", "Expected a supported scalar type.")
     _string(record["purpose"], MAX_PURPOSE_LENGTH, nonblank=True)
     _require(type(record["sensitive"]) is bool)
     _initializer(record)
-    _source(_object(record["source"]), cast(str, value_type))
+    _source(_object(record["source"]), value_type)
 
 
 def _extractor(record: dict[str, JSONValue]) -> None:
     _string(record["exchange_id"], MAX_LOCATION_LENGTH, nonblank=True)
     validate_cardinality(record)
-    validate_selector(record["area"], record["selector"])
+    try:
+        validate_selector(record["area"], record["selector"])
+    except Har2LoadError:
+        raise ParameterFieldError("/selector", "Invalid selector for this area.") from None
 
 
 def _pointer(value: JSONValue) -> None:
-    pointer = _string(value, MAX_LOCATION_LENGTH)
-    _require(not pointer or pointer.startswith("/"))
-    _require(re.search(r"~(?![01])", pointer) is None)
+    valid = (isinstance(value, str) and len(value) <= MAX_LOCATION_LENGTH
+             and matches_type(value, "string") and (not value or value.startswith("/"))
+             and re.search(r"~(?![01])", value) is None)
+    if not valid:
+        raise ParameterFieldError("/location/pointer", "Expected a bounded RFC 6901 JSON pointer.")
 
 
 def _location(value: JSONValue) -> None:
-    location = _object(value)
+    if not isinstance(value, dict):
+        raise ParameterFieldError("/location", "Expected a binding location object.")
+    location = value
     area = location.get("area")
     if area == "request_json":
         _shape(location, {"area", "pointer"})
         _pointer(location["pointer"])
     elif area in ("request_query", "request_header", "request_form", "request_path"):
         _shape(location, {"area", "index"})
-        _integer(location["index"], 0)
+        index = location["index"]
+        if type(index) is not int or index < 0:
+            raise ParameterFieldError("/location/index", "Expected a nonnegative integer index.")
     elif area == "request_text":
         _shape(location, {"area", "start", "end"})
         _integer(location["end"], _integer(location["start"], 0))
     else:
-        _require(False)
+        raise ParameterFieldError("/location/area", "Unsupported binding destination area.")
 
 
 def _binding(record: dict[str, JSONValue]) -> None:
-    _identifier(record["variable_id"])
-    _string(record["exchange_id"], MAX_LOCATION_LENGTH, nonblank=True)
+    try:
+        _identifier(record["variable_id"])
+    except Har2LoadError:
+        raise ParameterFieldError("/variable_id", "Expected a variable identifier.") from None
+    try:
+        _string(record["exchange_id"], MAX_LOCATION_LENGTH, nonblank=True)
+    except Har2LoadError:
+        raise ParameterFieldError("/exchange_id", "Expected a bounded exchange ID.") from None
     _location(record["location"])
 
 
@@ -223,7 +248,12 @@ def _record(kind: str, value: JSONValue, *, stored: bool = False) -> dict[str, J
     _identifier(record["id"])
     if stored:
         _identifier(record["change_id"], provenance=True)
-    {"variable": _variable, "extractor": _extractor, "binding": _binding}[kind](record)
+    try:
+        {"variable": _variable, "extractor": _extractor, "binding": _binding}[kind](record)
+    except Har2LoadError as exc:
+        if not stored:
+            exc.record_id = public_record_id(kind, record["id"])
+        raise
     return record
 
 
@@ -240,13 +270,24 @@ def _position(initializer: dict[str, JSONValue], order: dict[str, int]) -> int:
     if event == "iteration_start":
         return -1
     exchange = cast(str, initializer["exchange_id"])
-    _require(exchange in order)
+    _field(exchange in order, "/initialize/exchange_id",
+           "Initializer references an unknown exchange.")
     return 2 * order[exchange] + (1 if event == "after_response" else 0)
+
+
+def _concat_owner(variable: dict[str, JSONValue], extractor_id: str, owned: set[str]) -> None:
+    _field(variable["value_type"] == "string", "/value_type", "Concat exports require a string.")
+    name = cast(str, variable["name"])
+    _field(name.endswith("_ALL") and name != "_ALL", "/name",
+           "Concat exports require a nonempty base followed by _ALL.")
+    _field(extractor_id not in owned, "/source/extractor_id",
+           "Each concat export requires a separate extractor.")
+    owned.add(extractor_id)
 
 
 def _variable_references(
     variable: dict[str, JSONValue], extractors: dict[str, dict[str, JSONValue]],
-    order: dict[str, int],
+    order: dict[str, int], concat_owners: set[str],
 ) -> None:
     initializer = _object(variable["initialize"])
     _position(initializer, order)
@@ -254,7 +295,11 @@ def _variable_references(
     if source["kind"] != "extracted":
         return
     extractor_id = cast(str, source["extractor_id"])
-    _require(extractor_id in extractors and variable["scope"] != "request")
+    _field(extractor_id in extractors, "/source/extractor_id",
+           "Referenced extractor does not exist.")
+    if extractors[extractor_id]["cardinality"] == ALL_CONCAT:
+        _concat_owner(variable, extractor_id, concat_owners)
+    _require(variable["scope"] != "request")
     producer = extractors[extractor_id]["exchange_id"]
     _require(initializer["event"] == "after_response")
     _require(initializer.get("exchange_id") == producer)
@@ -263,14 +308,18 @@ def _variable_references(
 def _binding_references(binding: dict[str, JSONValue], variables: dict[str, dict[str, JSONValue]],
                         order: dict[str, int]) -> None:
     variable_id, exchange_id = cast(str, binding["variable_id"]), cast(str, binding["exchange_id"])
-    _require(variable_id in variables and exchange_id in order)
+    _field(variable_id in variables, "/variable_id", "Referenced variable does not exist.")
+    _field(exchange_id in order, "/exchange_id", "Binding references an unknown exchange.")
     variable = variables[variable_id]
     initializer = _object(variable["initialize"])
-    _require(_position(initializer, order) <= 2 * order[exchange_id])
+    _field(_position(initializer, order) <= 2 * order[exchange_id], "/variable_id",
+           "Referenced variable is not initialized before this request.")
     if variable["scope"] == "request":
-        _require(initializer["exchange_id"] == exchange_id)
+        _field(initializer["exchange_id"] == exchange_id, "/variable_id",
+               "Request-scoped variable belongs to a different exchange.")
     if _object(binding["location"])["area"] != "request_json":
-        _require(variable["value_type"] != "null")
+        _field(variable["value_type"] != "null", "/location",
+               "This binding destination does not support a null variable.")
 
 
 def _indexed(records: list[dict[str, JSONValue]]) -> dict[str, dict[str, JSONValue]]:
@@ -301,12 +350,17 @@ def _validate_references(records: dict[str, list[dict[str, JSONValue]]], capture
     order = {identifier: index for index, identifier in enumerate(grouping.ordered_exchange_ids)}
     _require(set(order) == exchanges and len(order) == len(grouping.ordered_exchange_ids))
     extractors, variables = _indexed(records["extractors"]), _indexed(records["variables"])
-    for extractor in extractors.values():
-        _require(extractor["exchange_id"] in exchanges)
-    for variable in variables.values():
-        _variable_references(variable, extractors, order)
-    for binding in records["bindings"]:
-        _binding_references(binding, variables, order)
+    for index, extractor in enumerate(records["extractors"]):
+        with model_record("extractor", index, extractor, exchanges):
+            _field(extractor["exchange_id"] in exchanges, "/exchange_id",
+                   "Extractor references an unknown exchange.")
+    concat_owners: set[str] = set()
+    for index, variable in enumerate(records["variables"]):
+        with model_record("variable", index, variable, exchanges):
+            _variable_references(variable, extractors, order, concat_owners)
+    for index, binding in enumerate(records["bindings"]):
+        with model_record("binding", index, binding, exchanges):
+            _binding_references(binding, variables, order)
 
 
 def _apply(
@@ -318,7 +372,7 @@ def _apply(
     identifier = authored["id"] if authored is not None else operation["id"]
     remaining = [item for item in records if _object(item)["id"] != identifier]
     if authored is None:
-        _require(len(remaining) < len(records))
+        _field(len(remaining) < len(records), "/id", "Record selected for removal does not exist.")
     else:
         remaining.append({**deepcopy(authored), "change_id": change_id})
     parameters[kind + "s"] = sorted(remaining, key=lambda item: cast(str, _object(item)["id"]))
@@ -326,18 +380,18 @@ def _apply(
 
 def _check(variable: dict[str, JSONValue] | None, extractor: dict[str, JSONValue],
            result: ExtractionResult) -> JSONValue:
-    status, value = result.status, result.value
-    if (variable is not None and status == "matched"
-            and not matches_type(value, cast(str, variable["value_type"]))):
-        status, value = "type_mismatch", None
+    status = (result.status_for_type(cast(str, variable["value_type"]))
+              if variable is not None else result.status)
+    mark_error = status != "matched" and extractor["on_failure"] == "mark_error_and_continue"
     return {
         "check_kind": "variable" if variable is not None else "extractor",
         "variable_id": variable["id"] if variable is not None else None,
         "extractor_id": extractor["id"], "status": status,
-        "match_count": result.match_count, "value": value,
+        "match_count": result.match_count, "value": result.value if status == "matched" else None,
+        **({"selection_policy": result.selection_policy, "value_selected": result.value_selected}
+           if result.selection_policy is not None else {}),
         "failure_marker": (
-            "ERROR_" + cast(str, variable["name"])
-            if variable is not None and status != "matched" else None
+            "ERROR_" + cast(str, variable["name"]) if variable is not None and mark_error else None
         ),
         "evidence": {"exchange_id": extractor["exchange_id"], "area": extractor["area"],
                      "selector": deepcopy(extractor["selector"])},
@@ -360,7 +414,11 @@ class ParameterModel:
         action, kind = cast(str, name).split("_", 1)
         _shape(op, {"op", kind if action == "upsert" else "id"})
         if action == "upsert":
-            _record(kind, op[kind])
+            try:
+                _record(kind, op[kind])
+            except Har2LoadError as exc:
+                exc.location = f"/{kind}" + (exc.location or "")
+                raise
         else:
             _identifier(op["id"])
         return True

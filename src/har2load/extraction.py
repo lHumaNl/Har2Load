@@ -2,15 +2,31 @@
 
 import json
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import cast
+from decimal import Decimal
+from itertools import islice
+from typing import ClassVar, cast
 
+from har2load import jsonpath_filter
 from har2load.domain import Exchange, Har2LoadError, JSONValue
-from har2load.values import MAX_TEXT_BYTES, check_text, parse_json_text
+from har2load.runtime_types import MAX_RUNTIME_VALUE_BYTES
+from har2load.values import (
+    MAX_TEXT_BYTES,
+    JsonIntegerToken,
+    check_text,
+    matches_type,
+    parse_json_text,
+)
 
-MAX_SELECTOR_LENGTH = 256
-MAX_PATH_TOKENS = 64
+MAX_PATH_TOKENS = jsonpath_filter.MAX_PATH_TOKENS
+MAX_SELECTOR_LENGTH = jsonpath_filter.MAX_SELECTOR_LENGTH
 MAX_MATCHES = 1000
+RANDOM_ONE = "random_one"
+ALL_CONCAT = "all_concat"
+# Consecutive integer range shared with binary64 numeric consumers.
+_MAX_SAFE_INTEGER = (1 << 53) - 1
+_CANDIDATE_TYPES = frozenset({"integer", "number", "string"})
 _FIELD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _INDEX = re.compile(r"(?:0|[1-9][0-9]*)\]")
 
@@ -20,6 +36,32 @@ class ExtractionResult:
     status: str
     value: JSONValue = None
     match_count: int = 0
+    selection_policy: ClassVar[str | None] = None
+    value_selected: ClassVar[bool | None] = None
+
+    def status_for_type(self, value_type: str) -> str:
+        if self.status == "matched" and not matches_type(self.value, value_type):
+            return "type_mismatch"
+        return self.status
+
+
+@dataclass(frozen=True)
+class _CandidateResult(ExtractionResult):
+    # Intersect type eligibility while walking, never retain a representative value.
+    compatible_types: frozenset[str] = frozenset()
+    selection_policy: ClassVar[str] = RANDOM_ONE
+    value_selected: ClassVar[bool] = False
+
+    def status_for_type(self, value_type: str) -> str:
+        if self.status == "matched" and value_type not in self.compatible_types:
+            return "type_mismatch"
+        return self.status
+
+
+@dataclass(frozen=True)
+class _ConcatResult(_CandidateResult):
+    compatible_types: frozenset[str] = frozenset({"string"})
+    selection_policy: ClassVar[str] = ALL_CONCAT
 
 
 def _require(condition: bool) -> None:
@@ -77,6 +119,14 @@ def parse_json_path(expression: str) -> tuple[str | int, ...]:
     return tuple(tokens)
 
 
+def _validate_selection_path(definition: dict[str, JSONValue]) -> None:
+    _require(set(definition) == {"dialect", "expression"})
+    eligible = (jsonpath_filter.is_native_filter
+                if definition["dialect"] == jsonpath_filter.FILTER_DIALECT
+                else jsonpath_filter.is_candidate_path)
+    _require(eligible(_text(definition["expression"])))
+
+
 def validate_selector(area: JSONValue, selector: JSONValue) -> None:
     _require(isinstance(selector, dict))
     definition = cast(dict[str, JSONValue], selector)
@@ -87,6 +137,9 @@ def validate_selector(area: JSONValue, selector: JSONValue) -> None:
     elif area == "response_body" and dialect == "json_path_subset_v1":
         _require(set(definition) == {"dialect", "expression"})
         parse_json_path(_text(definition["expression"]))
+    elif area == "response_body" and dialect in (
+            jsonpath_filter.FILTER_DIALECT, jsonpath_filter.CANDIDATES_DIALECT):
+        _validate_selection_path(definition)
     elif area == "response_body" and dialect == "boundary_v1":
         _require(set(definition) == {"dialect", "left", "right"})
         _text(definition["left"])
@@ -97,9 +150,18 @@ def validate_selector(area: JSONValue, selector: JSONValue) -> None:
 
 def validate_cardinality(extractor: dict[str, JSONValue]) -> None:
     cardinality = extractor.get("cardinality")
-    _require(cardinality in ("exactly_one", "occurrence"))
+    _require(cardinality in ("exactly_one", "occurrence", RANDOM_ONE, ALL_CONCAT))
+    selector = extractor.get("selector")
+    candidate_path = isinstance(selector, dict) and (
+        selector.get("dialect") == jsonpath_filter.CANDIDATES_DIALECT
+    )
+    _require(candidate_path == (cardinality in (RANDOM_ONE, ALL_CONCAT)))
     _require(type(extractor.get("allow_empty")) is bool)
-    _require(extractor.get("on_failure") == "mark_error_and_continue")
+    if cardinality == ALL_CONCAT:
+        _require(extractor["allow_empty"] is False)
+        _require(extractor.get("on_failure") == "native_concat")
+    else:
+        _require(extractor.get("on_failure") == "mark_error_and_continue")
     if cardinality == "occurrence":
         occurrence = extractor.get("occurrence")
         _require(type(occurrence) is int and occurrence > 0)
@@ -142,6 +204,10 @@ def _body_matches(exchange: Exchange, selector: dict[str, JSONValue]) -> list[JS
     check_text(text)
     if selector["dialect"] == "json_path_subset_v1":
         return _json_matches(text, selector)
+    if selector["dialect"] == jsonpath_filter.FILTER_DIALECT:
+        expression = cast(str, selector["expression"])
+        matches = jsonpath_filter.iter_filter_matches(parse_json_text(text), expression)
+        return list(islice(matches, MAX_MATCHES + 1))
     return _boundary_matches(text, selector)
 
 
@@ -201,6 +267,113 @@ def _choose(extractor: dict[str, JSONValue], matches: list[JSONValue]) -> Extrac
     return ExtractionResult("matched", value, count)
 
 
+type _CandidateSafety = tuple[str, frozenset[str]]
+
+
+def _numeric_types(value: Decimal) -> _CandidateSafety:
+    # Do not expand an untrusted exponent to fixed-point text or an integer.
+    if (len(str(value)) > MAX_RUNTIME_VALUE_BYTES
+            or abs(int(value.as_tuple().exponent)) > MAX_RUNTIME_VALUE_BYTES):
+        return "limit_exceeded", frozenset()
+    if value == value.to_integral_value():
+        if value.copy_abs() > _MAX_SAFE_INTEGER:
+            return "invalid", frozenset()
+        return "matched", frozenset({"integer", "number"})
+    # Do not infer Java Double.toString from Python's shortest decimal. Accept a
+    # small exact fixed-point subset: n/8, magnitude <= 999, at most six digits
+    # in decimal. No rounding and no alternate shorter decimal at this magnitude.
+    if value.copy_abs() <= 999:
+        candidate = float(value)
+        if (candidate * 8).is_integer() and Decimal.from_float(candidate) == value:
+            return "matched", frozenset({"number"})
+    return "invalid", frozenset()
+
+
+def _string_status(value: str, size: int) -> str:
+    if size > MAX_RUNTIME_VALUE_BYTES:
+        return "limit_exceeded"
+    if any(ch in '"\\' or ord(ch) < 32 for ch in value):
+        return "invalid"
+    return "matched"
+
+
+def _candidate_types(value: JSONValue) -> _CandidateSafety:
+    if isinstance(value, Decimal):
+        return _numeric_types(value)
+    if isinstance(value, str):
+        status = _string_status(value, len(value.encode("utf-8")))
+        return status, frozenset({"string"}) if status == "matched" else frozenset()
+    return "type_mismatch", frozenset()
+
+
+def _pool_status(statuses: set[str]) -> str:
+    return next(s for s in ("limit_exceeded", "invalid", "missing", "type_mismatch",
+                            "empty", "matched") if s in statuses)
+
+
+def _candidate_check(matches: Iterator[JSONValue], allow_empty: bool) -> _CandidateResult:
+    compatible = _CANDIDATE_TYPES
+    statuses: set[str] = set()
+    count = 0
+    for count, value in enumerate(matches, start=1):
+        if count > MAX_MATCHES:
+            return _CandidateResult("limit_exceeded", match_count=count)
+        status, types = _candidate_types(value)
+        compatible &= types
+        statuses.add("empty" if value == "" and not allow_empty else status)
+    if not count:
+        statuses.add("missing")
+    elif not compatible:
+        statuses.add("type_mismatch")
+    return _CandidateResult(_pool_status(statuses), match_count=count, compatible_types=compatible)
+
+
+def _concat_item(value: JSONValue) -> tuple[str, int]:
+    if isinstance(value, str):
+        size = len(value.encode("utf-8"))
+        if not value:
+            return "empty", 0
+        if "," in value:
+            return "invalid", size
+        return _string_status(value, size), size
+    if isinstance(value, JsonIntegerToken):
+        if value.copy_abs() <= _MAX_SAFE_INTEGER:
+            return "matched", len(str(value))
+        return "invalid", 0
+    return "type_mismatch", 0
+
+
+def _concat_check(matches: Iterator[JSONValue]) -> _ConcatResult:
+    # Measure each item and separator without assembling or retaining a list of IDs.
+    statuses: set[str] = set()
+    kind: type | None = None
+    count = size = 0
+    for count, value in enumerate(matches, start=1):
+        if count > MAX_MATCHES:
+            return _ConcatResult("limit_exceeded", match_count=count)
+        if kind is not None and type(value) is not kind:
+            statuses.add("type_mismatch")
+        kind = type(value)
+        status, item_size = _concat_item(value)
+        size += item_size + (count > 1)
+        statuses.add(status)
+    if size > MAX_RUNTIME_VALUE_BYTES:
+        statuses.add("limit_exceeded")
+    return _ConcatResult(_pool_status(statuses or {"missing"}), match_count=count)
+
+
+def _pool_check(text: str, extractor: dict[str, JSONValue], expression: str) -> ExtractionResult:
+    # A literal DEL may be lost by the native parser, even in a predicate or key.
+    if "\x7f" in text:
+        return ExtractionResult("invalid")
+    concat = extractor["cardinality"] == ALL_CONCAT
+    value = parse_json_text(text, mark_integer_tokens=concat)
+    matches = jsonpath_filter.iter_candidate_matches(value, expression)
+    if concat:
+        return _concat_check(matches)
+    return _candidate_check(matches, cast(bool, extractor["allow_empty"]))
+
+
 def _check(extractor: dict[str, JSONValue], exchange: Exchange) -> ExtractionResult:
     validate_selector(extractor.get("area"), extractor.get("selector"))
     validate_cardinality(extractor)
@@ -214,6 +387,9 @@ def _check(extractor: dict[str, JSONValue], exchange: Exchange) -> ExtractionRes
         return ExtractionResult("invalid")
     if exchange.response_body.view_status != "available" or exchange.response_body.text is None:
         return ExtractionResult("unavailable")
+    if extractor["cardinality"] in (RANDOM_ONE, ALL_CONCAT):
+        expression = cast(str, selector["expression"])
+        return _pool_check(exchange.response_body.text, extractor, expression)
     return _choose(extractor, _body_matches(exchange, selector))
 
 
@@ -223,8 +399,14 @@ class ExtractorChecker:
     @staticmethod
     def check(extractor: dict[str, JSONValue], exchange: Exchange) -> ExtractionResult:
         try:
-            return _check(extractor, exchange)
+            result = _check(extractor, exchange)
         except Har2LoadError as error:
             status = {"JSON_LIMIT_EXCEEDED": "limit_exceeded",
+                      "EXTRACTION_MISSING": "missing",
                       "EXTRACTION_UNAVAILABLE": "unavailable"}.get(error.code, "invalid")
-            return ExtractionResult(status)
+            result = ExtractionResult(status)
+        if extractor.get("cardinality") == RANDOM_ONE and not isinstance(result, _CandidateResult):
+            return _CandidateResult(result.status)
+        if extractor.get("cardinality") == ALL_CONCAT and not isinstance(result, _ConcatResult):
+            return _ConcatResult(result.status)
+        return result

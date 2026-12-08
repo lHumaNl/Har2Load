@@ -55,14 +55,14 @@ LoadRunner artifacts. The application has no LLM client and contacts no captured
 - External [har2load skill](skills/har2load/SKILL.md): agent-first intake, audited CLI
   preparation, read-only review instructions and cautious JMeter UC transfer guidance.
 
-**Not implemented yet:** overrides of imported HAR group boundaries, filters, expressions,
+**Not implemented yet:** overrides of imported HAR group boundaries, automatic filters, expressions,
 collection variables, regex/native selectors, native component properties/allowlists,
 response-cookie runtime
 extraction, complete verified VuGen projects,
 runnable bundle export/handoff/redaction,
 per-workspace native validation, and replay. Both JMeter and LoadRunner
 remain required for the first complete release. Alpha workspaces are not a stable
-interchange format. Version `0.20.0a6` writes workspace schema `2.1` with scenario
+interchange format. Version `0.21.0a4` writes workspace schema `2.1` with scenario
 schema `1.5` by default; declaring a [JMeter business layout](#declared-jmeter-business-layout)
 requires an explicit upgrade to scenario `1.6`. Existing `0.2.0a1` workspaces/scenario `1.1` remain readable and support
 their previous edits; parameters require an explicit `upgrade_parameters` change.
@@ -112,11 +112,16 @@ compatibility. No `uv` installation is required.
 
 ## Agent-first usage
 
+To prepare a later recording session, ask `har2load-record`: “Prepare a start prompt
+from `UC2/scenario.md`. Use the same stand as the supplied previous prompt.
+I need a HAR and JMX; do not start recording now.” Its [prompt template](skills/har2load-record/references/start-prompt.md)
+produces a separate private Markdown file for the next agent, not a browser run.
+
 Give your agent access to [skills/har2load/SKILL.md](skills/har2load/SKILL.md) and its
-`references/` directory, using the skill-loading mechanism of your agent harness.
+`references/` and `scripts/` directories, using the skill-loading mechanism of your agent harness.
 The skill is distributed separately from the Python wheel: installing `har2load`
-does not register a skill in your agent configuration. It contains instructions,
-not a runner, installer or model client. Composition is a CLI operation.
+does not register a skill in your agent configuration. Its optional script summarizes an
+existing CSV JTL; it contains no load runner, installer or model client. Composition is a CLI operation.
 
 Example request (adapt the paths and use your preferred language):
 
@@ -151,6 +156,44 @@ applying changes, publishing new outputs or executing native code. Native checki
 and load/replay need separate explicit authorization. Redaction remains off.
 
 ## Manual CLI usage
+
+### Select a load copy and trace the generated samplers
+
+`select har` is a pre-import operation, not a heuristic filter. Pin the source
+SHA-256 and explicitly decide every source entry. For a three-entry example:
+
+```json
+{"schema_version":"1.0","source_sha256":"REPLACE_WITH_EXACT_LOWERCASE_SHA256","index_base":0,
+ "decisions":[{"start":0,"end":0,"action":"exclude","reason":"reviewed"},
+              {"start":1,"end":2,"action":"keep","reason":"business"}]}
+```
+
+```sh
+har2load select har raw.har --plan plan.json --check
+har2load select har raw.har --plan plan.json --output selection
+har2load import selection/selected.har --workspace ws
+har2load generate --workspace ws --target jmeter --output generated
+har2load review exchanges --workspace ws --bundle generated --source raw.har --selection selection
+```
+
+Ranges are inclusive and zero-based; only `keep` and `exclude` are supported.
+Retained entries are copied without reserialization. Compare the preview hashes
+with publication. The last file, `selection-map.json`, records the exact plan and
+`source_indices[derived_index]`. Never reuse a directory or pass an unverified map
+through a subsequent protocol conversion. Review the bounded `session_review`
+examples before publishing: excluding a redirect or cookie producer may affect
+later kept requests, but neither proves a broken session or the cause of an HTTP error.
+
+`review exchanges` reads the **bundle revision**, verifies file hashes and joins the
+source map and XML by `Har2Load.exchange_id`, even when sampler names repeat. Without
+both `--source` and `--selection`, only the imported index is known. Continue with
+the returned `--offset`, `--limit` and `--review-pin`. The private rows explain
+structure, not actual traffic. Request maps identify the sampler; bound fields
+are compared with the pinned model's expected literal or reference. Recorded
+extraction checks expose statuses, not values. For 0.20.0a4/a5 JSON bindings the
+older rendering policy cannot be verified; review refuses rather than applying
+the current token rules retroactively. See the [skill recipes](skills/har2load/references/cli.md#explicit-selection-and-exchange-review)
+for Windows commands and the read-only summary of an **existing** CSV JTL.
 
 ### Check a mixed-protocol HAR before import
 
@@ -762,7 +805,7 @@ If a literal and a reference in the same sampler property cannot be combined
 without JMeter interpreting the literal as an expression or escape, generation
 refuses that field rather than rewriting the other JSON tokens.
 A JSON-only variable appears as `"${buildingId}"` for a string or `${buildingId}`
-for an integer. The producer escapes string contents when needed; numeric failure
+for an integer. A strict producer escapes string contents when needed; numeric failure
 exports a quoted error marker rather than invalid JSON. When a variable also feeds
 another field, or authored code may read it raw, the JSON slot instead uses a separate
 `H2L_field_json_…` reference representing a complete JSON token (no extra quotes).
@@ -780,18 +823,93 @@ script overwrites the editable fields. Lifecycle, extraction and explicitly
 authored scripts may still appear on the requests where they are needed.
 Existing output files are not changed; regenerate to a new directory.
 
-**JSON Extractor for editable plans.** For a native JSONPath producer, pass
-`--jmeter-json-extractor native` on both `generate --check` and `generate --output`.
-This is an output policy for ordinary JMeter generation, not a model edit.
-Eligible simple body paths use a native JSON Extractor with short guards, without a
-generic Base64 dispatcher for that extraction. See `targets.jmeter.native_json_extractor_count`
-and the source maps rather than assuming every declared selector was converted.
-Unsupported cases keep the strict implementation. The authoring skill selects
-`native` for ordinary editable plans; the standalone CLI default is `strict`:
-unlike the typed reader, native JSONPath returns **text**. For example, a JSON string
-`"123"` and the number `123` can produce the same JMeter variable. Use `strict`
-when the response's exact type, parsing rules or numeric precision are significant.
-Neither option changes the type of the original request destination.
+**JSON Extractor for editable plans.** Ordinary JMeter generation defaults to
+one JSON Extractor directly under the producing sampler for each eligible scalar:
+**Main sample only**, the actual variable name and JSONPath, match `1` unless a
+random draw is explicitly declared, and a literal
+default (e.g. `ERROR_itemId` for a string). The consumer uses `"${itemId}"` for a
+JSON string, `${itemId}` for a number. For an unquoted numeric destination only,
+the default includes JSON quotes so a miss still produces valid JSON. No duplicate
+response buffer, formatter, test-plan seed, producer reset or iteration reset for
+these exports. An absent/skipped producer does not write a default. Other explicit
+initializers/transformations are not removed. See `native_json_extractor_count` and
+the pinned source maps, not sampler labels.
+
+Choose by the business rule, not by an incidental array index. Example authored
+response-body selector: `{"dialect":"json_path_filter_v1","expression":"$.store.book[?(@.category == 'fiction')].id"}`.
+Only bounded field/string equality is supported (including nested filters); no
+scripts, interpolation or regex. Confirm the rule and exactly one matching scalar
+on the capture; if several match, do not silently take the first as a business rule.
+This filter dialect is not implemented for LoadRunner or strict JMeter; those
+targets report a blocker instead of interpreting it differently.
+
+**One random eligible scalar.** When the scenario permits *any one* item, author
+the following fields on the producer's response-body extractor, keeping the usual
+`allow_empty`, `on_failure`, variable, and later scalar JSON bindings:
+
+```json
+{"cardinality":"random_one","selector":{"dialect":"json_path_candidates_v1","expression":"$.content[*].id"}}
+```
+
+For a restricted pool, use e.g. `$.content[?(@.kind == 'enabled')].id` in the
+same dialect. Har2Load checks the bounded recorded matches against the variable's
+declared type and direct-export limits. It never draws a value: a matched check
+has `match_count`, `value_selected:false` and no selected value (`value:null`).
+A missing, invalid, oversized or unverified pool cannot generate the random JMX.
+The recorded pool must traverse actual arrays; predicate fields must be strings,
+not values that might compare equal through native coercion. Supported direct
+destinations are `string`, `integer` and `number`. Checks reject non-scalars, unsafe
+string escaping, and response text containing a literal DEL that native parsing
+could interpret differently. Exact integers up to ±(2⁵³−1) qualify; for `number`
+the other supported values are exact multiples of 1/8 with magnitude ≤999.
+Other decimals are blocked rather than assuming Java and Python round alike.
+The ordinary native JMeter JSON Extractor uses **Match No. `0`** once at each
+producer execution; later references reuse that variable. If a live response
+has no match, the extractor uses its usual default. One match is fine; duplicate
+values are not deduplicated and a later draw may repeat. This is not a generated
+random ID, an array binding, a distinct sample of N items, or separate draws
+for fields of the same row. Only use it when the scenario permits this choice.
+The existing exactly-one direct mode stays at `1`. Strict JMeter, historical
+layouts and LoadRunner do not silently substitute the first match.
+
+**Optional concatenation of all IDs (JMeter only).** Use this only when a consumer
+needs the full comma-separated text. In a separate response-body extractor set:
+
+```json
+{"cardinality":"all_concat","on_failure":"native_concat","allow_empty":false,
+ "selector":{"dialect":"json_path_candidates_v1","expression":"$.content[*].id"}}
+```
+
+Declare its extracted **string** variable with the actual export name, e.g.
+`equipmentList_ALL`. Har2Load emits reference name `equipmentList`, Match No. `-1`
+and **Compute concatenation var** checked. With `7, 29, 7` as the IDs, the
+export is `7,29,7`, in response order, including duplicates. A bound JSON string
+field reads `"${equipmentList_ALL}"`. This is not JSON-array serialization or a
+general CSV encoder. Recorded IDs must form a nonempty homogeneous pool of safe
+integer tokens or nonempty comma-free JSON-safe strings; joined text ≤64 KiB.
+
+To get **both** one random ID and all IDs, declare two extractors on the same
+producer, with the **same JSONPath** but independent owners and reference names:
+
+| Reference name in JMeter | Match No. | Compute concatenation | Consumer variable |
+|---|---:|---|---|
+| `equipmentId` | `0` | off | `${equipmentId}` |
+| `equipmentList` | `-1` | on | `${equipmentList_ALL}` |
+
+No JSR223 is needed. The base name, `_ALL`, numbered matches, and `_matchNr`
+must not collide with other names. For an ordinary no-match on a valid response,
+JMeter sets `_ALL` to an empty string. On a skipped producer, empty response or
+parse error it can remain unset or unchanged; the native default is for the
+**base name**, not a guaranteed `_ALL` marker. Do not select `native_concat`
+where this behavior is unacceptable.
+
+Direct native JSONPath returns **text**, not a checked JSON serialization.
+Native match `1` does not enforce uniqueness at runtime; it does not reject a
+matching response solely because its HTTP status failed. Use `--jmeter-json-extractor strict`
+on both check and output when the scenario needs strict type/precision, arbitrary
+string escaping, or guarded failure handling. Recorded plain IDs are not a guarantee
+that future arbitrary text is safe inside JSON quotes. Unsupported direct lowering
+stays strict where implemented. Explicit historical layouts retain their old default.
 
 **Redirects:** `har2load inspect --workspace WS --section redirects` looks for
 later requests matching an HTTP 301/302/303/307/308 target (`Location` and/or
@@ -932,7 +1050,7 @@ uniqueness across the whole recording.
 
 ### Compose independent JMeter use cases
 
-Use the `0.20.0a6` CLI with 2–16 **trusted local output directories** from `generate --output`,
+Use the `0.21.0a4` CLI with 2–16 **trusted local output directories** from `generate --output`,
 each containing a generated JMeter plan, its report and completion manifest. For a common
 plan, generate these source bundles specifically with `--host-layout defaults` or `literal`;
 the composer does not combine independently editable Target/Base panels. For example,
@@ -957,7 +1075,7 @@ The composer qualifies input keys internally; identical exported names such as
 UC, regenerate it, and compose into a new directory. Do not move the module calls
 into one shared thread and expect the same isolation.
 
-Accepted producers are `0.11.0a1` through `0.20.0a1` (alpha-1 releases), `0.20.0a2`, `0.20.0a3`, `0.20.0a4`, `0.20.0a5` and `0.20.0a6`; supported profiles are
+Accepted producers are `0.11.0a1` through `0.21.0a1` (alpha-1 releases), `0.20.0a2`, `0.20.0a3`, `0.20.0a4`, `0.20.0a5`, `0.20.0a6`, `0.21.0a2`, `0.21.0a3` and `0.21.0a4`; supported profiles are
 `static_literals_v1` version 1 and `scalar_runtime_v1` version 5 without extensions.
 The CLI verifies source manifests and file digests. Matching hashes detect changes
 relative to a manifest; they do **not** authenticate its author or make an unknown
@@ -1083,8 +1201,8 @@ are not fallback live values. Unbound fields remain capture-derived data.
   header names have no special semantic rules. See the bounded native profile below.
 - Strict JSON extraction distinguishes missing from null and strings from numeric tokens.
   Duplicate keys, invalid Unicode, non-scalar results and resource-limit violations
-  fail extraction; no binary-float conversion is used for decimal values. The opt-in
-  JMeter native JSON Extractor instead applies JMeter JSONPath text semantics.
+  fail extraction; no binary-float conversion is used for decimal values. The ordinary
+  native JMeter JSON Extractor instead applies JMeter JSONPath text semantics.
 - Boundary extraction follows Har2Load's first-left/nearest-right, non-overlapping
   algorithm. It is **not** a direct mapping to LoadRunner's last-left native boundary
   matching. LoadRunner captures the response and uses a controlled scanner.
@@ -1496,13 +1614,18 @@ that the capture proves causality. The scenario remains sequential.
   wildcard, filter, script or fallback regex engine.
 - `response_body` + `boundary_v1`: nonempty literal `left`/`right` delimiters,
   nearest pairs left-to-right, case-sensitive and non-overlapping.
+- `response_body` + `json_path_filter_v1`: restricted string equality over array rows
+  (see **JSON Extractor for editable plans** above). Recorded checks count matches;
+  ordinary native JMeter supports eligible single scalar exports. Strict JMeter and
+  LoadRunner reject this dialect. It is not a request JSON pointer or general JSONPath.
 - `response_headers` or `response_cookies` + `name_v1`: selector `name`; headers
   are case-insensitive, cookies case-sensitive; duplicate order is preserved.
 
-Every extractor declares `cardinality: "exactly_one"`, or `"occurrence"` with an
-explicit **1-based** positive `occurrence`. `allow_empty` governs empty strings;
-JSON null remains distinct from a missing value. Only
-`on_failure: "mark_error_and_continue"` is currently accepted.
+Every extractor declares `cardinality: "exactly_one"`, `"occurrence"` with an
+explicit **1-based** positive `occurrence`, or `"random_one"` / `"all_concat"` exclusively with
+`response_body/json_path_candidates_v1`. `allow_empty` governs empty strings;
+JSON null remains distinct from a missing value. `all_concat` requires
+`on_failure: "native_concat"`; others require `"mark_error_and_continue"`.
 
 Checks distinguish `matched`, `missing`, `empty`, `multiple`, `invalid`,
 `type_mismatch`, `unavailable` and `limit_exceeded`. Failures do not reuse an old
@@ -1922,7 +2045,7 @@ include the development wheels only if needed. In the disconnected environment:
 ```sh
 python -m venv .venv
 # Activate the environment, then:
-python -m pip install --no-index --find-links wheelhouse har2load==0.20.0a6
+python -m pip install --no-index --find-links wheelhouse har2load==0.21.0a4
 # Optional development installation:
 python -m pip install --no-index --find-links wheelhouse -r requirements-dev.txt
 python -m pip install --no-index --no-build-isolation --no-deps -e .

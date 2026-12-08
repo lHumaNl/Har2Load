@@ -96,13 +96,18 @@ def _validate_tree(value: JSONValue) -> None:
             _validate_tree(child)
 
 
-def parse_json_text(text: str) -> JSONValue:
+class JsonIntegerToken(Decimal):
+    """Distinguish plain integer spellings without converting unbounded input to int."""
+
+
+def parse_json_text(text: str, *, mark_integer_tokens: bool = False) -> JSONValue:
     """Parse any JSON root, preserving decimal precision with at most 64 containers."""
     check_text(text)
     _depth_check(text)
+    parse_integer = JsonIntegerToken if mark_integer_tokens else Decimal
     try:
         value = cast(JSONValue, json.loads(
-            text, object_pairs_hook=_object, parse_int=Decimal, parse_float=Decimal,
+            text, object_pairs_hook=_object, parse_int=parse_integer, parse_float=Decimal,
             parse_constant=_reject_constant,
         ))
         _validate_tree(value)

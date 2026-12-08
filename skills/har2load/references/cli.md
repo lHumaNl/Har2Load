@@ -3,7 +3,7 @@
 Contents: [Discovery](#locate-the-executable) · [Recipes](#exact-command-recipes) ·
 [Responses](#read-responses-accurately) · [Recovery](#writes-failures-and-resuming)
 
-Baseline: Har2Load **0.20.0a6**, new workspace schema 2.1, default scenario schema 1.5;
+Baseline: Har2Load **0.21.0a4**, new workspace schema 2.1, default scenario schema 1.5;
 `upgrade_jmeter_layout` explicitly enables 1.6.
 Existing 0.11.0a1/0.12.0a1 workspaces need no migration. The 0.11.0a1 CLI
 cannot compose; 0.12.0a1 can compose but has no `--shared-steps FILE`.
@@ -98,6 +98,68 @@ set "WS=C:\private work\booking"
 ".venv\Scripts\har2load.exe" inspect --workspace "%WS%" --revision 1 --section conflicts
 ```
 
+### Explicit selection and exchange review
+
+Use a private `plan.json` with `schema_version:"1.0"`, `index_base:0`, the exact
+`source_sha256` (lowercase hex), and an ordered `decisions` array. Each range is
+inclusive; cover every original entry exactly once and keep at least one.
+For a synthetic three-entry recording, the array could be
+`[{"start":0,"end":0,"action":"exclude","reason":"manual"},{"start":1,"end":2,"action":"keep","reason":"business"}]`.
+Use reason labels matching `[A-Za-z][A-Za-z0-9_-]{0,63}`; never insert captured data.
+Do not use a 1-based report without first reconciling its digest and numbering.
+
+1. `har2load select har raw.har --plan plan.json --check`. Inspect counts, hashes and
+   `session_review`; each example links an excluded source index to a later kept candidate.
+   Cookie names are matched without checking domain/path; neither signal proves a dependency.
+   A bounded or empty scan does not prove a session survived. Revisit decisions with the owner.
+2. Repeat with `--output NEW_SELECTION` instead of `--check`. Compare all hashes.
+   The map is written last. Preserve partial directories, choose a new destination on retry.
+   `source_indices[derived_index]` gives the original index. Never alter either HAR.
+3. Import `NEW_SELECTION/selected.har` into a **new** workspace. If you also need a
+   representation conversion, the selection map does not authenticate that later file.
+4. Generate the ordinary editable bundle. Use
+   `har2load review exchanges --workspace WS --bundle BUNDLE --source raw.har --selection NEW_SELECTION`.
+   Omit **both** optional arguments if original provenance is unavailable (`source_index:null`).
+   Review binds capture, model, report and JMX at the bundle revision, not the current head.
+   Follow each continuation's `--offset`, `--limit`, `--review-pin` with identical inputs.
+   Step ordinals start at one; HAR/header/operation indices start at zero. Inspect private
+   materialized requests and `extraction-checks` at that revision for further evidence.
+   In `consumers`, `implementation` distinguishes a runtime reference from a folded
+   literal. A producer/extractor coordinate identifies where the declaration is
+   mapped; it does not certify that the native extractor found a value during a run.
+   `recorded_extraction_checks` contains statuses only. If an earlier a4/a5 JSON
+   binding is refused (`REVIEW_FIELD_POLICY_UNSUPPORTED`), inspect that bundle's own
+   report and sampler; do not claim current rendering rules verify the old artifact.
+   Truncated lists, suppressed paths and structural agreement are not evidence of wire parity.
+5. On rejection of `changes validate`, locate `diagnostics[].operation_index` and `record_id`
+   when present; `entity_id` can identify the exchange. Use `location` relative to the
+   changeset, parameter model or HAR as indicated by its prefix. A final-batch error need
+   not have a responsible operation. Fix the described issue, then validate the whole batch.
+
+**Windows, offline.** The following `cmd.exe` commands assume trusted paths with spaces;
+replace them with your actual paths. `certutil -hashfile "capture files\raw.har" SHA256`
+prints the source pin. No WSL, admin privileges, `chmod`, ACL or policy changes.
+
+```bat
+"C:\Load Tools\venv\Scripts\har2load.exe" select har "capture files\raw.har" --plan "capture files\plan.json" --check
+"C:\Load Tools\venv\Scripts\python.exe" -I "C:\Load Tools\har2load\scripts\jtl_summary.py" "run results\samples.jtl"
+```
+
+In PowerShell use the call operator; `(Get-FileHash -LiteralPath 'capture files\raw.har' -Algorithm SHA256).Hash.ToLowerInvariant()` gives the lowercase pin.
+
+```powershell
+& 'C:\Load Tools\venv\Scripts\har2load.exe' select har 'capture files\raw.har' --plan 'capture files\plan.json' --check
+& 'C:\Load Tools\venv\Scripts\python.exe' -I 'C:\Load Tools\har2load\scripts\jtl_summary.py' 'run results\samples.jtl'
+```
+
+The script ships with the **authoring skill**, not the wheel. It reads an **existing**
+UTF-8 comma-delimited JTL with a header (`label`, `success`, `responseCode` required),
+up to 64 MiB/128 Ki characters per CSV record. `first_failure.record` is 1-based
+in file order (header not counted), not a physical line, timestamp or HAR index.
+The label is hashed, not printed. `success=false` is a failure even with HTTP 200;
+non-HTTP codes group under `other`. Invalid input is an error, not a passing run.
+This helper neither starts JMeter nor attributes failures to selection decisions.
+
 ### HTTP compatibility before import
 
 On a CLI advertising `convert http1`, run `har2load convert http1 INPUT.har --check`
@@ -135,7 +197,7 @@ Body Data or form rows. Guarded raw fallback and literal-only folding still appl
 For ordinary editable JMeter authoring with this skill, add
 `--jmeter-json-extractor native` to both generation commands. Verify the count
 in the target metadata and the extractor/consumer locations in `report.json`.
-Native results are text; keep the default `strict` when response type or numeric
+Native results are text; select explicit `strict` when response type or numeric
 precision must not be coerced. Neither policy rewrites the rest of the JSON body.
 Optional `--udv-config FILE` organizes generated variables, not their values:
 `{"schema_version":"1.0","aliases":{"https://example.test:8443":"visor"},"groups":{"Browser":["userAgent"]}}`.

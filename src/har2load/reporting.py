@@ -138,8 +138,11 @@ def _variables(
                 "on_failure": extractor["on_failure"], "cardinality": extractor["cardinality"],
                 "allow_empty": extractor["allow_empty"],
                 "occurrence": extractor.get("occurrence"),
-                "marker": "ERROR_" + cast(str, variable["name"]),
-                "stale_value_reuse": "forbidden", "marker_is_typed_success": False,
+                "marker": (None if extractor["on_failure"] == "native_concat"
+                           else "ERROR_" + cast(str, variable["name"])),
+                "stale_value_reuse": ("possible_on_native_failure" if
+                                      extractor["on_failure"] == "native_concat" else "forbidden"),
+                "marker_is_typed_success": False,
                 "runtime_implementation": "not_generated",
             } if extractor is not None else _code_failure(variable, blocks)),
             "verification": [item for item in _objects(checks)

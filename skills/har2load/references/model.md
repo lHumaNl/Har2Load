@@ -99,6 +99,26 @@ workspace path or globally substituting IDs.
 - Body JSON: `area: response_body`, selector
   `{"dialect":"json_path_subset_v1","expression":"$.order.id"}`. Only scalar paths,
   canonical array indices and JSON bracket keys; no wildcard/filter/full JSONPath.
+- Body JSON with an explicit row choice: `{"dialect":"json_path_filter_v1","expression":"$.store.book[?(@.category == 'fiction')].id"}`.
+  At least one equality condition; only ASCII field names, canonical indices and single-quoted
+  literal strings (up to 64 Unicode alphanumerics, spaces, `.`, `,`, `_`, `-`). Limit: 256
+  characters, 64 steps, 10,000 visits. Conditions can be nested across arrays. Check one
+  observed match of the intended scalar type. No scripts, regex, `${...}` or automatic
+  predicate discovery. Eligible ordinary native JMeter only; strict JMeter and C block.
+- Random single scalar: `{"cardinality":"random_one","selector":{"dialect":"json_path_candidates_v1","expression":"$.items[*].id"}}`
+  on a response-body extractor (no `occurrence`). Use an equality filter instead
+  of `[*]` when only a subset is eligible. `match_count` counts candidate values;
+  no selected value is returned by preparation. Bind the same variable to each
+  later JSON consumer. Multiple IDs, entire objects and independent draws of
+  related columns are not this feature.
+- Optional all-ID text: same candidates dialect, `cardinality: all_concat`,
+  `allow_empty: false`, `on_failure: native_concat`. Declare a string variable
+  named e.g. `equipmentList_ALL`; the extractor uses base `equipmentList` and
+  match `-1`, with concatenation enabled. For both outputs, add a separate
+  random variable `equipmentId` and extractor on the same path. Never use the
+  same base name. A no-match produces empty text, while a skipped/failed producer
+  need not update `_ALL`. If a stale/empty value would be harmful, clarify the
+  required behavior instead of promising a reset or substituting a JSON array.
 - Body boundaries: selector `{"dialect":"boundary_v1","left":"<id>","right":"</id>"}`.
   Match literal nonempty boundaries, left-to-right nearest non-overlapping pairs.
 - Response headers: `name_v1`, ASCII token name 1–256 characters, case-insensitive.

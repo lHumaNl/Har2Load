@@ -92,8 +92,26 @@ class _RuntimePlacement:
         if json_extractor == "native":
             from har2load.jmeter_json_extractor import split
 
-            runtime.validate_runtime(model)
-            model, selected = split(model, reserved_names=plan.jmeter_reserved_names)
+            pools = {e["id"]: e["cardinality"] for e in model.extractors
+                     if e.get("cardinality") in ("random_one", "all_concat")}
+            for var in model.variables:
+                source = cast(dict[str, JSONValue], var["source"])
+                policy = pools.get(source.get("extractor_id"))
+                if policy and plan.jmeter_verified_pools.get(cast(str, var["id"])) != policy:
+                    raise runtime.RuntimeRejected("JMETER_RANDOM_POOL_UNVERIFIED" if
+                        policy == "random_one" else "JMETER_CONCAT_POOL_UNVERIFIED")
+            model, selected = split(model, reserved_names=plan.jmeter_reserved_names,
+                                    strict_ids=plan.jmeter_strict_export_ids)
+            selected_ids = {c.extractor_id for c in selected}
+            missing = sorted(cast(str, eid) for eid in pools if eid not in selected_ids)
+            if missing:
+                raise runtime.RuntimeRejected("JMETER_RANDOM_EXPORT_UNSUPPORTED" if
+                    pools[missing[0]] == "random_one" else "JMETER_CONCAT_EXPORT_UNSUPPORTED")
+            # Validate every original field/slot. A native-only predicate is never
+            # passed to the strict scheduler; unselected predicates must still fail.
+            owned = {c.extractor_id for c in selected}
+            runtime.validate_runtime(replace(plan.runtime, extractors=tuple(
+                e for e in plan.runtime.extractors if e["id"] not in owned)))
         if selected:
             ids = {v["id"] for v in model.variables}
             order = plan.jmeter_variable_order
@@ -110,11 +128,12 @@ class JMeterGenerator:
                  include_query: bool = False, argument_mode: str = "auto",
                  environment_aliases: dict[str, str] | None = None,
                  udv_groups: dict[str, list[str]] | None = None,
-                 json_extractor: str = "strict") -> None:
+                 json_extractor: str | None = None) -> None:
         self.host_defaults = host_defaults
         self.environment_aliases = environment_aliases
         self.udv_groups = udv_groups
-        self.json_extractor = json_extractor
+        self.json_extractor = (json_extractor if json_extractor is not None
+                               else "native" if environment_aliases is not None else "strict")
         self.legacy_sampler_labels = legacy_sampler_labels
         self.include_query = include_query and not legacy_sampler_labels
         self.argument_mode = "raw" if legacy_sampler_labels else argument_mode
@@ -167,9 +186,19 @@ class JMeterGenerator:
                 metadata["native_json_extractor_count"] = len(runtime_work.selection)
                 if runtime_work.selection:
                     cast(list[JSONValue], metadata["limitations"]).append(
-                        "Native JSONPath exports JMeter text, not typed response tokens; "
-                        "source types, duplicate-key handling and numeric precision can differ "
-                        "from strict extraction. See extraction_policy in source maps.")
+                        "Direct main-sample JSONPath uses native text/default "
+                        "semantics; no pre-reset, success guard, type check or JSON escaping. "
+                        "Use strict for arbitrary strings, precision or strict source semantics. "
+                        "A skipped producer does not write its default.")
+                    metadata["random_one_extractor_count"] = sum(
+                        c.random_one for c in runtime_work.selection)
+                    metadata["all_concat_extractor_count"] = sum(
+                        c.selection_policy == "all_concat" for c in runtime_work.selection)
+                    if metadata["all_concat_extractor_count"]:
+                        cast(list[JSONValue], metadata["limitations"]).append(
+                            "Native concat writes a comma-separated _ALL string, empty on no "
+                            "matches. On an empty/invalid response or skipped producer, _ALL "
+                            "can remain absent or stale; its base default is not an _ALL marker.")
                 if sum(1 for _ in root.iter()) > MAX_DOCUMENT_NODES:
                     raise _Rejected("JMETER_OUTPUT_LIMIT")
             elif self.host_defaults:

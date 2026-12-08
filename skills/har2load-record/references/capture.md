@@ -22,6 +22,26 @@ Trust the project writers not to alter the index or capture while it is in use;
 this is not isolation from hostile writers. HARs can contain credentials. Choose
 storage appropriate to your data and keep captures out of version control.
 
+**Windows launcher (no WSL).** From that same project directory, examples in
+`cmd.exe` (`REC` and `RECEIPT` must contain the actual ID and exact receipt):
+
+```bat
+node "C:\Load Tools\har2load-record\bin\har2load-record" bootstrap-path
+node "C:\Load Tools\har2load-record\bin\har2load-record" ack --id "%REC%" --receipt "%RECEIPT%"
+```
+
+PowerShell equivalent (`$rec` and `$receipt` are string variables):
+
+```powershell
+$launcher = 'C:\Load Tools\har2load-record\bin\har2load-record'
+& node $launcher bootstrap-path
+& node $launcher ack --id $rec --receipt $receipt
+```
+
+These are launcher examples, **not consecutive workflow steps**. Obtain the
+receipt from the matching MCP action below before `ack`. If policy denies a
+local tool, stop; do not change ACLs, execution policy or browser settings.
+
 1. **Identify your context.** Run `har2load-record bootstrap-path`. Prefer
    the installed file, even when the CLI working directory is elsewhere.
    Pass its path as the sole `filename` argument to `browser_run_code_unsafe`.

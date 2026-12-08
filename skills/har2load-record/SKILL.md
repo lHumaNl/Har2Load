@@ -1,6 +1,6 @@
 ---
 name: har2load-record
-description: Record an authorized browser use case with one Playwright MCP, wait for the last requests to finish and check the saved HAR before handoff. An existing HAR normally goes directly to har2load offline.
+description: Prepare a start prompt from a scenario for a later agent session without recording, or record an authorized browser use case with one Playwright MCP and verify its HAR. An existing HAR normally goes directly to har2load offline.
 ---
 
 # Har2Load Record
@@ -11,6 +11,11 @@ calls for clicks or infer that a captured UC is ready for load testing.
 
 ## 1. Choose the entry point
 
+- **Prepare a start prompt** when asked to draft instructions for another session
+  (e.g. «Подготовь стартовый промпт по сценарию, стенд тот же»). Follow the
+  [start-prompt recipe and template](references/start-prompt.md), write only the
+  requested Markdown and stop. Even if the future deliverables include HAR and JMX,
+  do not proceed to discovery, capture or generation in this mode.
 - Already have a HAR and only want a JMX or review? **Use `har2load` offline.**
   No visit, login or new capture is required. Existing files needing only labels
   can use the optional Python `har2load annotate` with a hand-authored step

@@ -136,6 +136,8 @@ def _validate_runtime_maps(
     expected = {_map_key(r) for r in baseline
                 if r["kind"] in _RUNTIME_KINDS and r["disposition"] != "removed"
                 and statuses.get(cast(str, r["target"])) == "generated"}
+    # Direct exports are born at their producer. No startup or reset component exists.
+    expected -= {("jmeter", "reset", name, "") for name in _direct_exports(mappings)}
     seen: set[tuple[str, str, str, str]] = set()
     for row in _objects(mappings):
         if row["kind"] not in _RUNTIME_KINDS:
@@ -146,6 +148,37 @@ def _validate_runtime_maps(
         seen.add(key)
     if seen != expected:
         raise _map_error()
+
+
+def _direct_exports(mappings: list[JSONValue]) -> set[str]:
+    from har2load.jmeter_json_extractor import POLICY
+
+    return {cast(str, row["entity_id"]) for row in _objects(mappings)
+            if row.get("target") == "jmeter" and row.get("kind") == "variable"
+            and isinstance(loc := row.get("locator"), dict)
+            and loc.get("element_type") == "JSONPostProcessor"
+            and loc.get("extraction_policy") == POLICY}
+
+
+def _strict_export_ids(checks: JSONValue) -> frozenset[str]:
+    # A recorded ID is evidence, not a guarantee about future responses. Do not select
+    # the direct text profile when this very capture already needs conversion/validation.
+    from har2load.runtime_types import MAX_RUNTIME_VALUE_BYTES
+
+    return frozenset(identifier for row in _objects(checks)
+                     if isinstance(identifier := row.get("variable_id"), str)
+                     and (row.get("status") != "matched" or
+                          isinstance(value := row.get("value"), str) and (
+                              len(value.encode("utf-8")) > MAX_RUNTIME_VALUE_BYTES or
+                              any(ch in '"\\' or ord(ch) < 32 for ch in value))))
+
+
+def _verified_pools(checks: JSONValue) -> dict[str, str]:
+    return {identifier: str(policy) for row in _objects(checks)
+            if isinstance(identifier := row.get("variable_id"), str)
+            and (policy := row.get("selection_policy")) in ("random_one", "all_concat")
+            and row.get("status") == "matched" and row.get("value_selected") is False
+            and row.get("value") is None and type(n := row.get("match_count")) is int and n > 0}
 
 
 def _target(
@@ -222,6 +255,7 @@ def _parameter_map(
     bindings = {item["id"]: item for item in _objects(parameters["bindings"])}
     if runtime:
         _validate_runtime_maps(baseline, mappings, statuses)
+    direct = _direct_exports(mappings) if runtime else set()
     requests = {(item["target"], item["entity_id"]): item for item in _objects(mappings)
                 if item["kind"] == "request"}
     implementations = {_map_key(item): item
@@ -235,6 +269,11 @@ def _parameter_map(
             })
             continue
         if runtime:
+            if (target == "jmeter" and row["kind"] == "reset" and row["entity_id"] in direct):
+                result.append({**row, "status": "not_emitted", "disposition": "no_explicit_reset",
+                               "artifact": None, "locator": None,
+                               "reason": "Direct extractor writes only when its producer runs"})
+                continue
             implementation = implementations.get(_map_key(row))
             if implementation is None:
                 raise Har2LoadError("GENERATION_MAP_INVALID",
@@ -263,6 +302,7 @@ def _runtime_report(document: dict[str, JSONValue], statuses: dict[str, JSONValu
     target_statuses = {target: statuses.get(target, "not_requested") for target in TARGETS}
     parameters = cast(dict[str, JSONValue], document["parameters"])
     extractors = {item["id"]: item for item in _objects(parameters["extractors"])}
+    direct = _direct_exports(cast(list[JSONValue], document["source_map"]))
     input_definitions: dict[str, list[JSONValue]] = {}
     for variable in _objects(document["variables"]):
         declaration = cast(dict[str, JSONValue], variable["declaration"])
@@ -300,6 +340,29 @@ def _runtime_report(document: dict[str, JSONValue], statuses: dict[str, JSONValu
             }
         elif source["kind"] == "extracted":
             extractor = extractors[source["extractor_id"]]
+            if extractor.get("cardinality") == "all_concat":
+                failure.update(marker=None, failure_wire_policy="native_concat",
+                               stale_value_reuse="possible_on_native_failure")
+            if variable["id"] in direct:
+                failure["stale_value_reuse"] = "target_specific"
+                failure["jmeter"] = {"policy": "native_main_sample_default",
+                                     "skipped_producer": "unchanged_or_absent",
+                                     "source_type_checked": False}
+                cast(dict[str, JSONValue], variable["lifecycle"])[
+                    "jmeter_reset_implementation"] = "not_emitted"
+                if extractor.get("cardinality") == "random_one":
+                    formation["jmeter_selection"] = {
+                        "policy": "random_one", "match_number": 0,
+                        "draw_at": "producer_execution", "preparation_selected_value": False}
+                elif extractor.get("cardinality") == "all_concat":
+                    export = cast(str, declaration["name"])
+                    formation["jmeter_selection"] = {
+                        "policy": "all_concat", "match_number": -1, "compute_concat": True,
+                        "reference_name": export.removesuffix("_ALL"), "export_name": export,
+                        "format": "comma_joined_text", "preparation_selected_value": False}
+                    failure["jmeter"] = {"policy": "native_concat", "no_matches": "empty_string",
+                                         "empty_or_invalid_response": "unchanged_or_absent",
+                                         "skipped_producer": "unchanged_or_absent"}
             if extractor["area"] == "response_headers":
                 formation["native_header"] = {
                     "policy": RESPONSE_HEADER_POLICY,
@@ -333,7 +396,7 @@ def _runtime_report(document: dict[str, JSONValue], statuses: dict[str, JSONValu
                        "helper_calls": "author_declared_not_observed"})
     document["limitations"] = [
         "Emitted wrappers do not prove authored code semantics, safety or target parity.",
-        "Successful validated outputs survive later failures; other outputs remain markers.",
+        "Under the marker policy, validated outputs survive other failures.",
         "Correlation errors never override native sample/transaction status.",
         "Ordinary preparation never executes source or resolves runtime dependencies.",
         "Explicit native initial strings are preserved with redaction off, including secrets.",
@@ -359,13 +422,15 @@ class GenerationBuilder:
         base_report: ReportArtifact, targets: tuple[str, ...],
         initial_cookies: tuple[str, ...] = (), *, host_layout: str | None = None,
         include_query: bool = False, argument_mode: str = "auto",
-        udv_config: Path | None = None, json_extractor: str = "strict",
+        udv_config: Path | None = None, json_extractor: str | None = None,
     ) -> GenerationArtifact:
         if (not targets or len(set(targets)) != len(targets)
                 or any(t not in TARGETS for t in targets)):
             raise Har2LoadError("GENERATION_TARGET_INVALID", "Invalid target selection.", 2)
         selected = tuple(target for target in TARGETS if target in targets)
         grouped_jmeter = "jmeter" in selected and host_layout is None
+        if json_extractor is None:
+            json_extractor = "native" if grouped_jmeter else "strict"
         if json_extractor not in ("strict", "native") or (
                 json_extractor == "native" and not grouped_jmeter):
             raise Har2LoadError("JMETER_OPTIONS_INVALID",
@@ -384,7 +449,10 @@ class GenerationBuilder:
         grouped = host_layout is None and "jmeter" in selected
         if grouped and not any(
                 d.severity == "error" for d in plan.diagnostics):
-            plan = _environment_plan(plan, capture, snapshot.scenario)
+            checks = base_report.document.get("extraction_checks", [])
+            plan = replace(_environment_plan(plan, capture, snapshot.scenario),
+                           jmeter_strict_export_ids=_strict_export_ids(checks),
+                           jmeter_verified_pools=_verified_pools(checks))
         plan = replace(plan, initial_cookies=plan_initial_cookies(capture, initial_cookies))
         runtime = plan.runtime is not None
         if runtime and "jmeter" in selected and snapshot.scenario.get("jmeter_layout") is not None:
@@ -472,6 +540,12 @@ class GenerationBuilder:
                                "runtime_validation": "not_run",
                                "failure_changes_json_type": True,
                                "success_preserves_declared_type": True})
+            if _direct_exports(maps):
+                generation.update({"success_preserves_declared_type": False,
+                                   "jmeter_direct_export_semantics": "native_main_sample_text"})
+                if any(b.metadata.get("all_concat_extractor_count")
+                       for b in builds if b.target == "jmeter"):
+                    generation["failure_wire_policy"] = "per_variable"
         report = ReportBuilder().render(document)
         files.update({"report.json": report.json_bytes, "report.md": report.markdown_bytes})
         blocked = any(build.status == "blocked" for build in builds)

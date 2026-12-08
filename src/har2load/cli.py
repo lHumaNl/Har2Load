@@ -25,6 +25,24 @@ def parser() -> argparse.ArgumentParser:
     root.add_argument("--version", action="version", version=f"Har2Load {__version__}")
     root.add_argument("--verbose", action="store_true", help="Value-free progress logs to stderr")
     commands = root.add_subparsers(dest="operation", required=True)
+    select = commands.add_parser("select", help="Derive an explicit private load copy")
+    har = select.add_subparsers(dest="format", required=True).add_parser(
+        "har", help="Select source entries by pinned zero-based ranges")
+    har.add_argument("source", type=Path)
+    har.add_argument("--plan", type=Path, required=True)
+    selection = har.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--check", action="store_true", help="Render and hash without writes")
+    selection.add_argument("--output", type=Path, help="New directory for selected.har and map")
+    review = commands.add_parser("review", help="Review generated offline evidence")
+    exch = review.add_subparsers(dest="view", required=True).add_parser(
+        "exchanges", help="Reconcile a pinned generated JMeter bundle against its workspace")
+    exch.add_argument("--workspace", type=Path, required=True)
+    exch.add_argument("--bundle", type=Path, required=True)
+    exch.add_argument("--source", type=Path, help="Original HAR for a directly selected capture")
+    exch.add_argument("--selection", type=Path, help="Matching selection output directory")
+    exch.add_argument("--offset", type=int, default=0)
+    exch.add_argument("--limit", type=int, default=10, help="Maximum rows per page (1..20)")
+    exch.add_argument("--review-pin", help="Identity of bundle and optional map for continuation")
     jmx = commands.add_parser("jmx", help="Inspect a local donor or transfer one approved fragment")
     views = jmx.add_subparsers(dest="action", required=True)
     tree = views.add_parser("tree", help="Page through the private component hierarchy")
@@ -150,9 +168,9 @@ def parser() -> argparse.ArgumentParser:
     generate.add_argument("--workspace", required=True, type=Path)
     generate.add_argument("--revision", type=int)
     generate.add_argument("--target", choices=("both", "jmeter", "loadrunner"), default="both")
-    generate.add_argument("--jmeter-json-extractor", choices=("strict", "native"), default="strict",
-                          help="Use JMeter JSONPath text for eligible JSON-only bindings "
-                               "or retain strict source-type validation (default)")
+    generate.add_argument("--jmeter-json-extractor", choices=("strict", "native"),
+                          help="Direct main-sample JSONPath for eligible ordinary JMeter exports "
+                               "(default); strict retains guarded scalar validation")
     generate.add_argument("--sampler-label-query", action="store_true",
                           help="Include readable URL query fields in private JMeter labels")
     generate.add_argument("--jmeter-arguments", choices=("auto", "editable", "raw"), default="auto",
@@ -195,7 +213,19 @@ def main(argv: list[str] | None = None) -> int:
         if args.verbose:
             logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
         app = Application()
-        if operation == "jmx":
+        if operation == "select":
+            from har2load.har_selection import select_har
+
+            operation = "select.har"
+            result = select_har(args.source, args.plan, args.output)
+        elif operation == "review":
+            from har2load.exchange_review import review_exchanges
+
+            operation = "review.exchanges"
+            result = review_exchanges(app, args.workspace, args.bundle, source=args.source,
+                                      selection=args.selection, offset=args.offset,
+                                      limit=args.limit, review_pin=args.review_pin)
+        elif operation == "jmx":
             from har2load.jmx_transfer import dependencies, node_view, transfer_fragment, tree_view
 
             operation = f"jmx.{args.action}"
