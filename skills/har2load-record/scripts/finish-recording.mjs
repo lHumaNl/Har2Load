@@ -4,12 +4,12 @@ import { constants } from 'node:fs';
 import { link, lstat, mkdir, open, opendir, realpath, rm, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { MAX_REQUESTS, MAX_STEPS, MiB, digest, json, validLabel } from './recorder-common.mjs';
+import { MAX_REQUESTS, MAX_STEPS, MiB, digest, json, validLabel, validTfSequence } from './recorder-common.mjs';
 import { renderAnnotation, validateHarBytes } from './annotation.mjs';
 import { auditBodies } from './body-audit.mjs';
 import windowsProject from './windows-project.cjs';
 
-const LIMIT = { har: 64 * MiB, state: 6 * MiB, map: MiB, manifest: 64 * 1024 };
+const LIMIT = { har: 64 * MiB, state: 6 * MiB, map: MiB, tfMap: 8 * MiB, manifest: 64 * 1024 };
 const GENERATION = '.finish-';
 const STAGE_NAME = /^\.finish-[a-zA-Z0-9]{6}$/;
 const OLD_POLICY = 'private_export_at_stop_ack_v1';
@@ -96,6 +96,7 @@ async function sealed(dir, supplied) {
   check(typeof state.capture_sha256 === 'string' && /^[a-f0-9]{64}$/.test(state.capture_sha256));
   check(state.clock_conflict === undefined || typeof state.clock_conflict === 'boolean');
   validSteps(state.steps);
+  check(validTfSequence(state) && (state.first_tf === undefined || state.steps.length > 0));
   return { state, state_sha256: digest(bytes) };
 }
 
@@ -172,6 +173,15 @@ function renderSteps(bytes, entries, mapping, capture_sha256) {
   return { map, rendered };
 }
 
+function renderTfMap(state, groups, annotated_sha256, entry_count) {
+  if (state.first_tf === undefined) return null;
+  const byLabel = new Map(groups.map(({label,entries}) => [label,entries]));
+  const steps = state.steps.map(({label,tf}, i) => ({number:i+1,label,tf,entries:byLabel.get(label) ?? []}));
+  const bytes = json({schema_version:'1.0',capture_sha256:state.capture_sha256,annotated_sha256,entry_count,steps});
+  check(bytes.length <= LIMIT.tfMap);
+  return bytes;
+}
+
 async function prepare(dir, state, state_sha256) {
   const raw = join(dir, 'raw.har');
   const bytes = await readPinned(raw, state);
@@ -181,16 +191,23 @@ async function prepare(dir, state, state_sha256) {
   const mapping = assignStepIntervals(entries, state);
   const body = auditBodies(entries);
   const { map, rendered } = renderSteps(bytes, entries, mapping, capture_sha256);
+  const tfMap = renderTfMap(state,mapping.groups,rendered?.output_sha256 ?? null,entries.length);
   const base = { id: state.id, context: state.context, directory: dir, ...summary(state, mapping, body),
     state_sha256, capture_sha256, capture_bytes, steps_sha256: map && digest(map),
     capture_identity_policy: state.capture_identity_policy };
   if (state.clock_policy === 'mcp_observed_boundaries_v1') base.clock_policy = state.clock_policy;
-  return { base, rendered, raw, map };
+  if (tfMap) base.tf_map_sha256 = digest(tfMap);
+  return { base, rendered, raw, map, tfMap };
 }
 
 function pathsFor(plan, stage) {
   return { raw: plan.raw, steps: plan.map && join(stage, 'steps.json'),
-    annotated: plan.map && join(stage, 'annotated.har') };
+    annotated: plan.map && join(stage, 'annotated.har'),
+    ...(plan.tfMap ? {tf_map:join(stage,'tf-map.json')} : {}) };
+}
+
+async function verifyTfMap(plan, paths) {
+  if (plan.tfMap) check(digest(await read(paths.tf_map, LIMIT.tfMap)) === plan.base.tf_map_sha256);
 }
 
 async function derivedDigest(plan, paths) {
@@ -263,14 +280,15 @@ async function verify(plan, { bytes: manifestBytes, info }) {
   const found = parse(manifestBytes);
   const dir = plan.base.directory;
   let stage;
-  if (plan.map) {
-    stage = dirname(found.paths.steps);
+  if (plan.map || plan.tfMap) {
+    stage = dirname(plan.map ? found.paths.steps : found.paths.tf_map);
     check(dirname(stage) === dir && STAGE_NAME.test(basename(stage)));
     await checkDir(stage);
   }
   const paths = pathsFor(plan, stage);
   check(isDeepStrictEqual(paths, found.paths));
   const annotated_sha256 = plan.map ? await derivedDigest(plan, paths) : null;
+  await verifyTfMap(plan, paths);
   const expected = { ...plan.base, paths, annotated_sha256 };
   check(manifestBytes.equals(json(expected)));
   await unchanged(plan);
@@ -282,6 +300,10 @@ async function stageManifest(plan, stage) {
   await checkDir(stage);
   const paths = pathsFor(plan, stage);
   const annotated_sha256 = plan.map ? await annotate(plan, paths) : null;
+  if (plan.tfMap) {
+    await writeNew(paths.tf_map, plan.tfMap);
+    await verifyTfMap(plan, paths);
+  }
   const result = { ...plan.base, paths, annotated_sha256 };
   const pending = join(stage, 'manifest.json');
   await writeNew(pending, json(result));
@@ -302,7 +324,7 @@ async function publish(plan, dest) {
       keepStage = WINDOWS;
       throw err;
     }
-    keepStage = !!plan.map;
+    keepStage = !!(plan.map || plan.tfMap);
     if (!WINDOWS) await unlink(pending).catch(() => {});
     return result;
   } finally {

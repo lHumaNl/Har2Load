@@ -3,7 +3,7 @@
 Contents: [Discovery](#locate-the-executable) · [Recipes](#exact-command-recipes) ·
 [Responses](#read-responses-accurately) · [Recovery](#writes-failures-and-resuming)
 
-Baseline: Har2Load **0.21.0a4**, new workspace schema 2.1, default scenario schema 1.5;
+Baseline: Har2Load **0.23.0a2**, new workspace schema 2.1, default scenario schema 1.5;
 `upgrade_jmeter_layout` explicitly enables 1.6.
 Existing 0.11.0a1/0.12.0a1 workspaces need no migration. The 0.11.0a1 CLI
 cannot compose; 0.12.0a1 can compose but has no `--shared-steps FILE`.
@@ -21,6 +21,25 @@ The map has `schema_version: "1.0"`, `capture_sha256` (raw bytes), and `steps`,
 each with a `label` and `entries` (zero-based indices in the original HAR array,
 not a historically timestamp-sorted summary). Do not overwrite an existing comment or discard entries.
 Import the annotated copy into a new workspace; its byte-derived IDs are its own.
+
+### Accept a commented SAZ
+
+When comments are requested, start from the manifest-verified `annotated.har`
+with the approved labels in `log.entries[i].comment`. Use the requested language
+for those labels (Cyrillic is supported). Do not use `_comment_ru`, a request
+or response comment, a JMX label or a TF tag as a substitute. Keep one stable
+label for each step; adding the method or URL to every label can colour requests
+as separate steps. If the language or assignments are wrong, resolve them in a
+new approved annotation from the pinned original; do not overwrite either HAR.
+
+If excluding entries, pin the **annotated HAR's own SHA-256** in the selection
+plan. For every retained index, compare `selected.har`'s standard comment with
+the corresponding annotated source comment using `source_indices`. If HTTP/1.x
+conversion is needed, convert **that selected file**, then verify the same
+ordered comments and count in the final HAR. With no exclusions, convert the
+annotated HAR directly if needed. Do not select from `raw.har` and hope to
+recover labels later. A retained entry lacking an approved label is a gap;
+never fill it by copying the preceding label or guessing from its URL.
 
 For each final approved load-test HAR, run `har2load export saz FINAL.har --check`.
 When writing is authorized, run `har2load export saz FINAL.har --output FINAL.load-review.saz`
@@ -40,6 +59,27 @@ Verify both digests. Preserve raw and annotated HAR, include all rows, and revie
 `missing_response_body_count` and `har2load-review.json` before handoff. Report an
 unsupported encoding or protocol against the indicated entry; do not patch bytes
 to bypass a refusal. A SAZ is not a Har2Load workspace/import input.
+
+For a fully labelled deliverable, `step_count: 0` is a blocker; a positive
+count is not a pass. After export run the **installed skill's** read-only
+helper with the exact final HAR and the actual archive (no WSL required):
+
+```text
+python -I "/path/to/har2load/scripts/verify_saz_comments.py" "FINAL.har" "FINAL.load-review.saz"
+```
+
+Require one matching `ui-comments` flag in session `SID=i+1` for **every**
+retained `log.entries[i].comment`, in order, not a GUI spot check or an equal
+set of unique labels. Record matched/expected counts and digests. If any row
+is missing, blank, duplicated or different, or verification cannot be run,
+**do not deliver the archive as a completed commented SAZ**. Report the gap
+by index, not by printing private values. Do not fix XML inside the archive.
+Accept only exit 0 (`status: ok`); the helper also checks the exporter's
+per-step colour and bold flag. It does not check the original-to-final label
+assignments or certify HTTP payloads. In no-execution mode, report the gate
+as not run.
+
+### Resolve the CLI
 
 1. Prefer the user's explicit executable or interpreter/module invocation. If a
    repository directory was supplied, inspect its documented launcher/venv rather
@@ -98,6 +138,61 @@ set "WS=C:\private work\booking"
 ".venv\Scripts\har2load.exe" inspect --workspace "%WS%" --revision 1 --section conflicts
 ```
 
+### Bulk bindings
+
+If one captured identifier recurs in many later requests, first declare its
+extractor and variable on the producer. Use the **model variable ID** (not a
+`${...}` reference or a captured token); the command obtains the literal from
+the recorded extraction check. For preparation and cross-chat handoff, author
+**one JSON plan**, not a transcript of command-line flags. Example:
+
+```json
+{
+  "schema_version": "1.0",
+  "workspace": "../workspaces/orders",
+  "base_revision": 2,
+  "rules": [
+    {"variable_id": "var_order", "purpose": "Reuse the created order ID", "exclude": []},
+    {"variable_id": "var_owner", "purpose": "Identify the owner, not the operator", "exclude": []}
+  ]
+}
+```
+
+```text
+har2load bulk check bindings-plan.json --report bindings-review.json
+har2load bulk prepare bindings-plan.json --review bindings-review.json --output NEW_CHANGE.json
+har2load changes validate NEW_CHANGE.json --workspace WS
+```
+
+Inspect counts and actual request locations, especially for short IDs. Check
+timing: a later HAR row need not start after the producer completed. Treat
+overlap and unknown times as unproven dependencies, not runtime evidence.
+`summary.counts` in the report separates `selected`, `satisfied` (already bound), `excluded`,
+`conflict`, `unsupported` and `unscanned`. These count rule/site rows, not
+unique HTTP requests. Read `summary.can_prepare` and `summary.blocker`:
+listing conflicts is a successful inspection, not permission to publish.
+Copy an unwanted site's ID into the owning rule's `exclude` array with a
+nonblank `reason`. Edit the **plan**, never the report. Repeat `check` using
+a fresh report filename. No
+priority or cascading replacement is inferred when rules compete. Resolve
+conflicts first. Resource-truncated scans cannot authorize replacement of
+an ambiguous prefix of matches. Set `"allow_partial": true` only after reviewing unsupported
+destinations and coverage gaps; preserve these qualifications in the handoff.
+If the base is still current and the reviewed change is authorized, apply the
+new file, then `generate --check` and inspect the actual JMX at the new
+revision. A model-level proposal is not evidence that the whole plan renders.
+
+`bulk check PLAN` without `--report` writes nothing. With `--report FILE`,
+stdout is still a compact summary; FILE is ordinary JSON with pins, producers,
+counts and all sites. Use existing parent directories. The two file commands
+resolve relative artifact paths against the **plan directory**, not the shell's
+working directory (`changes validate/apply` retain their usual CLI paths).
+Record actual plan/report/changeset paths, hashes and base revision in the
+checkpoint and next prompt. Reopen them after compact. A changed HEAD, edited
+plan or changed report requires a fresh check; do not fix up a saved report.
+For a one-off inspection the original `bulk bindings --workspace WS --revision
+REV --variable VAR --check` still supports bounded pages and explicit pins.
+
 ### Explicit selection and exchange review
 
 Use a private `plan.json` with `schema_version:"1.0"`, `index_base:0`, the exact
@@ -108,18 +203,26 @@ For a synthetic three-entry recording, the array could be
 Use reason labels matching `[A-Za-z][A-Za-z0-9_-]{0,63}`; never insert captured data.
 Do not use a 1-based report without first reconciling its digest and numbering.
 
-1. `har2load select har raw.har --plan plan.json --check`. Inspect counts, hashes and
+1. `har2load select har annotated.har --plan plan.json --check`. Inspect counts, hashes and
    `session_review`; each example links an excluded source index to a later kept candidate.
    Cookie names are matched without checking domain/path; neither signal proves a dependency.
    A bounded or empty scan does not prove a session survived. Revisit decisions with the owner.
 2. Repeat with `--output NEW_SELECTION` instead of `--check`. Compare all hashes.
    The map is written last. Preserve partial directories, choose a new destination on retry.
    `source_indices[derived_index]` gives the original index. Never alter either HAR.
-3. Import `NEW_SELECTION/selected.har` into a **new** workspace. If you also need a
-   representation conversion, the selection map does not authenticate that later file.
-4. Generate the ordinary editable bundle. Use
-   `har2load review exchanges --workspace WS --bundle BUNDLE --source raw.har --selection NEW_SELECTION`.
-   Omit **both** optional arguments if original provenance is unavailable (`source_index:null`).
+3. Choose the **final HAR before import**, also checking SAZ export compatibility.
+   - **Direct selection:** if no conversion is needed, import `NEW_SELECTION/selected.har`
+     into a new workspace. After generation review with
+     `har2load review exchanges --workspace WS --bundle BUNDLE --source annotated.har --selection NEW_SELECTION`.
+   - **Converted selection:** if HTTP/1.x conversion is needed, convert the selected
+     HAR to a new file, verify hashes/order/comments across that extra step and
+     import the converted HAR into a new workspace. Recheck header indices.
+     Review with `har2load review exchanges --workspace WS --bundle BUNDLE`
+     **without** `--source` and `--selection`: the map does not authenticate
+     converted bytes. Keep the two provenance steps in the handoff.
+4. In either route export the mandatory JMX delivery SAZ from the exact imported
+   bytes, not a precursor. Omit **both** optional review arguments also when
+   original provenance is unavailable (`source_index:null`).
    Review binds capture, model, report and JMX at the bundle revision, not the current head.
    Follow each continuation's `--offset`, `--limit`, `--review-pin` with identical inputs.
    Step ordinals start at one; HAR/header/operation indices start at zero. Inspect private
@@ -137,18 +240,18 @@ Do not use a 1-based report without first reconciling its digest and numbering.
    not have a responsible operation. Fix the described issue, then validate the whole batch.
 
 **Windows, offline.** The following `cmd.exe` commands assume trusted paths with spaces;
-replace them with your actual paths. `certutil -hashfile "capture files\raw.har" SHA256`
+replace them with your actual paths. `certutil -hashfile "capture files\annotated.har" SHA256`
 prints the source pin. No WSL, admin privileges, `chmod`, ACL or policy changes.
 
 ```bat
-"C:\Load Tools\venv\Scripts\har2load.exe" select har "capture files\raw.har" --plan "capture files\plan.json" --check
+"C:\Load Tools\venv\Scripts\har2load.exe" select har "capture files\annotated.har" --plan "capture files\plan.json" --check
 "C:\Load Tools\venv\Scripts\python.exe" -I "C:\Load Tools\har2load\scripts\jtl_summary.py" "run results\samples.jtl"
 ```
 
-In PowerShell use the call operator; `(Get-FileHash -LiteralPath 'capture files\raw.har' -Algorithm SHA256).Hash.ToLowerInvariant()` gives the lowercase pin.
+In PowerShell use the call operator; `(Get-FileHash -LiteralPath 'capture files\annotated.har' -Algorithm SHA256).Hash.ToLowerInvariant()` gives the lowercase pin.
 
 ```powershell
-& 'C:\Load Tools\venv\Scripts\har2load.exe' select har 'capture files\raw.har' --plan 'capture files\plan.json' --check
+& 'C:\Load Tools\venv\Scripts\har2load.exe' select har 'capture files\annotated.har' --plan 'capture files\plan.json' --check
 & 'C:\Load Tools\venv\Scripts\python.exe' -I 'C:\Load Tools\har2load\scripts\jtl_summary.py' 'run results\samples.jtl'
 ```
 
@@ -168,8 +271,10 @@ independently: an HTTP/1.1 label can
 hide pseudo-headers, and HTTP/2 need not have them. Read unchanged, convertible
 and blocked counts separately from the body audit: absent `content.text` is not
 an empty response. If every exchange is unchanged, import the original. If
-the target works with the original HAR, an HTTP/2 version label **alone** does not
-require conversion. A refusal to derive a new HTTP/1.1 representation is not a
+all requested outputs support the original HAR, a version label alone is not a
+reason to rewrite it. For JMX delivery, test SAZ compatibility too; do not
+export from a separately converted sibling while building JMX from the original.
+A refusal to derive a new HTTP/1.1 representation is not a
 refusal to import an existing HAR. If conversion is needed and the check passes, use
 `har2load convert http1 INPUT.har --output NEW.har`; verify input and output
 SHA-256 against the check before importing the new copy. This represents HTTP/1.1
@@ -193,18 +298,18 @@ literal User-Agent (`userAgent`, `userAgent2`, …). No header is invented.
 Check the `Test Plan` root and the plan-scoped HTTP Cache Manager (`clearEachIteration`
 enabled). In ordinary plans edit the native request fields, not a Groovy
 request builder: GET parameters in Parameters, POST query in Path, body in
-Body Data or form rows. Guarded raw fallback and literal-only folding still apply.
-For ordinary editable JMeter authoring with this skill, add
-`--jmeter-json-extractor native` to both generation commands. Verify the count
-in the target metadata and the extractor/consumer locations in `report.json`.
-Native results are text; select explicit `strict` when response type or numeric
-precision must not be coerced. Neither policy rewrites the rest of the JSON body.
+Body Data or form rows. A static field may retain its raw representation.
+An unsupported dynamic encoding blocks; it is not repaired with a script.
+No extractor-mode flag is needed. Verify native extractor and consumer locations
+in `report.json` against the JMX. Native JSON results are text; if the scenario
+requires checks or escaping the component cannot provide, report the blocker.
 Optional `--udv-config FILE` organizes generated variables, not their values:
 `{"schema_version":"1.0","aliases":{"https://example.test:8443":"visor"},"groups":{"Browser":["userAgent"]}}`.
 Only name variables that exist in the plan; unassigned variables stay in their
 default group. Pass identical config bytes on check and output. For an eligible
-future composition request, generate inputs explicitly with the legacy
-`--host-layout defaults` or `--host-layout literal` instead.
+static-only composition request, generate static inputs explicitly with the legacy
+`--host-layout defaults` or `--host-layout literal` instead. Explicit historical
+host layouts are not available for runtime generation.
 A service is scheme, hostname and effective port. Start with captured endpoints;
 the most frequent service is primary (ties: first in capture). Check HTTP Request
 Defaults against the primary protocol/domain/port and UTF-8 encoding variables,
@@ -305,6 +410,15 @@ For truncated flagged `--check`, repeat the same revision/targets/flags with a n
 
 ### Diagnostic code to first check
 
+For any size refusal, report the installed CLI version, diagnostic code and
+affected exchange/field if available. Identify what was limited: entire HAR,
+actual request/response body, or estimated size after runtime substitution.
+Report actual bytes, estimate and limit separately when known; otherwise say
+unknown. A worst-case estimate is not a truncated capture. Never remove a
+binding, replace an ID with its recorded literal or trim a body to make
+generation pass. Investigate actual oversize bodies separately; no blanket
+limit increase or hidden override.
+
 | Code | First check |
 |---|---|
 | `REQUEST_BODY_REPRESENTATION_REQUIRED` | Check `postData` on the indicated exchange **even if it has no bindings**. Generation still needs a body representation. Compare text/params or MIME/header at the listed conflict. |
@@ -316,3 +430,34 @@ For truncated flagged `--check`, repeat the same revision/targets/flags with a n
 | `JMETER_CONTENT_TYPE_REQUIRED` | Check the materialized Content-Type on the affected request; settle a reported MIME conflict from HAR evidence, not a guessed media type. |
 | `SCENARIO_INVALID` / `CHANGE_INVALID` | Check changeset shape and IDs, then probe **each** evidence pointer on its raw exchange and check each selection against a real conflict. These are general errors, not proof the first binding is wrong. |
 | `LOCATION_INVALID` / `LOCATION_NOT_FOUND` | Check the pointer relative to the selected section. Inspect its parent and descend one token/index at a time; stop at the missing key, out-of-range index or scalar string. See [model evidence](model.md#evidence-and-representation-conflicts). |
+
+## Propose named fragments
+
+With the recorder's `tf-map.json` and the **expected `tf_map_sha256` from its
+finish manifest**, ask which TF starts measured business. For a new workspace:
+
+```sh
+har2load layout fragments tf-map.json --map-sha256 MAP_SHA --workspace WS --revision 1 --business-from TF_UC1.1 --uc-id UC1.1 --name SearchRooms --check
+```
+
+`--business-from` proposes a Simple Controller for each **retained, traffic-
+bearing** business recording step (an ASCII identifier label, otherwise
+`stepN`); steps with no retained exchanges are not inferred as measured
+actions. The outer UC transaction remains. If the scenario needs another
+step tree, use `--layout BASE_LAYOUT.json` instead, or omit both options to
+reuse the pinned revision's already declared layout. No automatic split of a
+major step across TFs. If a UI-only step needs placement, make an explicit
+named layout ([model](model.md#named-fragments-within-one-recorded-uc)).
+
+For a directly selected HAR also pass `--source MAPPED.har --selection SELECTION_DIR`.
+If the final preparation was `convert http1`, add `--before-http1 INPUT.har`
+(the exact `selected.har` when both transformations were used). The CLI reproduces
+the transformations before reusing original **entry** indices, not header indices.
+Unknown bytes, retained gaps and conflicting order block; review evidence rather
+than guessing. No TF map for an older HAR? Use the explicit layout above.
+
+Inspect the preview counts and pending decisions. Repeat the same options with
+`--output NEW_CHANGE.json` **instead of** `--check`. Neither invocation changes
+the workspace. Compare `change_sha256`, inspect the private proposed changeset,
+and only after confirmation use `changes validate`, `changes apply`, `generate`
+and `review exchanges` on the resulting revision. The reviewed rows name their TF.

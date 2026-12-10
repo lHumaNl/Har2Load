@@ -11,6 +11,64 @@ language. Do not require the user to run `import` before invoking this skill.
 
 ## Choose the mode and read the relevant references
 
+For an end-to-end job keep discovery → clean recording → offline HAR analysis →
+JMX authoring/generation in **four distinct top-level chats with the engineer**, in
+that order. With an existing verified HAR start offline; do not redo capture.
+Review-only and check-only requests stay within their stated permissions. Do
+not run stages in subsessions: each stage owner must be able to ask the
+engineer directly and wait for the answer. Optional read-only checks can
+return questions to the owner; never treat an unanswered question as approval.
+Delegate a bounded research question only if isolation or specialization pays
+off. Supply pinned primary sources, require evidence locations and verify them
+in the owning chat. Use multiple independent reviews for distinct risks or a
+changed artifact, not for ceremony. Record each required review's scope, timing
+and result; a late check does not satisfy a pre-action gate.
+
+1. **Offline HAR analysis:** verify the capture handoff, inspect/import the
+   approved input, identify prerequisites, business boundaries, correlation
+   evidence and unsupported cases. A baseline `generate --check` is diagnostic,
+   not a JMX deliverable. Hand off private `analysis-notes.md` beside the
+   workspace (not inside its immutable objects): actual scenario, `recon-notes.md`
+   and `capture-notes.md` paths if supplied, approved HAR path/SHA-256,
+   source→derived map if applicable, workspace path/revision, and checked
+   producer→consumer locations vs hypotheses. If a workspace is not available
+   and import is not authorized, record that gap; do not import.
+2. **JMX authoring/generation:** in a fresh session reopen the brief and pinned
+   analysis; confirm the workspace revision before applying approved changes.
+   Record the resulting revision, then check, generate and verify that revision
+   within scope. The stage owns private `handoff.md` beside the output directory:
+   cite the pinned analysis, accepted changes, checks and deliverables in §6.
+   Do not repeat an apply, import another workspace or change a decision just
+   because the earlier conversation is unavailable.
+
+### Resume the current stage
+
+**At entry and after every compact**, before resuming operations, reread the
+installed skill(s) for this stage, relevant references, brief and latest private
+handoff/checkpoint. Check on-disk hashes, model revision/history and the last
+confirmed action, not just the compaction summary. Resolve mismatches before
+writing. Refresh the stage note on resuming, at material decisions, before
+interruption/compact when possible and at exit, even if blocked. Record actual artifact paths/pins
+(or why unavailable), decision owner and status, observed vs hypothetical
+behavior, last action/result, gaps/questions and next safe action. Return the
+note's path. For **check-only or read-only**, return its complete handoff content
+and proposed path without writing any note, import, changes or output files
+unless separately approved. Never include secrets, bodies or tool transcripts.
+
+### Hand off to the next chat
+
+**At a completed stage boundary:** if JMX generation is requested next, also
+write `prompt-jmx-<UC>.md` beside `analysis-notes.md`. Unlike the evidence
+note, this is a ready-to-run brief for **one stage**: in the engineer's
+language, start with the filled-in [opening block](references/stage-opening.md),
+then approved scope, outstanding questions and first safe action. Use a new filename; never overwrite. Return
+both paths and a ready-to-paste message with the actual prompt path. Stop;
+the engineer opens the new chat. In no-write mode return the complete prompt
+and handoff inline. If blocked, ask here first. At the final requested stage
+deliver the handoff; do not manufacture another prompt or start a load test.
+
+### Choose the relevant recipe
+
 - **Prepare instructions for a later capture session** (not a HAR or JMX now):
   use the start-prompt mode of `har2load-record`; do not run the CLI.
 - **Prepare offline** when given a HAR or workspace. If the task is to **make a
@@ -25,13 +83,17 @@ language. Do not require the user to run `import` before invoking this skill.
   [review.md](references/review.md); do not import, apply, generate outputs or edit files.
 - Read [intake.md](references/intake.md) before interpreting multiple recordings.
 - Read [cli.md](references/cli.md) before invoking the tool; it defines discovery,
-  commands, continuation and recovery for 0.21.0a4, including how to check HTTP/1 compatibility
+  commands, continuation and recovery for 0.23.0a2, including how to check HTTP/1 compatibility
   before import and how to organize the generated JMeter variables.
 - Read [model.md](references/model.md) before authoring a changeset.
-- **Load-test handoff:** unless the engineer opts out, include a private Fiddler
-  Classic `.saz` for each final approved load-test HAR. Export those exact bytes:
-  if an approved load subset replaced the full annotated HAR as the input, use
-  the subset, not the recorder's full review copy. Follow [cli.md](references/cli.md).
+- **JMX delivery requires a private Fiddler Classic `.saz` per final load HAR.**
+  Export the exact bytes imported for that JMX workspace (including any approved
+  selection and HTTP/1.x conversion). Match the SAZ source digest to the workspace
+  capture digest, not a filename. If export or verification fails, the handoff is
+  incomplete, even if the JMX generated. For a commented SAZ, select
+  from the verified **annotated** HAR, not the raw recording. Require the
+  [all-session comment check](references/cli.md#accept-a-commented-saz);
+  matching digests alone do not prove the archive has comments.
   In review-only or check-only mode do not write files.
 - Read [target-code.md](references/target-code.md) only when ordinary scalar
   declarations cannot express the approved transformation.
@@ -87,8 +149,7 @@ or a different grouping, use the same `--udv-config FILE` on check and publicati
 
 Keep a private decision record with: input/workspace/capture identity, UC label,
 primary versus supporting recording, target(s), decision rationale and open questions.
-This record is agent-owned context, not a new Har2Load CLI schema or command.
-In review-only mode, return decisions in the review instead of writing this record.
+Keep this in the stage note, not a second ledger or new Har2Load CLI schema.
 
 ## 3. Investigate before editing
 
@@ -150,6 +211,10 @@ Use the CLI to validate and render supported declarations. If it cannot
 reproduce your choice, identify the exact limitation and recommend an alternative.
 Never silently substitute a component or weaken a check. If the alternative
 changes scenario behavior, get the engineer's decision before applying it.
+For repeated IDs prefer the [JSON plan → check report → changeset](references/cli.md#bulk-bindings) or
+[candidate search and explicit bindings](references/model.md#selectors-types-and-bindings);
+the engineer need not enumerate each request. For size refusals follow the
+[diagnostic checklist](references/cli.md#diagnostic-code-to-first-check).
 
 Use **English** for final JMeter and LoadRunner step and transaction names,
 regardless of the engineer's chosen HAR/SAZ comment language. Map each original
@@ -165,6 +230,14 @@ Keep each major step as TC if measured, otherwise SC. Add numbered `1.1`, `1.2`
 SCs only for confirmed substeps; otherwise keep HTTP directly under the major
 step. Do not invent traffic for local UI actions. Persist the approved tree with
 [`set_jmeter_layout`](references/model.md#jmeter-business-layout), not group renames.
+Recorder labels alone do not declare fragment membership. If the recorder used
+opt-in `--tf` on `start`/`step` (see the recorder's `capture.md`), consult its
+`steps --id` evidence and verify the corresponding pinned entries in order.
+For a confirmed named layout, follow [model.md](references/model.md); an
+interval mark is not approval. Do not infer named fragments from labels when
+`--tf` is absent. If a required boundary is ambiguous or unsupported, stop;
+do not hand-edit JMX XML, split
+the HAR or use composition to simulate a shared session.
 If login should reuse a TF from a ready-made JMX, obtain the local file and
 confirm the fragment and placement using [donor transfer](references/jmeter-composition.md#transfer-one-donor-test-fragment).
 Use `jmx tree` and `jmx dependencies` first. Do not copy a donor Thread Group,
@@ -178,25 +251,19 @@ Only opt into `--sampler-label-query` when exposing query values in metrics is
 appropriate. Inspect Path, Parameters and Body Data separately: use `--jmeter-arguments
 editable` for ordinary forms when normalization is acceptable, `raw` when exact
 encoded spelling matters. Do not mix a POST URL query with form-body arguments.
-In ordinary generation verify visible `${name}` bindings (typed/escaped values
-may use `${H2L_field_…}`), and verify that no request-assembly processor rewrites
-the engineer's edits. A lifecycle or extraction processor is not an assembler.
+Trace each runtime binding to its native reference in the visible sampler or
+header field. If the required representation is not supported there, report the
+blocker. Do not repair it with a processor that rewrites the request at runtime.
 Use `inspect --section redirects` for later-hop evidence. A redirect is a
 relationship, not a scheduling rule: keep intervening retained traffic in HAR
 order. Never enable automatic follow or invent a missing hop to fill a gap.
 
-For JMeter authoring prefer native post-processors: JSON Extractor (JSONPath)
-for structured JSON, Boundary Extractor for stable literal delimiters, or
-Regular Expression Extractor when a pattern is needed. Attach the extractor to
-the producing sampler. Name it `varName <<< ExtractorType` (e.g.
-`taskId <<< JSON Extractor`) and set its default to `ERROR_varName`.
-Use JSR223 only for a transformation or selection the native components cannot
-express reliably; document why. For ordinary editable JMeter authoring, pass
-`--jmeter-json-extractor native` on **both** check and output, unless the
-engineer needs strict response typing/precision; then use `strict` instead.
-For a simple ID expect **one** JSON Extractor, **Main sample only**, actual
-export name and literal default, directly on its producer. No `Read JSON source`,
-`Format …`, producer reset, or DebugTG iteration reset solely for these exports.
+For JMeter use a supported native extractor on the producing sampler, not
+generated Groovy. For a simple JSON ID expect **one** JSON Extractor, **Main
+sample only**, actual export name, JSONPath and literal default. Inspect the
+generated JMX and report to confirm the producer and every consumer. If a
+selector, live encoding or failure requirement cannot be represented natively,
+report the exact limitation; there is no second extraction mode.
 Prefer a confirmed business predicate over a recorded array index. Match the
 selected row on stable fields and return its current ID; verify one match on
 the recorded response. For example `$.store.book[?(@.category == 'fiction')].id`
@@ -210,29 +277,21 @@ Only when a consumer needs all IDs as comma-separated text, use `all_concat`
 with match `-1` and **Compute concatenation var**. If both are needed, declare
 two extractors with identical JSONPath and different reference names: one
 `random_one`, one `all_concat`. No JSR223 or automatic change to an existing UC.
-Do not make the captured ID itself the condition. Keep any justified post-extraction transform
-separate: e.g. native extraction of multiple IDs followed by building the required
-array of objects (not an automatically supported collection binding).
-Explain that eligible native paths use JMeter text semantics. Do not apply
-this option to historical composition inputs.
-Inspect the actual JSON Extractor count and source maps, report any strict
-fallback, and never just delete a processor that other consumers depend on.
+Do not make the captured ID itself the condition. Native JSONPath results are
+text, not checked JSON serialization. A skipped producer does not write a
+default. Do not promise arbitrary string escaping or an iteration reset.
 
-For authored multi-output extractors and JSR223 Pre/PostProcessors use ordered
-names without spaces, e.g. `taskId,taskJob <<< JSR223 PostProcessor`. With no
-outputs, give the processor a short English action name (2–3 words). For
-iteration-only bookkeeping in a declared UC, verify a zero-pause Flow Control
-Action with a child JSR223 PreProcessor before the prerequisites, not a separately
-reported sampler. Without the declaration the scalar initializer is still a JSR223 Sampler.
-
-For dynamic **inputs**, first identify their source: fixed business constant,
-value selected from a live response, or value generated at runtime. Prefer
-built-in JMeter functions, including nested functions, when they express the
-confirmed rule. See [bounded parameter choices](references/intake.md#bounded-parameter-choices)
-for an example and when to use a Groovy JSR223 PreProcessor instead.
+For dynamic inputs, distinguish constants, response values and runtime choices
+using the [intake questions](references/intake.md#bounded-parameter-choices).
+Only for an explicitly justified local operation that native components cannot
+express, author a standalone `jmeter_local_groovy_v1` script directly under
+its sampler. Use `vars` with actual native names: source keys for external inputs,
+export names for outputs. Do not use a helper or wrapped body;
+see [target-code.md](references/target-code.md). Never add code automatically
+to make a blocked declaration generate.
 
 Declare variables, producer extractors, exact consumer bindings and lifecycle.
-Retain unrelated-response values; reset at declared producer attempts/boundaries.
+Distinguish model lifecycle declarations from what a native extractor actually writes.
 Do not hardcode captured session values as substitutes for correlation. Leave the
 native cookie jar enabled; select initial cookies only on explicit user intent.
 Do not introduce cookie parsers, per-request fixed Cookie headers, or changes to
@@ -264,9 +323,10 @@ Preserve partial outputs on failure; never overwrite them or call partial succes
 a complete release. When initial-cookie flags were used, inspect that generation's
 report, not a default-only recomputation without the flags.
 
-For a requested common JMX, use `compose jmeter` after generating eligible UCs
-independently with `--host-layout defaults` or `literal` explicitly: the composer
-does not merge grouped-UDV plans. Confirm the labels and separate debug users.
+For a requested common JMX, use `compose jmeter` only with eligible **static**
+UCs generated independently with `--host-layout defaults` or `literal`.
+Runtime UCs and grouped-UDV plans are not composition inputs. Deliver them
+separately rather than removing correlations. Confirm labels and separate debug users.
 If the user opted in, follow the [candidate review and plan procedure](references/jmeter-composition.md#select-shared-steps).
 Show every candidate, include only explained high-confidence or explicitly confirmed
 matches, and leave rejected or unanswered ranges separate. Use `--shared-steps FILE`
@@ -277,11 +337,14 @@ assets, not a complete Solution or a fabricated `.usr` project.
 
 ## 6. Return a concise, honest handoff
 
-Report:
+In `handoff.md` (or its returned content in no-write mode), report:
+- the four [required acceptance rows](references/review.md#required-result-rows)
+  for the delivered plan, with evidence, not a numerical score;
 - UC/recording decisions and any unresolved question;
 - shared-step choice and, if enabled, dispositions and reasons for both reused and separate steps;
 - workspace, pinned revision and generated output paths;
 - final load HAR and matching SAZ path per UC, source and archive SHA-256,
+  expected/verified comment counts for every retained session or a comment blocker,
   missing-body counts or export blocker; distinguish it from any full-capture SAZ;
 - which correlations/transformations were added and why, without secret values;
 - formal model validity and recorded checks (including unavailable evidence);

@@ -1,10 +1,7 @@
 """Synthetic structural tests; no native execution or input manifests."""
 
-import base64
-import json
 import xml.etree.ElementTree as ET
 from dataclasses import replace
-from typing import Any
 
 import pytest
 
@@ -12,11 +9,9 @@ from har2load import jmeter
 from har2load.domain import Har2LoadError
 from har2load.generation_types import NativeGroup, NativeRequest, RequestPlan
 from har2load.jmeter_composition import compose_jmx
-from har2load.runtime_types import RuntimePlan, RuntimeSlot, RuntimeTemplate
 from har2load.shared_steps import SharedBlock, StepUse
+from tests.test_jmeter import prop
 from tests.test_jmeter_composition import FIRST, SECOND, generated
-from tests.test_jmeter_runtime import config, correlation, plan, prop, variable
-from tests.test_jmeter_sources import external
 
 NAME = "TF_Shared_Catalog"
 PIN = "a" * 64
@@ -113,110 +108,6 @@ def test_static_wire_field_differences_block(difference: str) -> None:
     blocked(one, other, block(("g1",), ("g1",)))
 
 
-def local_runtime(suffix: str) -> RequestPlan:
-    original = correlation()
-    r = original.runtime
-    assert r is not None
-    p, c, v, e, b = (key + suffix for key in ("producer", "consumer", "var", "ext", "bind"))
-    declaration = {**r.variables[0], "id": v, "source": {"kind": "extracted", "extractor_id": e},
-                   "initialize": {"event": "after_response", "exchange_id": p}}
-    seed = {**external("initial" + suffix), "id": "seed" + suffix, "name": "seed"}
-    unrelated = {**variable({"kind": "literal", "value": suffix}), "id": "unused" + suffix,
-                 "name": "unused" + suffix}
-    producer = replace(r.requests[0], id=p,
-                       body=RuntimeTemplate((RuntimeSlot("first" + suffix, seed["id"], "json"),)))
-    consumer = replace(r.requests[1], id=c, body=RuntimeTemplate((RuntimeSlot(b, v, "json"),)))
-    runtime = replace(r, requests=(producer, consumer), extractors=({**r.extractors[0], "id": e,
-                      "exchange_id": p},), variables=(declaration, seed, unrelated))
-    requests = tuple(replace(n, id=i, group_id="g" + suffix)
-                     for n, i in zip(original.requests, (p, c), strict=True))
-    return replace(original, requests=requests, runtime=runtime,
-                   groups=(NativeGroup("g" + suffix, "business step", (p, c)),))
-
-
-def private_rows(tree: ET.Element, label: str) -> dict[str, str]:
-    debug = branch(tree, "DebugTG_" + label)
-    node = debug.find(".//UserParameters")
-    assert node is not None and debug[2].tag == "JSR223Sampler" and debug[3][0] is node
-    return {k.text: v.text for k, v in zip(node[0], node[1][0], strict=True)}
-
-
-def event_nodes(tree: ET.Element) -> list[ET.Element]:
-    return [n for n in tree.iter() if n.tag in {"JSR223PreProcessor", "JSR223PostProcessor"}]
-
-
-def test_shared_runtime_preserves_every_event_byte_and_all_caller_local_ids() -> None:
-    one, two = local_runtime("left"), local_runtime("right")
-    plain = compose(one, two)
-    tree = compose(one, two, block(("gleft",), ("gright",)))
-    shared = event_nodes(branch(tree, NAME))
-    assert len(shared) == 4
-    assert len(list(tree.iter("UserParameters"))) == 2
-    assert not tree.findall(".//TestPlan//elementProp[@elementType='Argument']")
-    for label, suffix in ((FIRST, "left"), (SECOND, "right")):
-        rows = private_rows(tree, label)
-        assert rows[f"har2load.input.{label}.token"] == "initial" + suffix
-        for idx, (common, original) in enumerate(zip(shared, event_nodes(branch(plain, label)),
-                                                      strict=True)):
-            event = ("before_request", "after_response")[idx % 2]
-            key = f"har2load.shared.1.1.{idx // 2 + 1}.{event}"
-            assert prop(common, "parameters") == "${" + key + "}"
-            assert rows[key] == prop(original, "parameters")
-            assert prop(common, "script") == prop(original, "script")
-            assert json.loads(base64.b64decode(rows[key], validate=True)) == config(original)
-            assert prop(common, "filename") == ""
-
-
-@pytest.mark.parametrize("change", ["literal", "encoding", "order", "section", "header", "name",
-                                    "type", "seed-key", "scope", "selector", "effect", "generator"])
-def test_runtime_requires_identical_order_types_selectors_and_effects(change: str) -> None:
-    one = local_runtime("one")
-    other = local_runtime("two")
-    r = other.runtime
-    assert r is not None
-    prod, consume = r.requests
-    token, seed, spare = r.variables
-    slot = consume.body.parts[0]
-    modifications: dict[str, Any] = {
-        "literal": replace(consume, url=RuntimeTemplate(("https://example.invalid/PRIVATE",))),
-        "encoding": replace(consume, body=RuntimeTemplate((replace(slot, encoding="text"),))),
-        "order": replace(consume, body=RuntimeTemplate(
-            (slot, RuntimeSlot("b", seed["id"], "json")))),
-        "section": replace(consume, headers=(("X-New", consume.body),), body=None),
-        "header": replace(consume, headers=(*consume.headers,
-                                            ("X-Other", RuntimeTemplate(("x",))))),
-    }
-    if change in modifications:
-        r = replace(r, requests=(prod, modifications[change]))
-    else:
-        r = change_declaration(r, change, token, seed, spare)
-    blocked(one, replace(other, runtime=r), block(("gone",), ("gtwo",)))
-
-
-def change_declaration(r: RuntimePlan, change: str, token: dict, seed: dict, spare: dict
-                       ) -> RuntimePlan:
-    if change == "selector":
-        e = {**r.extractors[0], "selector": {"dialect": "json_path_subset_v1", "expression": "$.x"}}
-        return replace(r, extractors=(e,))
-    if change == "effect":
-        spare = {**spare, "initialize": {"event": "after_response", "exchange_id": "producertwo"}}
-    if change == "scope":
-        token = {**token, "scope": "session", "reset": "session_start"}
-    if change == "name":
-        token = {**token, "name": "PRIVATE"}
-    if change == "seed-key":
-        seed = {**seed, "source": {**seed["source"], "key": "PRIVATE"}}
-    if change == "generator":
-        seed = {**seed, "source": {"kind": "generated", "generator": "uuid"}}
-    if change == "type":
-        token = {**token, "value_type": "number"}
-    return replace(r, variables=(token, seed, spare))
-
-
-def test_mixed_profiles_are_not_unified() -> None:
-    blocked(static("a"), plan(), block(("g1",), ("g1",)))
-
-
 @pytest.mark.parametrize("first_visible", [True, False])
 def test_shared_query_cannot_change_caller_label_visibility(first_visible: bool) -> None:
     model = static("catalog?key=PRIVATE_QUERY")
@@ -240,29 +131,6 @@ def test_equivalent_static_source_bytes_do_not_make_editable_and_raw_interchange
     assert error.value.code == "COMPOSE_SHARED_MISMATCH"
 
 
-def test_shared_runtime_query_visibility_uses_template_not_failed_sampler_url() -> None:
-    model = plan()
-    runtime = model.runtime
-    assert runtime is not None
-    request = replace(runtime.requests[0], url=RuntimeTemplate(("https://example.invalid/?x=one",)))
-    model = replace(model, runtime=replace(runtime, requests=(request,)))
-    inputs = [(label, jmeter.JMeterGenerator(include_query=visible).generate(model)
-               .files[jmeter.ARTIFACT]) for label, visible in ((FIRST, True), (SECOND, False))]
-    assert compose_jmx(inputs)
-    with pytest.raises(Har2LoadError) as error:
-        compose_jmx(inputs, shared_steps=(block(("g1",), ("g1",)),))
-    assert error.value.code == "COMPOSE_SHARED_MISMATCH"
-
-
-def test_out_of_range_extractor_producing_a_live_slot_is_not_assumed_equivalent() -> None:
-    src = correlation()
-    groups = (NativeGroup("g1", "Producer", ("r1",)), NativeGroup("g2", "Consumer", ("r2",)))
-    src = replace(src, groups=groups,
-                  requests=(src.requests[0], replace(src.requests[1], group_id="g2")))
-    err = blocked(src, src, block(("g2",), ("g2",)))
-    assert err.code == "COMPOSE_SHARED_DEPENDENCY"
-
-
 def test_unknown_uc_or_single_caller_is_not_a_shared_fragment() -> None:
     one = static("a")
     first = block(("g1",), ("g1",))
@@ -271,16 +139,15 @@ def test_unknown_uc_or_single_caller_is_not_a_shared_fragment() -> None:
         blocked(one, one, replace(first, uses=uses))
 
 
-def test_nonparticipants_are_unchanged_and_a_missing_seed_needs_no_global_variable() -> None:
-    one, other = generated(plan(external())), generated(static("a"))
+def test_nonparticipants_are_unchanged_and_sharing_adds_no_runtime() -> None:
+    one, other = generated(static("b")), generated(static("a"))
     inputs = [(FIRST, one), (SECOND, one), ("TF_Other", other)]
     legacy = compose_jmx(inputs)
     assert legacy == compose_jmx(inputs, shared_steps=())
     tree = ET.fromstring(compose_jmx(inputs, shared_steps=(block(("g1",), ("g1",)),)))
     for label in ("TF_Other", "DebugTG_TF_Other"):
         assert ET.tostring(branch(tree, label)) == ET.tostring(branch(ET.fromstring(legacy), label))
-    assert set(private_rows(tree, FIRST)) == {
-        "har2load.shared.1.1.1.before_request", "har2load.shared.1.1.1.after_response"}
+    assert not any(n.tag.startswith("JSR223") or n.tag == "UserParameters" for n in tree.iter())
 
 
 def test_like_requests_cannot_be_reordered_across_step_boundaries() -> None:
@@ -311,25 +178,3 @@ def test_three_calls_resolve_one_definition() -> None:
     assert len(list(tree.iter("CookieManager"))) == 3
     for label in labels:
         assert contents(branch(tree, label)) == [NAME]
-
-
-def test_ambiguous_exported_names_rejected_even_when_a_duplicate_has_no_local_binding() -> None:
-    candidate = plan()
-    r = candidate.runtime
-    assert r is not None
-    alias = {**r.variables[0], "id": "other"}
-    dup = replace(candidate, runtime=replace(r, variables=(*r.variables, alias)))
-    assert blocked(candidate, dup, block(("g1",), ("g1",))).code == "COMPOSE_SHARED_AMBIGUOUS"
-
-
-def test_reusing_the_same_two_slots_in_reverse_order_is_not_equivalent() -> None:
-    candidate = local_runtime("one")
-    r = candidate.runtime
-    assert r is not None
-    produce, consume = r.requests
-    slots = (RuntimeSlot("b1", "varone", "json"), RuntimeSlot("b2", "seedone", "json"))
-    plans = []
-    for order in (slots, slots[::-1]):
-        req = replace(consume, body=RuntimeTemplate(("[", order[0], ",", order[1], "]")))
-        plans.append(replace(candidate, runtime=replace(r, requests=(produce, req))))
-    blocked(*plans, block(("gone",), ("gone",)))

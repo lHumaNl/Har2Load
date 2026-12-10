@@ -46,7 +46,8 @@ def setup(tmp_path, runtime=False, *, host_only=False, expires=None, same_site=N
             "evidence": [{"exchange_id": producer, "location": "/response"}],
             "operations": [{"op": "upsert_variable", "variable": {
                 "id": "v", "name": "v", "value_type": "string",
-                "source": {"kind": "generated", "generator": "uuid"},
+                "source": {"kind": "external", "key": "cookie_test_input",
+                           "initial_value": "not-a-cookie", "allow_empty": False},
                 "initialize": {"event": "iteration_start"}, "scope": "iteration",
                 "reset": "iteration_start", "purpose": "Synthetic runtime", "sensitive": False}}]}))
         app.changes_apply(workspace, change)

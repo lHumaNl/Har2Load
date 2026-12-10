@@ -8,7 +8,7 @@ from typing import cast
 
 from har2load import __version__, parameters
 from har2load.domain import Har2LoadError, JSONValue
-from har2load.generation_types import MAX_GENERATED_BYTES
+from har2load.generation_types import GENERATION_PROFILE, MAX_GENERATED_BYTES
 from har2load.jmeter import ARTIFACT
 from har2load.jmeter_composition import PathBindings, SamplerPolicy, compose_jmx
 from har2load.jmeter_layout import LAYOUT_SCHEMA, validate_layout
@@ -26,15 +26,13 @@ _KNOWN = frozenset({ARTIFACT, "report.md", "report.json", "loadrunner/Action.c",
                     "loadrunner/globals.h", "loadrunner/vuser_init.c", "loadrunner/vuser_end.c",
                     "loadrunner/README.txt", "loadrunner/native_inputs.prm"})
 _INPUT_TABLE = re.compile(r"loadrunner/data/input_[0-9a-f]{64}\.dat")
-_PROFILES = {"static_literals_v1": ("generated_static_artifacts", "1", "1.3"),
-             "scalar_runtime_v1": ("generated_runtime_artifacts", "5", "1.7")}
 _POLICY = "independent_debug_thread_groups_v1"
 _LITERAL_ONLY_PRODUCERS = ("0.11.0a1", "0.12.0a1", "0.13.0a1")
 _LEGACY_LABEL_PRODUCERS = (*_LITERAL_ONLY_PRODUCERS, "0.14.0a1", "0.15.0a1")
 _PRE_ARGUMENT_PRODUCER = "0.16.0a1"  # Published legacy labels or local endpoint_v1, both raw.
 _BUSINESS_PRODUCERS = ("0.18.0a1", "0.19.0a1", "0.20.0a1", "0.20.0a2",
                        "0.20.0a3", "0.20.0a4", "0.20.0a5", "0.20.0a6", "0.21.0a1", "0.21.0a2",
-                       "0.21.0a3", "0.21.0a4")
+                       "0.21.0a3", "0.21.0a4", "0.22.0a1", "0.22.0a2", "0.23.0a1", "0.23.0a2")
 _ARGUMENT_PRODUCERS = ("0.17.0a1", *_BUSINESS_PRODUCERS)
 _BUSINESS_POLICY = "business_layout_policy"
 
@@ -221,26 +219,16 @@ def _require_ordinary_layout(target: dict[str, JSONValue], report: dict[str, JSO
                         "Cannot compose declared UC layouts. Use the source bundle.", 3)
 
 
-def _profile_contract(profile: JSONValue, manifest: dict[str, JSONValue]) -> tuple[str, str, str]:
-    if isinstance(profile, str) and profile in _PROFILES:
-        return _PROFILES[profile]
-    targets = manifest.get("targets")
-    if profile == "authored_scalar_runtime_v1" and isinstance(targets, dict):
-        target = targets.get("jmeter")
-        if isinstance(target, dict) and _BUSINESS_POLICY in target:
-            # Inspect only to diagnose the explicit layout. Never compose authored artifacts.
-            return "generated_runtime_artifacts", "4", "1.7"
-    raise Har2LoadError("COMPOSE_PROFILE_UNSUPPORTED",
-                        "Expected generated static or bounded scalar JMeter artifacts.", 3)
-
-
 def _source(label: str, root: Path, budget: _Budget, *, sharing: bool) -> _Source:
     if root.is_symlink() or root.is_junction() or not root.is_dir():
         raise _bad()
     raw_manifest = budget.read(root, "manifest.json", 1024 * 1024)
     manifest = _metadata(raw_manifest)
     profile = manifest.get("profile")
-    kind, version, schema = _profile_contract(profile, manifest)
+    if profile != GENERATION_PROFILE:
+        raise Har2LoadError("COMPOSE_PROFILE_UNSUPPORTED",
+                            "Only generated static_literals_v1 JMeter bundles can be composed.", 3)
+    kind, version, schema = "generated_static_artifacts", "1", "1.3"
     files = _obj(manifest.get("files"))
     capture = _digest(manifest.get("capture_sha256"))
     revision = manifest.get("scenario_revision")
@@ -292,10 +280,9 @@ def _source(label: str, root: Path, budget: _Budget, *, sharing: bool) -> _Sourc
     if (modern and target.get("host_layout") not in ("defaults", "literal")
             or not modern and "host_layout" in target):
         raise _bad()
-    static = profile == "static_literals_v1"
     bindings = (_report_bindings(report, "request_path")
-                if static and (sharing or not policy.legacy) else None)
-    query = _report_bindings(report, "request_query") if static and policy.include_query else None
+                if sharing or not policy.legacy else None)
+    query = _report_bindings(report, "request_query") if policy.include_query else None
     return _Source(retained[ARTIFACT], {
         "label": label, "workspace_id": manifest["workspace_id"], "scenario_revision": revision,
         "model_sha256": model, "capture_sha256": capture, "report_sha256": files["report.json"],
@@ -362,7 +349,6 @@ def compose_jmeter(sources: list[tuple[str, Path]], output: Path | None, *,
     enabled = host_layout != "literal"
     fallback = None
     layouts = tuple(u.provenance["source_host_layout"] == "defaults" for u in verified)
-    scalars = tuple(u.provenance["profile"] == "scalar_runtime_v1" for u in verified)
     policies = tuple(u.policy for u in verified)
     bindings = tuple(u.path_bindings for u in verified)
     query = tuple(u.query_bindings for u in verified)
@@ -370,7 +356,7 @@ def compose_jmeter(sources: list[tuple[str, Path]], output: Path | None, *,
 
     def render(defaults: bool) -> bytes:
         return compose_jmx(inputs, shared_steps=blocks, host_defaults=defaults,
-                           source_layouts=layouts, source_scalars=scalars,
+                           source_layouts=layouts,
                            source_policies=policies, source_path_bindings=bindings,
                            source_query_bindings=query)
 

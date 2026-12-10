@@ -34,14 +34,17 @@ were the delivered result. Treat the author's explanation as a claim to check.
 3. **Correlation:** Does each binding have an appropriate source/type/lifecycle?
    Are all necessary consumers covered without global substitutions? Are there
    unnecessary producer refreshes, hardcoded live values or stale fallback paths?
-4. **Failures:** Are missing/unavailable/empty/null distinct? Does a failed expected
-   extraction produce a marker while valid independent results survive? Are native
-   result gating and marker-only status preserved?
+4. **Failures:** Are missing/unavailable/empty/null distinct in recorded checks?
+   In JMeter, check the native extractor's default and skipped-producer behavior.
+   Do not assume a synthetic reset, response-success gate, or failure assertion.
 5. **Targets:** Do requested targets actually generate? Are unsupported selectors,
    dependencies or absent code counterparts visible? Is C called a scaffold rather
    than a complete VuGen Solution? Are cookies still native unless explicitly seeded?
-6. **Code:** Are authored inputs/outputs, placement, ABI, helpers and dependencies
-   explicit? Are source semantics, thread safety and execution still unverified?
+6. **Code:** For every JSR223 node in the final JMX, match the exact script text
+   and sampler to its explicitly justified local block. Are unrelated native
+   extractors still present? Are inputs and outputs addressed by actual native
+   names (`source.key` for an external input) rather than model IDs?
+   Are LoadRunner inputs/outputs, placement, ABI, helpers and dependencies explicit?
    Flag dangerous authored effects; do not execute code to answer the review.
 7. **Integrity/privacy:** Are original captures/history unchanged? Do manifests and
    digests describe the delivered bytes? Are partial outputs preserved and secrets
@@ -112,6 +115,20 @@ pacing, polling backoff or synchronization as recorder noise. Ask when the
 timer's purpose is unclear. If large bodies were externalized, check the asset
 references against the supplied file set for that exact plan version; do not
 read payloads, or restore a missing upload from a different version by guesswork.
+
+## Required result rows
+
+In the final review and handoff, write one row per item below: **verified /
+mismatch / not checked / not applicable**, followed by primary evidence
+(path, digest/revision, exchange/field or JMX node), or why evidence is absent.
+A required item with missing evidence is not a pass. No numerical score.
+
+| Item | What to compare in the actual artifacts |
+|---|---|
+| Metric boundary | For auth, bootstrap and background requests, record separately “retained?” and “measured?”. Trace the approved first business action and reachable controller ancestry in the delivered JMX. |
+| Selection semantics | Compare the business rule to the actual selector/consumer. Consider one changed condition (row order, current selection or empty eligible set); distinguish a structural argument from a tested outcome. |
+| Correlation coverage | Start from the required live fields, not just declared extractors. Trace each producer → selector → every intended consumer. List matching literals, missing or unreachable producers and deliberate exclusions; an extractor match alone is insufficient. |
+| Artifact identity | Give the exact deliverable JMX path/digest, workspace revision and input HAR digest; match the SAZ source digest to that HAR, verify its archive digest and requested comments. Bind any run evidence to this JMX, never to a sibling plan. |
 
 ## Return
 

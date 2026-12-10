@@ -10,6 +10,7 @@ from har2load.extensions import TargetExtensions
 from har2load.scenario import ChangeSet, ScenarioEditor
 
 ABI = "scalar_body_v1"
+LOCAL_ABI = "jmeter_local_groovy_v1"
 EDITOR = ScenarioEditor()
 CAPTURE = Capture("cap", "digest", b"", (Exchange("ex_a", 0, {}), Exchange("ex_b", 1, {})))
 
@@ -36,6 +37,23 @@ def test_upgrade_preserves_every_opaque_field_and_old_model() -> None:
     assert original == before
     EDITOR.validate(original, CAPTURE, grouping())
     EDITOR.validate(upgraded, CAPTURE, grouping())
+
+
+def test_local_source_is_an_explicit_revision_not_a_scalar_body_upgrade() -> None:
+    source = "// synthetic é\nnot { compilable !!!\n"
+    original = apply(initial("1.4"), {"op": "upsert_code_block",
+                                      "block": block(runtime_abi=ABI, source=source)})
+    edited = apply(original, {"op": "upsert_code_block", "block": block(
+        runtime_abi=LOCAL_ABI, source=source, failure_policy="author_managed",
+        failed_input_policy="author_managed", reset_outputs=False)})
+    old, new = (records(obj(s["target_extensions"]), "blocks")[0] for s in (original, edited))
+    assert old["runtime_abi"] == ABI and new["runtime_abi"] == LOCAL_ABI
+    assert new["source"] == old["source"] == source
+    assert new["source_digest"] == old["source_digest"]
+    plan = TargetExtensions.plan(obj(edited["target_extensions"]), grouping())
+    target = obj(obj(plan["targets"])["jmeter"])
+    assert target["helper_placement"] == "not_applicable"
+    assert plan["code_semantics"] == "unverified"
 
 
 @pytest.mark.parametrize("kind", ["block", "helper"])

@@ -17,7 +17,8 @@ def test_record_skill_package_is_self_contained():
                 "scripts/mcp-bootstrap.js", "scripts/mcp-actions.mjs",
                 "scripts/recorder-cli.mjs", "scripts/finish-recording.mjs",
                 "scripts/annotation.mjs", "scripts/body-audit.mjs",
-                "references/capture-notes-template.md", "references/start-prompt.md"}
+                "references/capture-notes-template.md", "references/recon-notes-template.md",
+                "references/start-prompt.md", "references/stage-opening.md"}
     files = {p.relative_to(ROOT).as_posix() for p in ROOT.rglob("*")
              if p.is_file() and p.name != ".DS_Store"}  # Finder metadata is not packaged.
     assert files == expected
@@ -53,6 +54,34 @@ def test_capture_notes_handoff_is_shared_across_the_two_portable_skills():
     for field in ("SHA-256", "zero-based", "UI observed", "HAR verified", "hypothesis",
                   "Engineer confirmed", "open question"):
         assert field in text
+
+
+def test_context_boundaries_survive_standalone_install_and_prompt_generation():
+    opening = "references/stage-opening.md"
+    assert (ROOT / opening).read_bytes() == (ROOT.parent / "har2load" / opening).read_bytes()
+    for guide in (ROOT / "SKILL.md", ROOT.parent / "har2load/SKILL.md",
+                  ROOT / "references/start-prompt.md"):
+        text = " ".join(guide.read_text(encoding="utf-8").lower().split())
+        assert "after every compact" in text and "subsessions" in text
+        assert all(stage in text for stage in (
+            "discovery", "clean recording", "offline har analysis", "jmx authoring/generation"))
+        assert "handoff" in text and "checkpoint" in text
+        assert "top-level chat" in text and "ready-to-paste" in text
+        assert "prompt-" in text and "inline" in text
+        assert "stage-opening.md)" in text
+        assert all(name in text for name in (
+            "recon-notes.md", "capture-notes.md", "analysis-notes.md", "handoff.md"))
+        assert "check-only" in text and "read-only" in text
+
+
+def test_discovery_card_is_linked_and_usable_without_snapshot_refs() -> None:
+    template = "references/recon-notes-template.md"
+    assert f"]({template})" in (ROOT / "SKILL.md").read_text(encoding="utf-8")
+    text = (ROOT / template).read_text(encoding="utf-8")
+    for field in ("Starting state", "Scope", "Reveal and wait", "Target", "Fresh match",
+                  "Result and safety", "Synthetic worked card"):
+        assert field in text
+    assert "fresh snapshot" in text and "not clicked" in text
 
 
 def test_handoff_recipes_match_installed_cli_contract():

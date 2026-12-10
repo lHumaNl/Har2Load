@@ -1,4 +1,4 @@
-"""Lower eligible scalar bindings to main-sample native JSON extractors.
+"""Lower eligible scalar bindings to main-sample native extractors.
 
 This is native text substitution, not strict type, uniqueness or JSON escaping
 validation. No executable helpers or lifecycle resets implement this policy.
@@ -7,31 +7,34 @@ validation. No executable helpers or lifecycle resets implement this policy.
 import re
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import cast
 
-from har2load import jmeter, jmeter_business_runtime, jmeter_extensions, jmeter_runtime
+from har2load import jmeter, jmeter_business_runtime, jmeter_runtime, jmeter_text_extractor
 from har2load.domain import JSONValue
 from har2load.extraction import MAX_PATH_TOKENS, MAX_SELECTOR_LENGTH
+from har2load.jmeter_native_runtime import safe_name
 from har2load.jsonpath_filter import (
     CANDIDATES_DIALECT,
     FILTER_DIALECT,
     is_candidate_path,
     is_native_filter,
 )
-from har2load.parameters import _IDENTIFIER, MAX_VARIABLES
-from har2load.runtime_types import RuntimePlan, RuntimeSlot, RuntimeTemplate
+from har2load.parameters import MAX_VARIABLES
+from har2load.runtime_types import RuntimePlan, RuntimeSlot
 
 type _Row = dict[str, JSONValue]
 _INVALID = "JMETER_RUNTIME_PLAN_INVALID"
 POLICY = "native_jsonpath_main_v2"
 _PATH = re.compile(r"\$(?:\.[A-Za-z_][A-Za-z0-9_]*|\[(?:0|[1-9][0-9]*)\])+")
 _SIBLING = re.compile(r"(.+)_(?:matchNr|[1-9][0-9]*)")
+_GROUP = re.compile(r"(.+)_g[0-9]*")
 _CONCAT = "all_concat"
 _ALL = "_ALL"
 _MATCH_NUMBERS = {"exactly_one": 1, "random_one": 0, _CONCAT: -1}
 _TYPES = frozenset({"string", "integer", "number"})
 _RESETS = (("session", "session_start"), ("iteration", "iteration_start"))
+type _Use = tuple[int, str, str, str]  # index, exchange, binding, supported field encoding
 
 
 @dataclass(frozen=True)
@@ -44,6 +47,16 @@ class Candidate:
     expression: str
     bindings: tuple[tuple[str, str], ...]  # (exchange, binding)
     selection_policy: str
+    text_selector: jmeter_text_extractor.Selector | None = None
+    json_marker: bool = False
+
+    @property
+    def component_type(self) -> str:
+        return self.text_selector.component if self.text_selector else "JSONPostProcessor"
+
+    @property
+    def extraction_policy(self) -> str:
+        return jmeter_text_extractor.POLICIES[self.component_type] if self.text_selector else POLICY
 
     @property
     def random_one(self) -> bool:
@@ -92,15 +105,13 @@ def _concat_bases(plan: RuntimePlan) -> set[str]:
     return {name.removesuffix(_ALL) for name in exports if name.endswith(_ALL)}
 
 
-def _blocked_names(plan: RuntimePlan, folded: frozenset[str]) -> set[str]:
-    names = Counter(cast(str, v["name"]) for v in plan.variables)
-    external = {cast(str, s["key"]) for v in plan.variables
-                if (s := cast(_Row, v["source"]))["kind"] == "external"}
-    all_names = folded | names.keys() | external
-    blocked = external | {n for n, count in names.items() if count > 1}
+def _family_collisions(plan: RuntimePlan, all_names: set[str]) -> set[str]:
     # The model names the export; the hidden native reference is a writer too.
     bases = _concat_bases(plan)
-    blocked.update(bases & all_names)
+    header_ids = {e["id"] for e in plan.extractors if e.get("area") == "response_headers"}
+    header_names = {v["name"] for v in plan.variables
+                    if cast(_Row, v["source"]).get("extractor_id") in header_ids}
+    blocked = bases & all_names
     all_names |= bases
     for base in bases:
         if base.endswith(_ALL) and (parent := base.removesuffix(_ALL)) in all_names:
@@ -108,16 +119,21 @@ def _blocked_names(plan: RuntimePlan, folded: frozenset[str]) -> set[str]:
     for name in all_names:
         if (match := _SIBLING.fullmatch(name)) and match[1] in all_names:
             blocked.update((name, match[1]))
+        if (match := _GROUP.fullmatch(name)) and match[1] in header_names:
+            blocked.update((name, match[1]))
     return blocked
 
 
+def _blocked_names(plan: RuntimePlan, folded: frozenset[str]) -> set[str]:
+    names = Counter(cast(str, v["name"]) for v in plan.variables)
+    external = {cast(str, s["key"]) for v in plan.variables
+                if (s := cast(_Row, v["source"]))["kind"] == "external"}
+    duplicates = {n for n, count in names.items() if count > 1}
+    return external | duplicates | _family_collisions(plan, set(folded) | names.keys() | external)
+
+
 def _safe_name(name: str, blocked: set[str]) -> bool:
-    # Includes possible custom service aliases even before the UDV panels exist.
-    return bool(_IDENTIFIER.fullmatch(name) and name not in blocked
-                and name not in {"encoding", "protocol", "START_HMS", "START_YMD"}
-                and not name.startswith(("__", "H2L_", "COOKIE_"))
-                and not name.endswith(("Protocol", "Host", "Port", "PortSuffix"))
-                and not re.fullmatch(r"userAgent[0-9]*", name))
+    return name not in blocked and safe_name(name)
 
 
 def _eligible_export(name: str, kind: str, cardinality: JSONValue, blocked: set[str]) -> bool:
@@ -127,37 +143,42 @@ def _eligible_export(name: str, kind: str, cardinality: JSONValue, blocked: set[
                                       and _safe_name(name.removesuffix(_ALL), blocked))
 
 
-def _uses(plan: RuntimePlan) -> dict[str, list[tuple[int, str, str, bool]]]:
-    uses: defaultdict[str, list[tuple[int, str, str, bool]]] = defaultdict(list)
+def _uses(plan: RuntimePlan) -> dict[str, list[_Use]]:
+    uses: defaultdict[str, list[_Use]] = defaultdict(list)
     for index, request in enumerate(plan.requests):
         for area, template in enumerate(jmeter_runtime.templates(request)):
             body = request.body is not None and area == 1 + len(request.headers)
             for slot in template.parts:
                 if isinstance(slot, RuntimeSlot):
+                    valid = (slot.encoding in {"json", "text", "form"} if body else
+                             area == 0 and slot.encoding == "form")
                     uses[slot.variable_id].append((index, request.id, slot.binding_id,
-                                                   body and slot.encoding == "json"))
+                                                   slot.encoding if valid else ""))
     return uses
 
 
+def _placement_ok(var: _Row, exchange: str, index: dict[str, int], uses: list[_Use]) -> bool:
+    return (exchange in index and (var["scope"], var["reset"]) in _RESETS
+            and var["initialize"] == {"event": "after_response", "exchange_id": exchange}
+            and all(i > index[exchange] and field for i, _, _, field in uses))
+
+
 def _candidate(var: _Row, extractor: _Row, index: dict[str, int],
-               uses: list[tuple[int, str, str, bool]], blocked: set[str]) -> Candidate | None:
+               uses: list[_Use], blocked: set[str]) -> Candidate | None:
     name, kind = cast(str, var["name"]), cast(str, var["value_type"])
-    exchange = cast(str, extractor["exchange_id"])
-    policy = extractor.get("cardinality")
-    if exchange not in index or not _eligible_export(name, kind, policy, blocked):
+    exchange, policy = cast(str, extractor["exchange_id"]), extractor.get("cardinality")
+    if not _eligible_export(name, kind, policy, blocked) or not _placement_ok(
+            var, exchange, index, uses):
         return None
-    if var["initialize"] != {"event": "after_response", "exchange_id": exchange}:
-        return None
-    reset = cast(str, var["reset"])
-    if (var["scope"], reset) not in _RESETS:
-        return None
-    if not all(i > index[exchange] and valid for i, _, _, valid in uses):
-        return None
-    if not (expression := _expression(extractor)):
+    fields = {field for _, _, _, field in uses}
+    if kind != "string" and "json" in fields and fields != {"json"}:
+        return None  # The quoted numeric failure marker cannot serve a second, raw consumer.
+    expression, text = _expression(extractor), jmeter_text_extractor.lower(extractor, kind)
+    if expression is None and text is None:
         return None
     return Candidate(cast(str, var["id"]), name, kind, cast(str, extractor["id"]), exchange,
-                     expression, tuple((r, b) for _, r, b, _ in uses),
-                     cast(str, policy))
+                     expression or "", tuple((r, b) for _, r, b, _ in uses),
+                     cast(str, policy), text, "json" in fields and kind != "string")
 
 
 def _selection(plan: RuntimePlan, reserved_names: frozenset[str]) -> tuple[Candidate, ...]:
@@ -182,35 +203,25 @@ def _selection(plan: RuntimePlan, reserved_names: frozenset[str]) -> tuple[Candi
     return tuple(selected)
 
 
-def split(plan: RuntimePlan, *, reserved_names: frozenset[str] = frozenset(),
-          strict_ids: frozenset[str] = frozenset()
-          ) -> tuple[RuntimePlan, tuple[Candidate, ...]]:
-    """Return a scheduler-only projection. Render fields and validate against the FULL plan."""
-    if jmeter_extensions.enabled(plan) or not plan.extractors:
-        return plan, ()
-    selected = tuple(c for c in _selection(plan, reserved_names) if c.variable_id not in strict_ids)
-    if not selected:
-        return plan, ()
+def select(plan: RuntimePlan, *, reserved_names: frozenset[str] = frozenset(),
+           excluded_ids: frozenset[str] = frozenset()) -> tuple[Candidate, ...]:
+    """Select native writers without constructing an alternative scheduler or plan."""
+    selected = tuple(c for c in _selection(plan, reserved_names)
+                     if c.variable_id not in excluded_ids)
     if len(selected) > MAX_VARIABLES:
         raise jmeter_runtime.RuntimeRejected("JMETER_OUTPUT_LIMIT")
-    ids, extractors = {c.variable_id for c in selected}, {c.extractor_id for c in selected}
-
-    def body(t: RuntimeTemplate | None) -> RuntimeTemplate | None:
-        return RuntimeTemplate(tuple(p for p in t.parts if isinstance(p, str)
-                                     or p.variable_id not in ids)) if t is not None else None
-
-    return replace(plan, variables=tuple(v for v in plan.variables if v["id"] not in ids),
-                   extractors=tuple(e for e in plan.extractors if e["id"] not in extractors),
-                   requests=tuple(replace(r, body=body(r.body)) for r in plan.requests)), selected
+    return selected
 
 
 def _properties(c: Candidate) -> tuple[tuple[str, str | bool], ...]:
+    if c.text_selector is not None:
+        return c.text_selector.properties(c.name)
     marker = "ERROR_" + c.reference_name
     return (("JSONPostProcessor.referenceNames", c.reference_name),
             ("JSONPostProcessor.jsonPathExprs", c.expression),
             ("JSONPostProcessor.match_numbers", str(_MATCH_NUMBERS[c.selection_policy])),
             ("JSONPostProcessor.defaultValues",
-             f'"{marker}"' if c.bindings and c.value_type != "string" else marker),
+             f'"{marker}"' if c.json_marker else marker),
             ("JSONPostProcessor.compute_concat", c.selection_policy == _CONCAT))
 
 
@@ -220,11 +231,11 @@ class _Sampler:
     path: list[str]
     exchange: str
 
-    def locator(self, element: ET.Element | None) -> _Row:
+    def locator(self, element: ET.Element | None, policy: str) -> _Row:
         path = self.path if element is None else [*self.path, element.attrib["testname"]]
         return {"component_path": cast(JSONValue, path), "request_exchange_id": self.exchange,
                 "element_type": element.tag if element is not None else "HTTPSamplerProxy",
-                "extraction_policy": POLICY}
+                "extraction_policy": policy}
 
 
 def _samplers(root: ET.Element, maps: list[_Row]) -> dict[str, _Sampler]:
@@ -252,12 +263,17 @@ def _check_udv_names(root: ET.Element, selection: tuple[Candidate, ...]) -> None
                            "collectionProp/elementProp/stringProp[@name='Argument.name']")
     existing = {entry.text for entry in entries if entry.text}
     parents = {m[1] for n in existing if (m := _SIBLING.fullmatch(n))}
-    if any(c.name in existing or (c.selection_policy == _CONCAT
-           and (c.reference_name in existing or c.reference_name in parents)) for c in selection):
+    group_parents = {m[1] for n in existing if (m := _GROUP.fullmatch(n))}
+    if any(c.name in existing or c.reference_name in existing or c.reference_name in parents
+           or (c.component_type == jmeter_text_extractor.HEADER and c.name in group_parents)
+           for c in selection):
         raise jmeter_runtime.RuntimeRejected("JMETER_ENVIRONMENT_NAME_COLLISION")
 
 
-def _concat_locator(c: Candidate) -> _Row:
+def _selection_locator(c: Candidate) -> _Row:
+    if c.text_selector:
+        return {"selection_policy": c.selection_policy,
+                "match_number": c.text_selector.match_number}
     if c.selection_policy != _CONCAT:
         return {}
     return {"selection_policy": _CONCAT, "match_number": _MATCH_NUMBERS[_CONCAT],
@@ -266,21 +282,22 @@ def _concat_locator(c: Candidate) -> _Row:
 
 def _install(c: Candidate, samplers: dict[str, _Sampler], maps: list[_Row]) -> None:
     producer = samplers[c.exchange_id]
-    label = c.name + " <<< JSON Extractor"
+    label = c.name + " <<< " + jmeter_text_extractor.LABELS.get(c.component_type, "JSON Extractor")
     jmeter_business_runtime._check_name(producer.tree, label)
-    extractor, _ = jmeter._component(producer.tree, "JSONPostProcessor", "JSONPostProcessorGui",
+    extractor, _ = jmeter._component(producer.tree, c.component_type, c.component_type + "Gui",
                                      label)
     for key, value in _properties(c):
         jmeter._property(extractor, key, value)
-    concat = _concat_locator(c)
-    loc = {**producer.locator(extractor), **concat}
+    details = _selection_locator(c)
+    loc = {**producer.locator(extractor, c.extraction_policy), **details}
     if c.random_one:
         loc.update(selection_policy="random_one", match_number=0)
     maps.append(_mapping("extractor", c.extractor_id, loc))
     for kind in ("variable", "initialize"):
         maps.append(_mapping(kind, c.variable_id, {**loc, "event": "after_response"}))
-    maps.extend(_mapping("binding", b, {**samplers[r].locator(None), **concat})
-                for r, b in c.bindings)
+    for r, b in c.bindings:
+        maps.append(_mapping("binding", b, {**samplers[r].locator(None, c.extraction_policy),
+                                            **details}))
 
 
 def attach(root: ET.Element, full_plan: RuntimePlan, selection: tuple[Candidate, ...],
@@ -293,7 +310,7 @@ def attach(root: ET.Element, full_plan: RuntimePlan, selection: tuple[Candidate,
     if samplers.keys() != {r.id for r in full_plan.requests}:
         raise jmeter_runtime.RuntimeRejected(_INVALID)
     # Each processor adds its component, paired hashTree and direct XML properties.
-    added = len(selection) * (2 + len(_properties(selection[0])))
+    added = sum(2 + len(_properties(c)) for c in selection)
     if sum(1 for _ in root.iter()) + added > jmeter.MAX_DOCUMENT_NODES:
         raise jmeter_runtime.RuntimeRejected("JMETER_OUTPUT_LIMIT")
     for candidate in selection:

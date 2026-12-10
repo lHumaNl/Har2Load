@@ -1,45 +1,38 @@
 # Explicit synthetic runtime validation
 
-## JMeter HTTP Request Defaults — 0.14.0a1
+## Current suite (0.22.0a1)
 
-With the network-denied prerequisites below, run
-`python -m pytest validation/jmeter/test_host_defaults.py`. Four synthetic cases
-edit `mainHost` and `host2` in memory before precompilation, then verify effective
-URLs after real JMeter 5.5 scope assembly and sampler configuration. They cover
-static and scalar requests, mixed composition and a shared scalar fragment.
-The processors see a synthetic result; no HTTP sampler or engine is started.
-This is not wire, load, or certification of a user's plan.
+To check discovery and skip gates **without executing any target**, run these
+from the checkout with the project's Python development dependencies installed:
 
-## Shared JMeter steps — 0.13.0a1
+```sh
+HAR2LOAD_NATIVE_VALIDATION=0 HAR2LOAD_BUSINESS_LOOPBACK=0 .venv/bin/python -m pytest --collect-only -q validation
+HAR2LOAD_NATIVE_VALIDATION=0 HAR2LOAD_BUSINESS_LOOPBACK=0 .venv/bin/python -m pytest -q validation
+```
 
-Run `python -m pytest validation/jmeter/test_shared_steps.py` with the same
-network-denied opt-in as for composition below. The fixture loads a synthetic
-two-UC plan, resolves all four module references, converts the tree, then
-advances each compiled Thread Group through its entry, catalog, subcatalog and
-distinct follow-up request. It checks per-user inputs, cookie jars and extraction
-with synthetic responses, including a missing result for only one caller. No
-HTTP sampler is executed; this is not a load test or a wire-level replay.
+| Fixture | What a separately authorized native run checks |
+| --- | --- |
+| `jmeter/test_cookies.py` | Cookie manager scope, same-name paths, per-worker isolation, updates and iteration restoration for static and native extraction plans. No sampling. |
+| `jmeter/test_host_defaults.py` | Edited host defaults in static and composed plans, including shared static steps. Resolves native module targets and checks effective sampler URLs without sending them. Includes a duplicate-target negative control. |
+| `jmeter/test_business_layout.py` | Two iterations with changing synthetic response JSON, query parameters, cookie reset, ordered prerequisite/transaction samples and accounting. Uses the loopback gate below. |
+| `jmeter/test_tf_transfer.py` | Unedited add/replace transfer of a synthetic HTTP fragment, cookie sharing, actual request order and exclusion of the donor thread. Uses the loopback gate below. |
+| [C runtime](c_runtime/README.md) | Generated C against synthetic SDK stubs; independent of the JMeter rendering policy. |
+| [Recorder probes](record_browser/README.md) | Separate browser workflow, not discovered or authorized by these pytest commands. |
 
-## JMeter composition — 0.12.0a1
+The wrapper-based JMeter scheduler, header parser, input generators, helper
+dispatcher and dynamic composition harnesses are retired. Their historical
+passes do not verify native processors or explicitly declared sampler-local
+Groovy. None of these fixtures executes a user-supplied script or recording.
 
-With the prerequisites and network-denied opt-in below, run
-`python -m pytest validation/jmeter/test_composition.py`. No external samples are
-needed. The fixture generates and composes source plans locally. It loads four
-derived plans with JMeter 5.5 / Java 8, resolves the actual module targets and
-inspects converted, compiled sampler packages for **two independent UC debug groups**.
-It exercises fixed processors, seeded jars, synthetic response updates, and iteration
-resets with interleaved user contexts. It never starts a JMeter engine or sends HTTP.
-Cases cover colliding `token` and `sid` names, distinct values, escaped native
-metasyntax, missing vs permitted empty inputs, and mixed static/scalar UCs.
-This tests the supported assembly, not thread scheduling or wire compatibility.
+<details>
+<summary>Historical 0.11 header verification (old renderer only; not a current runbook)</summary>
 
-## Response-header source verification — 2026-11-05, 0.11.0a1
+### Response-header source verification — 2026-11-05, 0.11.0a1
 
-`header_cases.py` supplies 50 shared synthetic vectors for `native_response_headers_v1`.
-`c_runtime/test_headers.py` exercises emitted C using an independent fake header
-capture channel. `jmeter/test_headers.py` and `HeaderHarness.groovy` execute real
-JSR223 processors over synthetic SampleResults on JMeter 5.5 / Java 8u512.
-They do not read a real HAR, start HTTP sampling, or certify SDK serialization.
+At this revision, C and the former JMeter header harness shared 50 synthetic
+vectors. C used an independent fake header capture channel; JMeter executed
+generated JSR223 processors over synthetic SampleResults. Neither certified
+SDK serialization.
 
 Header tests cover case-insensitive names, duplicate occurrence/cardinality, edge
 SP/HTAB trimming, whole-field Set-Cookie data, string-only values, malformed framing,
@@ -109,6 +102,8 @@ developer fixture verification is not execution of the user's scenario.
 Datasets/CSV integration is outside the deterministic core, not an outstanding
 acceptance criterion for this suite. Opaque declared CSV dependencies remain data.
 
+</details>
+
 This directory is **not** part of the installable package or the default `tests/`
 suite. It never runs from `har2load import`, `inspect`, `validate` or `generate`.
 It is a separately invoked developer harness for generated fixed runtime code and
@@ -118,9 +113,13 @@ third-party JMX files, secrets or production endpoints.
 ## Safety and prerequisites
 
 - Set `HAR2LOAD_NATIVE_VALIDATION=1` explicitly. Otherwise all native tests skip.
-- Currently requires macOS `/usr/bin/sandbox-exec`. Every native process, including
-  compilers, runs with `(deny network*)`; the suite first proves a loopback connect
-  fails with `EPERM`. Unsupported hosts **fail closed**, never execute unsandboxed.
+- Native pytest execution requires macOS `/usr/bin/sandbox-exec`. The session
+  first proves a sandboxed loopback connect fails with `EPERM`. Compilers and
+  native object tests run network-denied, with no unsandboxed fallback.
+- Business-layout and transfer tests **also** require `HAR2LOAD_BUSINESS_LOOPBACK=1`.
+  These run an engine against their own synthetic HTTP server; its sandbox
+  permits only the fixture's loopback TCP port and checks a second port is denied.
+  Leave the extra gate unset unless this execution has been explicitly authorized.
 - Child environments contain only a minimal PATH, temporary HOME/TMPDIR, locale
   and sanitizer settings. This is network isolation, not a general malicious-code
   or filesystem sandbox. It is only for this repository's trusted synthetic tests.
@@ -151,13 +150,10 @@ Generated native files, logs and execution evidence remain private temporary fil
 
 ## What the harness can establish
 
-JMeter uses `SaveService.loadTree` on **our newly generated synthetic JMX** and
-resolves ModuleController references without starting an engine. Separate tests
-prepare the actual JSR223 beans, compile and invoke fixed initializer/pre/postprocessor
-code against synthetic `SampleResult` objects. They inspect the resulting sampler
-fields and failure statuses. No HTTP sampler is sampled; no JMeter CLI `-n`, Thread
-Group Validate, test engine or replay is invoked. Load-only cases do not execute
-the generated scripts.
+Collection and skipping prove only Python test discovery and gating. Native
+object tests do not send HTTP. Even a passing loopback run covers just the
+synthetic scenario and checked properties; it cannot establish wire parity
+for an arbitrary recording, scheduling at load, or behavior of authored scripts.
 
 C tests compile emitted helpers/parser and synthetic SDK stubs. This tests C
 behavior, bounds and lifecycle under the stubs. It is **not** native VuGen SDK,
@@ -168,7 +164,10 @@ load readiness or a complete dual-target release. Preparation output remains
 `native_validation: not_run`: running these developer fixtures does not magically
 validate a user's separately generated artifact set or mutate its report.
 
-## Tool provenance for the current investigation
+<details>
+<summary>Historical tool provenance and release results (0.7–0.10, not current validation)</summary>
+
+### Tool provenance for those runs
 
 - JMeter 5.5: `https://archive.apache.org/dist/jmeter/binaries/apache-jmeter-5.5.tgz`
   with the adjacent official `.sha512` file. The archive host timed out; acquisition
@@ -217,7 +216,7 @@ runs remain separate. Tests and documentation are uncommitted at this checkpoint
 None of these results changes per-workspace `not_run` statuses or the outstanding
 VuGen/full-engine/wire-compatibility limits.
 
-## Current policy under test
+## Historical marker policy under test in 0.8
 
 Version 0.8 adopts the owner's revised `markers_only_native_status_v1`: generated
 correlation logic must neither fail successful native results nor turn failed native
@@ -260,8 +259,8 @@ customer-code execution was performed. Per-workspace readiness remains `not_run`
 
 ## Native inputs and generated sources — 2026-11-04, 0.9.0a1
 
-`jmeter/test_sources.py` and `jmeter/SourceHarness.groovy` exercise native Test Plan
-UDV precompilation and literal decoding. An executable-function negative control
+The now-retired JMeter source harness exercised native Test Plan UDV
+precompilation and literal decoding. An executable-function negative control
 proves the encoded fixture does not merely bypass the parser. Tests cover missing,
 empty, typed and marker-shaped inputs; immutable snapshots; source/output-name
 collisions; signed-64 limits, dates, UUIDs, offsets and string generation; repeat and
@@ -356,3 +355,5 @@ and selected-cookie generation, historical reads, immutable HAR/model objects,
 native artifacts and manifest hashes. All 39 source modules match wheel/installed
 bytes. Final wheel SHA-256:
 `dcdbfd2ee7f7ccf60c8a363f9a1bee505bc314ad601e99f0ac1ca4765f5fcfbd`.
+
+</details>

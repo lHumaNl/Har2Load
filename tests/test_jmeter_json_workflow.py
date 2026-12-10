@@ -61,28 +61,20 @@ def test_native_policy_is_not_silently_ignored(flags, tmp_path, capsys):
     assert json.loads(capsys.readouterr().out)["diagnostics"][0]["code"] == "JMETER_OPTIONS_INVALID"
 
 
-def test_native_request_keeps_strict_fallback_for_non_native_selector(tmp_path):
+def test_ineligible_selector_blocks_without_a_strict_fallback(tmp_path):
     app, ws = setup(tmp_path, selector={"dialect": "boundary_v1", "left": '"', "right": '"'})
     out = tmp_path / "out"
-    result = app.generate(ws, targets=("jmeter",), json_extractor="native", output=out)
-    assert result["status"] == "ok"
-    report = json.loads((out / "report.json").read_bytes())
-    assert report["targets"]["jmeter"]["native_json_extractor_count"] == 0
-    root = ET.parse(out / "jmeter/scenario.jmx")
-    assert not list(root.iter("JSONPostProcessor"))
-    assert len(list(root.iter("JSR223PostProcessor"))) == 1
-    pre, = root.iter("JSR223PreProcessor")
-    assert not pre.findtext("stringProp[@name='parameters']")
-    assert "ERROR_token" in pre.findtext("stringProp[@name='script']")
+    result = app.generate(ws, targets=("jmeter",), output=out)
+    assert result["data"]["generation_status"] == "blocked"
+    assert not (out / "jmeter/scenario.jmx").exists()
 
 
-def test_explicit_strict_option_keeps_the_strict_runtime_for_an_eligible_selector(tmp_path):
+def test_strict_generator_option_never_restores_a_script_backend(tmp_path):
     app, ws = setup(tmp_path)
     out = tmp_path / "strict"
-    assert app.generate(ws, targets=("jmeter",), json_extractor="strict", output=out)[
-        "status"] == "ok"
-    root = ET.parse(out / "jmeter/scenario.jmx")
-    assert not list(root.iter("JSONPostProcessor")) and list(root.iter("JSR223PostProcessor"))
-    report = json.loads((out / "report.json").read_bytes())
-    reset, = [r for r in report["source_map"] if r["kind"] == "reset" and r["target"] == "jmeter"]
-    assert reset["status"] == "generated" and reset["locator"]["element_type"].startswith("JSR223")
+    from har2load.domain import Har2LoadError
+
+    with pytest.raises(Har2LoadError) as exc:
+        app.generate(ws, targets=("jmeter",), json_extractor="strict", output=out)
+    assert exc.value.code == "JMETER_OPTIONS_INVALID"
+    assert not (out / "jmeter/scenario.jmx").exists()

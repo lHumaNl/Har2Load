@@ -9,7 +9,7 @@ import pytest
 from har2load import jmeter, jmeter_presentation, jmeter_udv_groups
 from har2load.domain import JSONValue
 from tests.test_jmeter_business import _document, _layout, _plan
-from tests.test_jmeter_runtime import correlation
+from tests.test_jmeter_json_extractor import _plan as native_plan
 
 _COMMENTS = "stringProp[@name='TestPlan.comments']"
 _EXCHANGE = "stringProp[@name='Har2Load.exchange_id']"
@@ -60,7 +60,7 @@ def test_generated_ids_stay_out_of_all_gui_comments(business: bool) -> None:
 
 
 def test_runtime_locators_with_duplicate_labels_still_resolve_after_finalization() -> None:
-    build = jmeter.JMeterGenerator(environment_aliases={}).generate(correlation())
+    build = jmeter.JMeterGenerator(environment_aliases={}).generate(native_plan())
     assert build.status == "generated", build.diagnostics
     root = ET.fromstring(build.files[jmeter.ARTIFACT])
     maps = build.source_map
@@ -73,10 +73,9 @@ def test_runtime_locators_with_duplicate_labels_still_resolve_after_finalization
         node = _resolve(root, cast(list[str], locator["component_path"]),
                         cast(str | None, locator.get("request_exchange_id")))
         assert node.tag == locator["element_type"]
-    reset, = [cast(_Row, row["locator"]) for row in maps if row["kind"] == "reset"]
-    path, = cast(list[list[str]], reset["additional_component_paths"])
-    exchange, = cast(list[str], reset["additional_request_exchange_ids"])
-    assert _resolve(root, path, exchange).tag == "JSR223PreProcessor"
+    assert not [r for r in maps if r["kind"] == "reset"]
+    loc, = [r["locator"] for r in maps if r["kind"] == "extractor"]
+    assert _resolve(root, loc["component_path"], "r1").tag == "JSONPostProcessor"
 
 
 def test_panel_names_follow_the_same_convention_for_defaults_and_user_groups() -> None:

@@ -10,6 +10,7 @@ import pytest
 
 from har2load.application import Application
 from har2load.domain import Capture, Har2LoadError
+from har2load.exchange_review import review_exchanges
 from har2load.exchange_review_rows import rows
 from har2load.importer import HarImporter
 from har2load.jmeter import ARTIFACT
@@ -92,7 +93,11 @@ def test_form_arguments_are_body_for_post_and_separate_from_query(tmp_path: Path
 def test_runtime_producers_consumers_and_source_ids(tmp_path: Path) -> None:
     app, workspace, first, last = setup(tmp_path)
     app.changes_apply(workspace, changes(tmp_path, first, declarations(first, last)))
-    first_row, last_row = _review(_bundle(app, workspace))
+    out = tmp_path / "bundle"
+    app.generate(workspace, targets=("jmeter",), output=out)
+    verified = review_exchanges(app, workspace, out, source=None, selection=None, offset=0,
+                                limit=2, review_pin=None)
+    first_row, last_row = verified["data"]["rows"]
     source = {"variable_id": "var_id", "source_kind": "extracted", "extractor_id": "ext_id"}
     assert first_row["producers"] == {"count": 1, "items": [source]}
     assert first_row["extractors"] == {"count": 1, "items": ["ext_id"]}
@@ -236,7 +241,7 @@ def test_bound_path_and_header_are_not_treated_as_literal_or_authority_rewrites(
     variable = {"id": "v", "name": "value", "value_type": "string", "scope": "iteration",
                 "reset": "iteration_start", "initialize": {"event": "iteration_start"},
                 "purpose": "Synthetic input", "sensitive": True,
-                "source": {"kind": "external", "allow_empty": False, "key": "input"}}
+                "source": {"kind": "literal", "value": "seed"}}
     bindings = [{"op": "upsert_binding", "binding": {"id": area, "variable_id": "v",
                  "exchange_id": eid, "location": {"area": area, "index": i}}}
                 for area, i in [("request_path", 0), ("request_header", 5)]]
@@ -244,7 +249,7 @@ def test_bound_path_and_header_are_not_treated_as_literal_or_authority_rewrites(
         {"op": "upsert_variable", "variable": variable}, *bindings]))
     row = _review(_bundle(app, workspace))[0]
     assert row["path_changed"] and row["source_path"] == "/{bound}"
-    assert row["emitted_path"] == "/{runtime}"
+    assert row["emitted_path"] == "/{bound}"
     assert row["headers"]["items"][5]["disposition"] == "bound"
     assert row["consumers"]["count"] == 2 and _SECRET not in json.dumps(row)
 

@@ -192,7 +192,7 @@ def _verified_plan(receipt: Obj, count: int, digest: str) -> list[int]:
 
 
 def verified_indices(
-    source: Path, selection_dir: Path, derived: bytes,
+    source: Path, selection_dir: Path, derived: bytes, *, source_count: int | None = None,
 ) -> tuple[list[int], str, str]:
     """Return original indices only for a byte-exact, reproducible private selection."""
     if len(derived) > MAX_CAPTURE_BYTES:
@@ -203,6 +203,8 @@ def verified_indices(
     if receipt.get("selected_sha256") != _digest(derived):
         raise _mismatch()
     count = len(_entries(raw))
+    if source_count is not None and count != source_count:
+        raise _mismatch()
     digest = _digest(raw)
     indices = _verified_plan(receipt, count, digest)
     if _render(raw, count, set(indices)) != derived:

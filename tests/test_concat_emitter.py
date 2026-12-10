@@ -41,8 +41,7 @@ def _second(model: RuntimePlan, name: str, policy: str = "random_one") -> Runtim
 
 def test_same_expression_has_independent_native_writers_and_actual_string_consumers() -> None:
     model = _second(_concat(), "chosen")
-    rest, selected = native.split(model, reserved_names=frozenset({_EXPORT, "chosen"}))
-    assert not rest.variables and not rest.extractors
+    selected = native.select(model, reserved_names=frozenset({_EXPORT, "chosen"}))
     assert [(c.selection_policy, c.random_one, c.extractor_id) for c in selected] == [
         ("all_concat", False, "e1"), ("random_one", True, "e2")]
     plan = replace(_plan(), runtime=model)
@@ -71,7 +70,7 @@ def _assert_properties(node: ET.Element, label: str, ref: str, match: str, conca
 
 def test_selection_source_maps_keep_existing_random_and_exact_contracts() -> None:
     model = _second(_concat(), "chosen")
-    _, selection = native.split(model)
+    selection = native.select(model)
     root, maps = _tree(replace(_plan(), runtime=model))
     native.attach(root, model, selection, maps)
     expected = {"selection_policy": "all_concat", "match_number": -1,
@@ -87,7 +86,7 @@ def test_selection_source_maps_keep_existing_random_and_exact_contracts() -> Non
             metadata = {k: v for k, v in row["locator"].items() if k in expected}
             assert metadata == ({} if row["kind"] == "binding" else {
                 "selection_policy": "random_one", "match_number": 0})
-    _, (exact,) = native.split(_runtime())
+    (exact,) = native.select(_runtime())
     assert exact.selection_policy == "exactly_one" and not exact.random_one
 
 
@@ -95,7 +94,7 @@ def test_selection_source_maps_keep_existing_random_and_exact_contracts() -> Non
                                   "gatewayHost_ALL", "userAgent2_ALL", "encoding_ALL"])
 def test_invalid_or_reserved_export_or_reference_name(name: str) -> None:
     model = _concat(name)
-    assert native.split(model) == (model, ())
+    assert native.select(model) == ()
 
 
 @pytest.mark.parametrize("name", ["equipmentIds", "equipmentIds_1", "equipmentIds_9999",
@@ -104,10 +103,10 @@ def test_external_or_declared_name_cannot_overlap_native_family(name: str) -> No
     model = _concat()
     for other in (variable({"kind": "external", "key": name}), {**variable(), "name": name}):
         declared = replace(model, variables=(*model.variables, {**other, "id": "v2"}))
-        assert native.split(declared) == (declared, ())
+        assert native.select(declared) == ()
     # reserved_names includes the export itself in production.
     if name != _EXPORT:
-        assert native.split(model, reserved_names=frozenset({name, _EXPORT})) == (model, ())
+        assert native.select(model, reserved_names=frozenset({name, _EXPORT})) == ()
 
 
 @pytest.mark.parametrize(("first", "other", "policy"), [
@@ -118,14 +117,14 @@ def test_external_or_declared_name_cannot_overlap_native_family(name: str) -> No
 ])
 def test_overlapping_extractor_families_never_selected(first: str, other: str, policy: str) -> None:
     model = _second(_concat(first), other, policy)
-    assert native.split(model) == (model, ())
+    assert native.select(model) == ()
 
 
 def test_random_and_concat_may_not_share_an_extractor_id() -> None:
     model = _second(_concat(), "chosen")
     first, second = model.extractors
     with pytest.raises(RuntimeRejected, match="^JMETER_RUNTIME_PLAN_INVALID$"):
-        native.split(replace(model, extractors=(first, {**second, "id": first["id"]})))
+        native.select(replace(model, extractors=(first, {**second, "id": first["id"]})))
 
 
 @pytest.mark.parametrize("update", [
@@ -137,7 +136,7 @@ def test_random_and_concat_may_not_share_an_extractor_id() -> None:
 def test_only_explicit_native_concat_declarations_are_eligible(update: dict) -> None:
     model = _concat()
     model = replace(model, extractors=({**model.extractors[0], **update},))
-    assert native.split(model) == (model, ())
+    assert native.select(model) == ()
 
 
 def test_only_later_direct_json_string_slots_are_eligible() -> None:
@@ -147,15 +146,15 @@ def test_only_later_direct_json_string_slots_are_eligible() -> None:
                      replace(model, requests=(consumer, producer)),
                      replace(model, requests=(producer, replace(consumer, body=None,
                              url=RuntimeTemplate((RuntimeSlot("b1", "v1", "json"),)))))):
-        assert native.split(rejected) == (rejected, ())
-    assert native.split(model, strict_ids=frozenset({"v1"})) == (model, ())
+        assert native.select(rejected) == ()
+    assert native.select(model, excluded_ids=frozenset({"v1"})) == ()
 
 
 @pytest.mark.parametrize("name", ["equipmentIds", "equipmentIds_77", "equipmentIds_matchNr",
                                   _EXPORT])
 def test_attach_rejects_installed_native_family_collision_before_mutation(name: str) -> None:
     model = _concat()
-    _, selection = native.split(model)
+    selection = native.select(model)
     root, maps = _tree(replace(_plan(), runtime=model))
     args = root.find(".//elementProp[@name='TestPlan.user_defined_variables']/collectionProp")
     assert args is not None

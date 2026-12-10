@@ -14,10 +14,10 @@ from har2load.cookies import COOKIE_POLICY, NativeCookie
 from har2load.generation_types import RequestPlan
 from har2load.jmeter import JMeterGenerator
 from tests.test_jmeter import ARTIFACT, blocked, plan, prop, tree
-from tests.test_jmeter_extensions import authored
-from tests.test_jmeter_runtime import plan as runtime_plan
+from tests.test_jmeter_extensions import local_script
+from tests.test_jmeter_json_extractor import _plan as runtime_plan
 
-FACTORIES = (plan, runtime_plan, authored)
+FACTORIES = (plan, runtime_plan, local_script)
 
 
 def seed() -> NativeCookie:
@@ -90,14 +90,13 @@ def test_selected_cookie_native_fields_and_host_flags(
 
 
 @pytest.mark.parametrize("factory", FACTORIES)
-def test_cookie_metadata_is_value_free_and_profiles_advance(
+def test_cookie_metadata_is_value_free_across_profiles(
     factory: Callable[[], RequestPlan],
 ) -> None:
     build = JMeterGenerator().generate(replace(factory(), initial_cookies=(seed(),)))
     assert build.metadata["initial_cookie_count"] == 1
     assert build.metadata["cookie_policy"] == COOKIE_POLICY
-    versions = {plan: "1", runtime_plan: "5", authored: "4"}
-    assert build.metadata["profile_version"] == versions[factory]
+    assert build.metadata["profile"] == JMeterGenerator().generate(factory()).metadata["profile"]
     for private in (seed().value, seed().domain, seed().source_exchange_id):
         assert private not in json.dumps(build.metadata)
         assert private not in repr(build.diagnostics)

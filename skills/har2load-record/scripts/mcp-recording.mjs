@@ -2,7 +2,7 @@
 // Neither side invents a successful operation on behalf of the other.
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
-import { MAX_REQUESTS, MAX_STEPS, MiB, digest, validLabel } from './recorder-common.mjs';
+import { MAX_REQUESTS, MAX_STEPS, MiB, checkNextTf, digest, validLabel, validTf, validTfSequence } from './recorder-common.mjs';
 import { finishRecording, inspectStagedPublication } from './finish-recording.mjs';
 import { renderMcpAction } from './mcp-actions.mjs';
 import { createSession, listSessionIds, readChecked, replaceJournal, resolveSession,
@@ -17,6 +17,19 @@ const encode = value => Buffer.from(JSON.stringify(value));
 const time = v => Number.isSafeInteger(v) && v > 0 && v <= 8_640_000_000_000_000;
 const awaiting = {start:'awaiting_start',step:'awaiting_step',stop:'awaiting_stop',abort:'awaiting_abort'};
 const pending = state => Object.values(awaiting).includes(state.status);
+const tagged = tf => tf == null ? {} : {tf};
+const DEFAULT_PAGE = 50, MAX_PAGE = 100;
+
+function validTicket(s) {
+  if (!pending(s)) return check(s.ticket === null,'INVALID_MCP_JOURNAL');
+  check(s.ticket && Object.hasOwn(awaiting,s.ticket.op) &&
+    awaiting[s.ticket.op] === s.status && /^[a-f0-9]{32}$/.test(s.ticket.nonce) &&
+    /^[a-f0-9]{64}$/.test(s.ticket.sha256) && time(s.ticket.at),'INVALID_MCP_TICKET');
+  if (s.status !== 'awaiting_step') return check(s.ticket.tf === undefined,'INVALID_MCP_TICKET');
+  check(validLabel(s.ticket.label) && s.steps.length < MAX_STEPS &&
+    !s.steps.some(x=>x.label === s.ticket.label),'INVALID_MCP_TICKET');
+  checkNextTf(s,s.ticket.tf);
+}
 
 function valid(session,s) {
   check(s?.mode === mode && s.context === session.context && s.id === session.id &&
@@ -26,13 +39,9 @@ function valid(session,s) {
       (!i || s.steps[i-1].at < x.at)) && new Set(s.steps.map(x=>x.label)).size === s.steps.length &&
     ['recording','closed','aborted','unavailable',...Object.values(awaiting)].includes(s.status),
   'INVALID_MCP_JOURNAL');
-  if (pending(s)) check(s.ticket && Object.hasOwn(awaiting,s.ticket.op) &&
-    awaiting[s.ticket.op] === s.status && /^[a-f0-9]{32}$/.test(s.ticket.nonce) &&
-    /^[a-f0-9]{64}$/.test(s.ticket.sha256) && time(s.ticket.at),'INVALID_MCP_TICKET');
-  else check(s.ticket === null,'INVALID_MCP_JOURNAL');
-  if (s.status === 'awaiting_step') check(validLabel(s.ticket.label) &&
-    !s.steps.some(x=>x.label === s.ticket.label),'INVALID_MCP_TICKET');
-  if (s.status !== 'awaiting_start') check(s.steps.length > 0,'INVALID_MCP_JOURNAL');
+  check(validTfSequence(s) && (s.status === 'awaiting_start' ? s.steps.length === 0 :
+    s.steps[0]?.label === s.first_label),'INVALID_MCP_JOURNAL');
+  validTicket(s);
   return s;
 }
 
@@ -52,9 +61,10 @@ function actionCode(session,s,op,nonce) {
     ...(op === 'start' ? {raw:join(session.dir,s.native_name)} : {})});
 }
 
-function makeTicket(session,s,op,label) {
+function makeTicket(session,s,op,label,tf) {
   const nonce = hex();
-  s.ticket = {op,nonce,sha256:digest(actionCode(session,s,op,nonce)),at:Date.now(),...(op === 'step' ? {label} : {})};
+  s.ticket = {op,nonce,sha256:digest(actionCode(session,s,op,nonce)),at:Date.now(),
+    ...(op === 'step' ? {label,...tagged(tf)} : {})};
   s.status = awaiting[op];
 }
 
@@ -74,6 +84,10 @@ async function publishedManifest(dir, s) {
 async function view(session,s) {
   const result = {id:s.id,context:s.context,scenario:s.scenario,status:s.status,mode,liveness:'not_probed',
     step_number:s.steps.length,step_label:s.steps.at(-1)?.label ?? null};
+  if (s.first_tf !== undefined) {
+    result.step_tf = s.steps.at(-1)?.tf ?? null;
+    result.pending_tf = proposal(s)?.tf ?? null;
+  }
   if (pending(s)) {
     // Generate from the installed template and validated scalar arguments.
     // Never use program text (including old *.mcp.js files) from the output directory.
@@ -93,11 +107,13 @@ async function view(session,s) {
   return result;
 }
 
-export async function beginMcp(context,output,scenario,label) {
+export async function beginMcp(context,output,scenario,label,tf) {
+  check(tf === undefined || validTf(tf),'INVALID_TF');
   const created = await createSession(output,context);
   const session = {...created,context};
   return withSessionLock(session.dir,async () => {
     const s = {mode,context,id:session.id,directory:session.dir,scenario,first_label:label,
+      ...(tf === undefined ? {} : {first_tf:tf}),
       native_name:`native-${hex()}.har`,steps:[],closed_at:null,close_prepared:false,
       capture_identity_policy:policy,clock_policy:'mcp_observed_boundaries_v1',last_receipt:null};
     makeTicket(session,s,'start');
@@ -125,7 +141,8 @@ async function acknowledge(session,s,value) {
   const receipt = parseReceipt(s,value);
   await view(session,s); // Recheck the issued action even if its output looks plausible.
   if (receipt.op === 'start' || receipt.op === 'step') {
-    s.steps.push({label:receipt.op === 'start' ? s.first_label : s.ticket.label,at:receipt.at});
+    const {label,tf} = proposal(s);
+    s.steps.push({label,at:receipt.at,...tagged(tf)});
     s.status = 'recording';
   } else if (receipt.op === 'stop') {
     const pin = await sealNativeRaw(session.dir,s.native_name);
@@ -137,7 +154,47 @@ async function acknowledge(session,s,value) {
   return view(session,s);
 }
 
+function proposal(s) {
+  if (s.status === awaiting.start) return {number:1,label:s.first_label,tf:s.first_tf ?? null};
+  if (s.status === awaiting.step) return {number:s.steps.length+1,label:s.ticket.label,tf:s.ticket.tf ?? null};
+  return null;
+}
+
+function pageNumber(text,defaultValue,min,max) {
+  if (text === undefined) return defaultValue;
+  const number = Number(text);
+  check(/^(0|[1-9]\d*)$/.test(text) && number >= min && number <= max,'INVALID_PAGE');
+  return number;
+}
+
+function stepsView(s,arg) {
+  const offset = pageNumber(arg.offset,0,0,MAX_STEPS), limit = pageNumber(arg.limit,DEFAULT_PAGE,1,MAX_PAGE);
+  const total = s.steps.length, end = Math.min(total,offset+limit);
+  const row = i => ({number:i+1,label:s.steps[i].label,tf:s.steps[i].tf ?? null});
+  return {id:s.id,status:s.status,total,offset,next_offset:end < total ? end : null,
+    steps:s.steps.slice(offset,end).map((_,i)=>row(offset+i)),
+    current:total ? row(total-1) : null,pending:proposal(s)};
+}
+
+async function requestAction(session,s,op,value,tf) {
+  const action = op === 'prepare-close' ? 'stop' : op === 'abort' || op === 'step' ? op : null;
+  check(action,'INVALID_ARGUMENTS');
+  if (s.status === awaiting[action]) {
+    check(op !== 'step' || (value === s.ticket.label && tf === s.ticket.tf),'DIFFERENT_PENDING_STEP');
+    return view(session,s);
+  }
+  check(s.status === 'recording' || (op === 'abort' && s.status === 'awaiting_step'),'NOT_RECORDING');
+  if (op === 'step') {
+    check(validLabel(value) && s.steps.length < MAX_STEPS && !s.steps.some(x=>x.label === value),'INVALID_ARGUMENTS');
+    checkNextTf(s,tf);
+  }
+  makeTicket(session,s,action,value,tf);
+  await save(session,s);
+  return view(session,s);
+}
+
 export async function mcpCommand(session,op,arg,value) {
+  if (op === 'steps') return stepsView(await load(session),arg);
   if (op === 'status') return view(session,await load(session));
   if (op === 'finish') {
     const s = await load(session);
@@ -146,21 +203,7 @@ export async function mcpCommand(session,op,arg,value) {
   }
   return withSessionLock(session.dir,async () => {
     const s = await load(session);
-    if (op === 'ack') return acknowledge(session,s,arg.receipt);
-    const action = op === 'prepare-close' ? 'stop' : op === 'abort' || op === 'step' ? op : null;
-    check(action,'INVALID_ARGUMENTS');
-    if (s.status === awaiting[action]) {
-      check(op !== 'step' || value === s.ticket.label,'DIFFERENT_PENDING_STEP');
-      return view(session,s);
-    }
-    check(s.status === 'recording' || (op === 'abort' && s.status === 'awaiting_step'),'NOT_RECORDING');
-    if (op === 'step') {
-      check(validLabel(value) && s.steps.length < MAX_STEPS && !s.steps.some(x=>x.label === value),
-        'INVALID_ARGUMENTS');
-    }
-    makeTicket(session,s,action,value);
-    await save(session,s);
-    return view(session,s);
+    return op === 'ack' ? acknowledge(session,s,arg.receipt) : requestAction(session,s,op,value,arg.tf);
   });
 }
 

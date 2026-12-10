@@ -7,7 +7,6 @@ import pytest
 from har2load.application import Application
 from har2load.domain import Har2LoadError
 from har2load.exchange_review import review_exchanges
-from har2load.exchange_review_rows import rows
 from tests.test_exchange_review_fields import _repin
 from tests.test_parameter_application import changes, declarations
 
@@ -46,6 +45,7 @@ def _fixture(path, *, both=True, base="equipmentList", single="equipmentId", ite
         v["variable"].update(name="fromHeader", id="var_h", value_type="string",
                              source={"kind": "extracted", "extractor_id": "ext_h"})
         e["extractor"].update(id="ext_h", area="response_headers",
+                              cardinality="occurrence", occurrence=1, allow_empty=True,
                               selector={"dialect": "name_v1", "name": "X-Id"})
         ops.extend([v, e])
     app.changes_apply(ws, changes(path, first, ops))
@@ -83,10 +83,11 @@ def test_native_concat_alone_or_alongside_independent_draw(tmp_path, both):
     failure = next(v["failure_policy"] for v in report["variables"] if v["id"] == "var_all")
     assert failure["marker"] is None and failure["jmeter"]["policy"] == "native_concat"
     assert any("absent or stale" in s for s in report["targets"]["jmeter"]["limitations"])
-    snap, capture, _ = app._load(ws, None)
     processors["equipmentList"].find("*[@name='JSONPostProcessor.compute_concat']").text = "false"
+    _repin(bundle, root.getroot())
     with pytest.raises(Har2LoadError):
-        rows(capture, snap.scenario, report, root.getroot(), None, 0, 1)
+        review_exchanges(app, ws, bundle, source=None, selection=None, offset=0, limit=1,
+                         review_pin=None)
 
 
 def test_concat_blocks_competing_random_reference_name_and_unsupported_targets(tmp_path):
@@ -119,10 +120,13 @@ def test_review_rejects_mismapped_concat_output(tmp_path, map_kind, damage):
         row["locator"] = {}
     else:
         row["locator"][damage] = "incorrect"
-    snap, capture, _ = app._load(ws, None)
     root = ET.parse(out / "jmeter/scenario.jmx").getroot()
-    with pytest.raises(Har2LoadError):
-        rows(capture, snap.scenario, report, root, None, 0, 1)
+    (out / "report.json").write_text(json.dumps(report))
+    _repin(out, root)
+    with pytest.raises(Har2LoadError) as err:
+        review_exchanges(app, ws, out, source=None, selection=None, offset=0, limit=1,
+                         review_pin=None)
+    assert err.value.code == "REVIEW_EXCHANGE_MISMATCH"
 
 
 @pytest.mark.parametrize("header", [False, True])
@@ -149,6 +153,7 @@ def test_review_rejects_extra_native_writer_to_random_variable_even_when_rehashe
         loc["component_path"][-1] = "extra writer"
         report_file.write_text(json.dumps(report))
     _repin(out, root)
-    with pytest.raises(Har2LoadError, match="do not agree"):
+    with pytest.raises(Har2LoadError) as error:
         review_exchanges(app, ws, out, source=None, selection=None, offset=0, limit=1,
                          review_pin=None)
+    assert error.value.code == "REVIEW_BOUND_FIELD_MISMATCH"

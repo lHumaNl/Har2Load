@@ -1,6 +1,5 @@
 """ENV-01/02: inspect offline CLI output; never run JMeter or generated code."""
 
-import base64
 import json
 import re
 import xml.etree.ElementTree as ET
@@ -193,10 +192,6 @@ def test_implicit_and_explicit_default_ports_count_as_one_service_in_tie(tmp_pat
     assert udvs(tree)[variable(second[2])] == "8443"
 
 
-def config(node):
-    return json.loads(base64.b64decode(prop(node, "parameters"), validate=True))
-
-
 @pytest.mark.parametrize("authored", [False, True], ids=["scalar", "authored"])
 def test_runtime_bindings_and_authored_source_survive_switch(tmp_path, capsys, authored):
     ws = capture(tmp_path, capsys)
@@ -207,17 +202,15 @@ def test_runtime_bindings_and_authored_source_survive_switch(tmp_path, capsys, a
         "reset": "iteration_start", "initialize": {"event": "iteration_start"},
         "source": {"kind": "external", "key": "INPUT", "initial_value": BOUND,
                    "allow_empty": False}, "purpose": "Synthetic", "sensitive": False,
-    }}, {"op": "upsert_binding", "binding": {"id": "use", "variable_id": "token",
-        "exchange_id": entity, "location": {"area": "request_header", "index": 1 + len(UNCHANGED)},
     }}, {"op": "upsert_binding", "binding": {"id": "use_query", "variable_id": "token",
         "exchange_id": entity, "location": {"area": "request_query", "index": 0},
     }}]
     if authored:
-        declaration = {**block(entity), "runtime_abi": "scalar_body_v1",
-                       "source": SOURCE, "outputs": []}
+        declaration = {**block(entity), "runtime_abi": "jmeter_local_groovy_v1",
+                       "source": SOURCE, "outputs": [], "failure_policy": "author_managed",
+                       "failed_input_policy": "author_managed", "reset_outputs": False}
         ops.append({"op": "upsert_code_block", "block": declaration})
     cli(capsys, "changes", "apply", changes(tmp_path, entity, ops), "--workspace", ws)
-    literal = generate(tmp_path, capsys, ws, "literal")
     alias_file = tmp_path / "names.json"
     alias_file.write_text(json.dumps({"schema_version": "1.0", "aliases": {SIDE: "visor"}}))
     tree = generate(tmp_path, capsys, ws, "default", "--udv-config", alias_file)
@@ -225,24 +218,19 @@ def test_runtime_bindings_and_authored_source_survive_switch(tmp_path, capsys, a
     side, _ = sampler_children(tree)[0]
     assert "visor" in variable(address(side)[1]).lower()
 
-    _, legacy_branch = sampler_children(literal)[-1]
-    pre, = legacy_branch.findall("JSR223PreProcessor")
-    baseline = config(pre)
-    previous_headers = dict(baseline["request"]["headers"])
-    assert "use" in json.dumps(previous_headers["X-Bound"])
     assert udvs(tree)["INPUT"] == BOUND
     assert [prop(r, "Argument.name") for r in tree.findall(
         ".//TestPlan/elementProp[@name='TestPlan.user_defined_variables']/collectionProp/elementProp"
     )] == ["INPUT"]
     sampler, branch = sampler_children(tree)[-1]
-    assert static_headers(branch)["X-Bound"] == "${H2L_field_header_token}"
+    assert static_headers(branch)["X-Bound"] == "recorded"
     assert prop(sampler, "HTTPSampler.path") == "/fourth"
     row, = sampler.findall(".//elementProp[@elementType='HTTPArgument']")
-    assert (prop(row, "Argument.name"), prop(row, "Argument.value")) == ("q", "${token}")
-    assert not list(tree.iter("JSR223PostProcessor"))
-    assert len(list(tree.iter("JSR223PreProcessor"))) == int(authored)
-    assert not any("sampler.set" in (e.text or "") for e in tree.iterfind(".//*[@name='script']"))
+    assert (prop(row, "Argument.name"), prop(row, "Argument.value")) == ("q", "${INPUT}")
+    processors = [node for node in tree.iter() if node.tag.startswith("JSR223")]
     if authored:
-        blocks = [b for node in tree.iter("JSR223Sampler")
-                  for b in (config(node).get("extensions") or {}).get("blocks", [])]
-        assert any(b.get("source") == SOURCE for b in blocks)
+        pre, = processors
+        assert pre in branch and pre.tag == "JSR223PreProcessor"
+        assert prop(pre, "script") == SOURCE
+    else:
+        assert processors == []

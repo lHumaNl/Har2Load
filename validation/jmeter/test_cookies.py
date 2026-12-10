@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import xml.etree.ElementTree as ET
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
@@ -13,7 +14,7 @@ from har2load.cookies import NativeCookie
 from har2load.jmeter import JMeterGenerator
 from tests.test_jmeter import ARTIFACT, plan
 from tests.test_jmeter_cookies import same_name_seeds, seed
-from tests.test_jmeter_runtime import plan as runtime_plan
+from tests.test_jmeter_json_extractor import _plan as runtime_plan
 from validation.support import run_isolated
 
 
@@ -71,8 +72,12 @@ def write_cases(directory: Path) -> Path:
     for profile, factory in (("static", plan), ("runtime", runtime_plan)):
         for variant, cookies in variants().items():
             name = profile + "_" + variant
-            build = JMeterGenerator().generate(replace(factory(), initial_cookies=cookies))
+            build = JMeterGenerator(environment_aliases={}).generate(
+                replace(factory(), initial_cookies=cookies))
             assert build.status == "generated", build.diagnostics
+            root = ET.fromstring(build.files[ARTIFACT])
+            assert len(root.findall(".//JSONPostProcessor")) == (1 if profile == "runtime" else 0)
+            assert not any(node.tag.startswith("JSR223") for node in root.iter())
             path = directory / (name + ".jmx")
             path.write_bytes(build.files[ARTIFACT])
             cases.append({"name": name, "jmx": str(path), "probes": probes(cookies),

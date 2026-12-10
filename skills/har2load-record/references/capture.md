@@ -54,8 +54,10 @@ tab, **before `start` and before navigation**:
   axis. Pass the resulting positive width and height to `browser_resize` if needed.
   For example, an available area of 1920×1040 and a frame of 16×88 gives
   `{"width":1904,"height":952}`. Use the actual VDI display, not these sample numbers.
-- Verify the resulting `innerWidth` and `innerHeight` on the blank tab. Note the
-  effective size in `capture-notes.md` and reuse it for the clean run. If the
+- Verify the resulting `innerWidth` and `innerHeight` on the blank tab. Discovery
+  records its observed size in `recon-notes.md`. The clean recorder uses that
+  as the target, rechecks its own blank tab, and records the actual clean-run
+  size in `capture-notes.md`. If the
   screen metrics are unavailable or emulated, use the agreed viewport instead.
   If there is no agreed size and the layout matters, ask the engineer to maximize
   the visible window or confirm dimensions before recording.
@@ -133,6 +135,39 @@ page. Keep the viewport stable during the UC unless resizing is a scenario step.
 version before upgrading. Existing user files are untouched; there is no
 migration or implicit fallback.
 
+## Optional: tag steps for named JMeter fragments
+
+Decide the names with the engineer. Keep **one** isolated context and one
+HAR, including redirects and prerequisites. At the normal start/step points:
+
+```sh
+har2load-record start --context "$CTX" --output-dir NEW_DIRECTORY "Search" --step "Login" --tf TF_Auth
+har2load-record step --id "$REC" "Confirm login" --tf TF_Auth
+har2load-record step --id "$REC" "Open catalog" --tf TF_UC1.1
+har2load-record steps --id "$REC"
+```
+
+These are marker examples, not consecutive actions: execute and `ack` each
+issued MCP action and check its receipt **before** its corresponding UI action
+as above. `--tf` on `start` opts in; repeat it on **every** `step`. No implicit
+current fragment, nesting, reopening a previous fragment, or mid-run opt-in.
+Names match `TF_[A-Za-z][A-Za-z0-9_.-]{0,59}`; at most 64 contiguous fragments,
+distinct ignoring case. Omit `--tf` throughout to record as before.
+
+After compact, use `list` to identify your recording, then `steps --id REC`
+(`--offset` zero-based, `--limit` 1–100). `steps` lists acknowledged 1-based
+steps with `label`/`tf`; `current` is the latest committed step and `pending`
+is a **proposal**, not proof of a marker or a UI action. Use `status --id REC`
+for pending-action recovery. Do not replay a click to recover the journal.
+
+At `finish`, hand off `paths.tf_map` and `tf_map_sha256` from the sealed
+manifest. This separate `tf-map.json` pins the raw and, when available,
+annotated HAR, and records the original zero-based indices for each step.
+Empty steps remain in the map; gaps are not assigned to a nearby TF.
+Tags express **intent**, not causality: review background calls and the actual
+auth/business boundary before applying a layout. Unchanged ordinary step
+comments still serve HAR/SAZ review; TF names do not replace them.
+
 ## Finish gate: observe → drain → close → verify
 
 Do not close the recorded context to flush it. Stop and acknowledge the
@@ -203,7 +238,9 @@ export while the context is still open, as described in step 4.
    same publication, not a new capture. Exit `0` means verified publication,
    `3` means `review_required` (preserve evidence and inspect gaps), and `2`
    means refused/error. The manifest is published last; no trustworthy
-   assignments means no map or annotated copy. The annotator accepts UTF-8 HAR
+   assignments means no `steps.json` or `annotated.har`. A tagged run still
+   publishes `tf-map.json`: retain it and `tf_map_sha256`, but empty `entries`
+   do not assign any request. The annotator accepts UTF-8 HAR
    up to 64 MiB (optional BOM), up to 65,536 entries, a UTF-8 map up to 1 MiB
    (no BOM), and JSON nested up to 512 containers. Do not truncate files to fit.
    A clean file audit does not establish business success. To check a finalized

@@ -1,0 +1,197 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { link, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { validTf } from '../skills/har2load-record/scripts/recorder-common.mjs';
+
+const bin = fileURLToPath(new URL('../skills/har2load-record/bin/har2load-record',import.meta.url));
+const run = promisify(execFile);
+const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+const auth = 'TF_Auth', search = 'TF_Search';
+const first = {number:1,label:'Log in',tf:auth}, second = {number:2,label:'Choose',tf:auth};
+const third = {number:3,label:'Find',tf:search};
+const tags = tf => tf ? ['--tf',tf] : [];
+
+async function fixture(t) {
+  const cwd = await realpath(await mkdtemp(join(tmpdir(),'record-fragments-')));
+  t.after(() => rm(cwd,{recursive:true,force:true}));
+  const dir = join(cwd,'project output'), journal = join(dir,'state.json');
+  const state = async () => JSON.parse(await readFile(journal));
+  let now = Date.UTC(2026,0,1);
+  async function cli(code,...args) {
+    let response;
+    const clock = `data:text/javascript,${encodeURIComponent(`Date.now = () => ${++now}`)}`;
+    try { response = await run(process.execPath,['--import',clock,bin,...args],{cwd}); }
+    catch (error) { response = error; }
+    assert.equal(response.code ?? 0,code,response.stdout);
+    return JSON.parse(response.stdout);
+  }
+  const start = (code,...extras) => cli(code,'start','--context',`ctx_${'a'.repeat(32)}`,
+    '--output-dir',dir,'Scenario','--step',first.label,...extras);
+  return {cli,start,state,dir,cwd,journal};
+}
+
+async function session(t,tf) {
+  const f = await fixture(t);
+  const {id} = await f.start(0,...tags(tf));
+  const cmd = (code,op,...args) => f.cli(code,op,'--id',id,...args);
+  const mark = (code,label,...extras) => cmd(code,'step',label,...extras);
+  async function ack(suffix='') {
+    const {ticket} = await f.state();
+    return cmd(0,'ack','--receipt',`h2l1:${ticket.nonce}:${ticket.op}:${ticket.at}${suffix}`);
+  }
+  return {...f,id,cmd,mark,ack};
+}
+
+test('TF identifiers are exact bounded ASCII tokens and bad starts do not claim a context', async t => {
+  for (const tf of ['TF_A','TF_a9._-',`TF_${'A'.repeat(60)}`]) assert.equal(validTf(tf),true);
+  for (const tf of ['tf_A','TF_','TF_1A','TF_A/B','TF_A\n','TF_é',`TF_${'A'.repeat(61)}`,null])
+    assert.equal(validTf(tf),false);
+  const f = await fixture(t);
+  assert.deepEqual(await f.start(2,'--tf',' TF_A'),{error:'INVALID_TF'});
+  assert.deepEqual(await f.start(2,'--tf',auth,'--tf',search),{error:'INVALID_ARGUMENTS'});
+  assert.deepEqual(await readdir(f.cwd),[]);
+});
+
+test('untagged journals never gain tag fields or accept a later opt-in', async t => {
+  const f = await session(t);
+  assert.equal((await f.cmd(0,'steps')).pending.tf,null);
+  await f.ack();
+  assert.deepEqual(await f.mark(2,second.label,...tags(auth)),{error:'UNTAGGED_RECORDING'});
+  await f.mark(0,second.label);
+  await f.ack();
+  const state = await f.state();
+  assert.ok(!Object.hasOwn(state,'first_tf') && state.steps.every(step => !Object.hasOwn(step,'tf')));
+  assert.equal((await f.cmd(0,'steps')).current.tf,null);
+});
+
+test('pending proposal is not committed; retries pin both fields, reads neither change nor expose the ticket', async t => {
+  const f = await session(t,auth);
+  assert.deepEqual(await f.cmd(0,'steps'),{id:f.id,status:'awaiting_start',total:0,offset:0,
+    next_offset:null,steps:[],current:null,pending:first});
+  await f.ack();
+  assert.deepEqual(await f.mark(2,second.label),{error:'TF_REQUIRED'});
+  const action = await f.mark(0,second.label,...tags(auth)), original = await readFile(f.journal);
+  for (const args of [[second.label],[second.label,...tags(search)],['Other',...tags(auth)]])
+    assert.deepEqual(await f.mark(2,...args),{error:'DIFFERENT_PENDING_STEP'});
+  assert.deepEqual(await f.cmd(0,'steps'),{id:f.id,status:'awaiting_step',total:1,offset:0,
+    next_offset:null,steps:[first],current:first,pending:second});
+  assert.deepEqual(await f.mark(0,second.label,...tags(auth)),action);
+  assert.deepEqual(await readFile(f.journal),original);
+  assert.deepEqual(await readdir(f.dir),['state.json']);
+});
+
+async function threeSteps(t) {
+  const f = await session(t,auth);
+  await f.ack();
+  for (const {label,tf} of [second,third]) {
+    await f.mark(0,label,...tags(tf));
+    await f.ack();
+  }
+  return f;
+}
+
+test('pages retain absolute step numbers and current; switched TF cannot recur', async t => {
+  const f = await threeSteps(t);
+  assert.deepEqual(await f.mark(2,'Repeat',...tags(auth)),{error:'TF_NOT_CONTIGUOUS'});
+  for (const alias of ['TF_AUTH','TF_search'])
+    assert.deepEqual(await f.mark(2,'Repeat',...tags(alias)),{error:'TF_CASE_CONFLICT'});
+  assert.deepEqual(await f.cmd(0,'steps','--offset','1','--limit','1'),{id:f.id,status:'recording',
+    total:3,offset:1,next_offset:2,steps:[second],current:third,pending:null});
+  for (const args of [['--offset','1.5'],['--limit','101'],['--limit','0'],['--offset','4097']])
+    assert.deepEqual(await f.cmd(2,'steps',...args),{error:'INVALID_PAGE'});
+  await f.cmd(0,'prepare-close');
+  assert.equal((await f.cmd(0,'steps')).pending,null);
+});
+
+test('64 distinct TFs are allowed; a 65th fails as a proposal, pending ticket or committed step', async t => {
+  const f = await session(t,auth);
+  await f.ack();
+  const state = await f.state(), firstAt = state.steps[0].at;
+  state.steps[0].at -= 63;
+  for (let i=2;i<=63;i++) state.steps.push({label:`Phase ${i}`,tf:`TF_Phase${i}`,at:firstAt-64+i});
+  await writeFile(f.journal,JSON.stringify(state));
+  await f.mark(0,'Phase 64','--tf','TF_Phase64');
+  await f.ack();
+  assert.deepEqual(await f.mark(2,'Another','--tf','TF_Phase65'),{error:'TF_LIMIT'});
+  await f.mark(0,'Another','--tf','TF_Phase64');
+  const pending = await f.state();
+  pending.ticket.tf = 'TF_Phase65';
+  await writeFile(f.journal,JSON.stringify(pending));
+  assert.deepEqual(await f.cmd(2,'steps'),{error:'TF_LIMIT'});
+  pending.steps.push({label:'Another',tf:'TF_Phase65',at:pending.ticket.at});
+  await writeFile(f.journal,JSON.stringify({...pending,status:'recording',ticket:null}));
+  assert.deepEqual(await f.cmd(2,'steps'),{error:'INVALID_MCP_JOURNAL'});
+});
+
+test('journal reads reject missing, invalid, recurring and incompatible pending tags', async t => {
+  const f = await threeSteps(t);
+  await f.mark(0,'Details',...tags(search));
+  const original = await f.state();
+  for (const edit of [s=>delete s.first_tf, s=>delete s.steps[0].tf, s=>{s.first_tf='bad'},
+    s=>{s.steps[1].tf=search;s.steps[2].tf=auth}, s=>{s.steps[1].tf='TF_auth'}, s=>{s.ticket.tf='TF_SEARCH'},
+    s=>{s.ticket.tf=auth}, s=>delete s.ticket.tf]) {
+    const changed = structuredClone(original);
+    edit(changed);
+    const bytes = JSON.stringify(changed);
+    await writeFile(f.journal,bytes);
+    assert.ok((await f.cmd(2,'steps')).error);
+    assert.equal(await readFile(f.journal,'utf8'),bytes);
+  }
+});
+
+async function closedFixture(t,assigned) {
+  const f = await threeSteps(t);
+  const {steps,native_name} = await f.state();
+  const times = assigned ? [steps[2].at+1,steps[0].at,steps[0].at+1] : [steps[0].at];
+  const entries = times.map(at => ({startedDateTime:new Date(at).toISOString(),
+    request:{method:'GET',url:'https://synthetic.invalid/'},response:{status:200,content:{size:2,text:'ok'}}}));
+  const raw = Buffer.from(JSON.stringify({log:{version:'1.2',entries}}));
+  await f.cmd(0,'prepare-close');
+  await writeFile(join(f.dir,native_name),raw);
+  await f.ack(`:${entries.length}:0:0`);
+  return {...f,raw};
+}
+
+for (const assigned of [true,false]) {
+  test(`finish seals the exact TF map and rejects tampering (has mapped entries: ${assigned})`, async t => {
+    const f = await closedFixture(t,assigned), manifest = await f.cmd(3,'finish');
+    const {tf_map,steps,annotated} = manifest.paths;
+    assert.equal(manifest.status,'review_required');
+    assert.equal(manifest.unassigned_count,1);
+    assert.equal(basename(tf_map),'tf-map.json');
+    if (assigned) assert.equal(dirname(tf_map),dirname(steps));
+    else assert.deepEqual([steps,annotated],[null,null]);
+    const bytes = await readFile(tf_map);
+    assert.equal(manifest.tf_map_sha256,digest(bytes));
+    assert.deepEqual(JSON.parse(bytes),{schema_version:'1.0',capture_sha256:digest(f.raw),
+      annotated_sha256:assigned ? digest(await readFile(annotated)) : null,entry_count:assigned ? 3 : 1,
+      steps:[{...first,entries:assigned ? [2] : []},{...second,entries:[]},{...third,entries:assigned ? [0] : []}]});
+    assert.deepEqual(await f.cmd(3,'finish'),manifest);
+    const altered = Buffer.concat([bytes,Buffer.from('\n')]);
+    await writeFile(tf_map,altered);
+    await writeFile(join(f.dir,'manifest.json'),`${JSON.stringify({...manifest,tf_map_sha256:digest(altered)})}\n`);
+    assert.ok((await f.cmd(2,'finish')).error);
+    assert.deepEqual(await readFile(tf_map),altered);
+  });
+}
+
+test('concurrent all-unassigned finishes keep the single winning TF-only stage', async t => {
+  const f = await closedFixture(t,false);
+  const results = await Promise.all([f.cmd(3,'finish'),f.cmd(3,'finish')]);
+  assert.deepEqual(results[0],results[1]);
+  const stage = dirname(results[0].paths.tf_map);
+  assert.deepEqual((await readdir(f.dir)).filter(n=>n.startsWith('.finish-')),[basename(stage)]);
+  assert.deepEqual(await readdir(stage),['tf-map.json']);
+  if (process.platform !== 'win32') {
+    // POSIX publication may be interrupted between linking and unlinking the staged manifest.
+    await link(join(f.dir,'manifest.json'),join(stage,'manifest.json'));
+    assert.equal((await f.cmd(0,'status')).status,'review_required');
+    assert.deepEqual(await f.cmd(3,'finish'),results[0]);
+  }
+});

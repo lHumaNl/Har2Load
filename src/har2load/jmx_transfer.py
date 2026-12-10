@@ -163,6 +163,9 @@ def transfer_fragment(app: Application, workspace: Path, source: Path, declarati
     if snapshot.scenario.get("jmeter_layout") is None:
         raise Har2LoadError("JMX_TRANSFER_LAYOUT_REQUIRED",
                             "Declare the business boundary and prerequisites before transfer.", 3)
+    if "fragments" in cast(dict[str, JSONValue], snapshot.scenario["jmeter_layout"]):
+        raise Har2LoadError("JMX_TRANSFER_NAMED_LAYOUT_UNSUPPORTED",
+                            "Donor transfer cannot substitute a named fragment route.", 3)
     if output is not None:
         try:
             if inside_input(output, (workspace,)):

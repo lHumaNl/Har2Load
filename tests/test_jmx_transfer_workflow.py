@@ -148,14 +148,13 @@ def test_rejected_literal_identifies_component_not_value(tmp_path, capsys):
     assert "PRIVATE" not in json.dumps(result)
 
 
-def test_replacing_a_modeled_producer_reports_the_pinned_declaration(tmp_path, capsys):
+def test_transfer_cannot_enable_dynamic_literal_host_generation(tmp_path, capsys):
     _, _, args = setup(tmp_path, scalar=True)
     out = tmp_path / "out"
     first = run(capsys, *args, "--check", status=3)
     second = run(capsys, *args, "--output", out, status=3)
     assert first == second and not out.exists()
-    assert first["diagnostics"][0]["code"] == "JMX_PLACEMENT_MODEL_DEPENDENCY"
-    assert first["data"]["blocked_declaration_id"]
+    assert first["diagnostics"][0]["code"] == "JMX_TRANSFER_TARGET_BLOCKED"
 
 
 def test_equivalent_external_jar_is_an_explicit_dependency_not_a_second_jar(tmp_path, capsys):

@@ -3,7 +3,6 @@
 import json
 import re
 import xml.etree.ElementTree as ET
-from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from itertools import pairwise
@@ -11,133 +10,32 @@ from typing import cast
 from urllib.parse import urlsplit
 
 from har2load import jmeter
-from har2load.domain import Capture, Exchange, Har2LoadError, JSONValue
-from har2load.jmeter_json_extractor import POLICY as DIRECT_POLICY
-from har2load.jmeter_presentation import EXCHANGE_PROPERTY, PLAN_NAME
-from har2load.jmeter_udv_groups import BASE, TARGET
+from har2load.domain import Capture, Exchange, JSONValue
+from har2load.exchange_review_xml import (
+    _SAMPLER,
+    _emitted_body,
+    _id,
+    _invalid,
+    _native_headers,
+    _obj,
+    _objects,
+    _prop,
+    _representation,
+    _request_maps,
+    _require,
+    _Sampler,
+    _samplers,
+    _text,
+    _texts,
+)
+from har2load.jmeter_presentation import EXCHANGE_PROPERTY
 from har2load.presentation import MAX_PAGE_ENTRIES, validate_range
 from har2load.serialization import canonical_bytes
 
 type _Row = dict[str, JSONValue]
-_SAMPLER = "HTTPSamplerProxy"
 _ITEM_LIMIT = 12
 _ROW_BUDGET = 60 * 1024
 _DISPLAY_PATH = re.compile(r"/[A-Za-z0-9._~/{}-]{0,255}")
-_ID = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
-_ARGUMENTS = frozenset({
-    "editable", "raw_requested", "raw_not_applicable", "raw_no_parameters", "raw_limit",
-    "raw_encoding", "raw_syntax", "raw_unsafe", "raw_node_limit", "raw_noncanonical",
-    "raw_media_type", "raw_runtime_template",
-})
-
-
-def _invalid() -> Har2LoadError:
-    return Har2LoadError("REVIEW_EXCHANGE_MISMATCH",
-                         "Capture, declarations, request maps and samplers do not agree.", 3)
-
-
-def _require(valid: bool) -> None:
-    if not valid:
-        raise _invalid()
-
-
-def _obj(value: JSONValue) -> _Row:
-    _require(isinstance(value, dict))
-    return cast(_Row, value)
-
-
-def _texts(value: JSONValue) -> list[str]:
-    _require(isinstance(value, list) and all(isinstance(item, str) for item in value))
-    return cast(list[str], value)
-
-
-def _objects(value: JSONValue) -> Iterator[_Row]:
-    _require(isinstance(value, list))
-    yield from map(_obj, cast(list[JSONValue], value))
-
-
-def _text(value: JSONValue) -> str:
-    _require(isinstance(value, str))
-    return cast(str, value)
-
-
-def _id(value: JSONValue) -> str:
-    text = _text(value)
-    _require(_ID.fullmatch(text) is not None)
-    return text
-
-
-def _one(node: ET.Element, name: str, tag: str) -> ET.Element:
-    matches = node.findall(f"*[@name='{name}']")
-    _require(len(matches) == 1 and matches[0].tag == tag)
-    return matches[0]
-
-
-def _prop(node: ET.Element, name: str, tag: str = "stringProp") -> str:
-    child = _one(node, name, tag)
-    _require(not len(child))
-    return child.text or ""
-
-
-@dataclass(frozen=True)
-class _Sampler:
-    element: ET.Element
-    children: ET.Element
-    path: tuple[str, ...]
-
-
-def _walk(tree: ET.Element, path: tuple[str, ...]) -> Iterator[_Sampler]:
-    _require(tree.tag == "hashTree" and len(tree) % 2 == 0)
-    for i in range(0, len(tree), 2):
-        element, children = tree[i], tree[i + 1]
-        name = element.get("testname")
-        _require(isinstance(name, str) and element.get("testclass") == element.tag)
-        current = (*path, cast(str, name))
-        if element.tag == _SAMPLER:
-            _require(element.get("enabled") == "true")
-            yield _Sampler(element, children, current)
-        yield from _walk(children, current)
-
-
-def _samplers(root: ET.Element) -> list[_Sampler]:
-    _require(root.tag == "jmeterTestPlan" and len(root) == 1 and len(root[0]) == 2)
-    _require(root[0][0].tag == "TestPlan" and root[0][0].get("testname") == PLAN_NAME)
-    branch = root[0][1]
-    for label in (BASE, TARGET):
-        _require(len(branch.findall(f"Arguments[@testname='UDV {label}']")) == 1)
-    _require(len(branch.findall("CacheManager")) == 1)
-    result = list(_walk(root[0], ()))
-    # A sampler smuggled inside a property or an identity attached to a non-sampler
-    # is not a second representation of the same exchange.
-    _require(len(result) == sum(1 for _ in root.iter(_SAMPLER)))
-    markers = sum(n.get("name") == EXCHANGE_PROPERTY for n in root.iter("stringProp"))
-    _require(len(result) == markers)
-    return result
-
-
-def _request_maps(report: _Row) -> list[_Row]:
-    target = _obj(_obj(report.get("targets")).get("jmeter"))
-    _require(target.get("status") == "generated" and target.get("host_layout") == "grouped_udv"
-             and target.get("sampler_field_policy") == "native_editable_v1")
-    generation = _obj(report.get("generation"))
-    digest = _text(_obj(generation.get("native_artifact_digests")).get(jmeter.ARTIFACT))
-    _require(re.fullmatch(r"[a-f0-9]{64}", digest) is not None)
-    maps = [m for m in _objects(report.get("source_map"))
-            if m.get("kind") == "request" and m.get("target") == "jmeter"]
-    _require(all(m.get("artifact") == jmeter.ARTIFACT and m.get("artifact_sha256") == digest
-                 and m.get("status") == "generated" for m in maps))
-    return maps
-
-
-def _representation(identifier: str, sampler: _Sampler, mapping: _Row) -> str:
-    loc = _obj(mapping.get("locator"))
-    _require(mapping.get("entity_id") == loc.get("request_exchange_id") == identifier)
-    _require(loc.get("element_type") == _SAMPLER
-             and loc.get("component_path") == list(sampler.path))
-    _require(_prop(sampler.element, EXCHANGE_PROPERTY) == identifier)
-    representation = _text(mapping.get("argument_representation"))
-    _require(representation in _ARGUMENTS)
-    return representation
 
 
 @dataclass
@@ -202,6 +100,13 @@ def _layout(facts: dict[str, _Facts], value: JSONValue) -> None:
             for member in _texts(sub.get("exchange_ids")):
                 facts[member].layout = {"role": "business", "step_id": identifier,
                                         "substep_id": sub_id}
+    if "fragments" in layout:
+        steps = {_id(s["id"]): _texts(s["exchange_ids"]) for s in _objects(layout["steps"])}
+        for fragment in _objects(layout["fragments"]):
+            ids = (_texts(fragment["prerequisites"]) if "prerequisites" in fragment else
+                   [eid for step in _texts(fragment["steps"]) for eid in steps[step]])
+            for eid in ids:
+                _obj(facts[eid].layout)["fragment"] = _text(fragment["name"])
 
 
 def _source(variable: _Row) -> _Row:
@@ -244,159 +149,28 @@ def _recorded_checks(facts: dict[str, _Facts], report: _Row) -> None:
                                  else {})})
 
 
-def _check_parameter_maps(parameters: _Row, report: _Row, samplers: list[_Sampler],
-                          root: ET.Element) -> None:
-    """Tie declarations attributed to an exchange to the actual local sampler/processor."""
-    expected: dict[tuple[str, str], tuple[str | None, _Row]] = {}
-    variables = {_id(v["id"]): v for v in _objects(parameters.get("variables", []))}
-    for kind in ("binding", "extractor", "variable"):
-        for item in _objects(parameters.get(kind + "s", [])):
-            owner = _obj(item.get("initialize")) if kind == "variable" else item
-            expected[kind, _id(item.get("id"))] = (
-                _text(owner["exchange_id"]) if "exchange_id" in owner else None, item)
-    runtime = _obj(report.get("generation")).get("profile") != "static_literals_v1"
+def _static_maps(parameters: _Row, report: _Row, samplers: list[_Sampler]) -> None:
+    _require(_obj(report["generation"])["profile"] == "static_literals_v1")
     by_id = {_prop(s.element, EXCHANGE_PROPERTY): s for s in samplers}
-    components = {eid: {(c.tag, c.get("testname")): c for c in s.children[::2]}
-                  for eid, s in by_id.items()}
-    declarations = {_id(e["id"]): e for e in _objects(parameters.get("extractors", []))}
-    owners: dict[str, list[_Row]] = {}
-    for var in variables.values():
-        if (source := _obj(var["source"])).get("kind") == "extracted":
-            owners.setdefault(_id(source["extractor_id"]), []).append(var)
-    bound = {_id(b["variable_id"]) for b in _objects(parameters.get("bindings", []))}
-    pools = {eid: e["cardinality"] for eid, e in declarations.items()
-             if e.get("cardinality") in ("random_one", "all_concat")}
-    # For concatenation a third writer with a different reference name can still
-    # overwrite an exported _ALL. Track XML nodes, not just base-name counts.
-    concat_plan = "all_concat" in pools.values()
-    unmapped = ({n for n in root.iter("JSONPostProcessor") if n.get("enabled", "true") == "true"}
-                if concat_plan else set())
-    if pools:
-        target = _obj(_obj(report["targets"])["jmeter"])
-        for policy, size in Counter(pools.values()).items():
-            count = target.get(f"{policy}_extractor_count")
-            _require(type(count) is int and count == size)
-        writes = Counter(name.strip() for node in root.iter("JSONPostProcessor")
-                         if node.get("enabled", "true") == "true"
-                         for name in _prop(node, "JSONPostProcessor.referenceNames").split(";"))
-        pool_owners = {_id(src["extractor_id"]): v for v in variables.values()
-                       if (src := _obj(v["source"])).get("extractor_id") in pools}
-        _require(pool_owners.keys() == pools.keys())
-        family_roots = {m[1] for n in writes
-                        if (m := re.fullmatch(r"(.+)_(?:matchNr|ALL|[1-9][0-9]*)", n))}
-        for ext, owner in pool_owners.items():
-            if pools[ext] == "all_concat":
-                base = _ref_name(owner, "all_concat")
-                _require(base not in family_roots)
-                expected["initialize", _id(owner["id"])] = (_text(declarations[ext]["exchange_id"]),
-                                                            owner)
-                expected["reset", _id(owner["id"])] = (None, owner)
-        checks = [r for r in _objects(report.get("extraction_checks"))
-                  if r.get("extractor_id") in pools]
-        _require(len(checks) == len(pools)
-                 and {r.get("extractor_id") for r in checks} == pools.keys()
-                 and all(r.get("selection_policy") == pools[_id(r["extractor_id"])]
-                         and r.get("status") == "matched"
-                         and r.get("value_selected") is False and r.get("value") is None
-                         and type(n := r.get("match_count")) is int and n > 0 for r in checks))
-    for row in _objects(report.get("source_map")):
-        if row.get("target") != "jmeter" or row.get("disposition") == "removed":
+    expected = {(kind, _id(r["id"])): r for kind in ("variable", "binding")
+                for r in _objects(parameters.get(kind + "s", []))}
+    for row in _objects(report["source_map"]):
+        if row["target"] != "jmeter" or row.get("disposition") == "removed":
             continue
-        kind = _text(row.get("kind"))
-        if kind in ("initialize", "reset"):
-            var = variables.get(_text(row.get("entity_id")), {})
-            ext_id = _text(_obj(var.get("source", {})).get("extractor_id", ""))
-            if pools.get(ext_id) != "all_concat":
-                continue
-        elif kind not in ("binding", "extractor", "variable"):
+        if row["kind"] not in ("variable", "binding"):
             continue
-        key = (kind, _id(row.get("entity_id")))
-        _require(key in expected)
-        eid, item = expected.pop(key)
-        if kind == "reset":
-            _require(row.get("status") == "not_emitted"
-                     and row.get("disposition") == "no_explicit_reset"
-                     and row.get("artifact") is None and row.get("locator") is None)
+        item = expected.pop((_text(row["kind"]), _id(row["entity_id"])))
+        if row["kind"] == "variable":
+            _require(row["status"] == "not_emitted" and row["disposition"] in (
+                "constant_folded", "unused"))
             continue
-        if row.get("status") == "not_emitted":
-            _require(not runtime and kind == "variable"
-                     and row.get("disposition") in ("constant_folded", "unused"))
-            continue
-        _require(row.get("disposition") == ("runtime_emitted" if runtime
-                                            else "constant_materialized"))
-        loc = _obj(row.get("locator"))
-        _require(row.get("status") == "generated")
-        if eid is None:
-            _require(kind == "variable")
-            continue
-        path = tuple(_texts(loc.get("component_path")))
-        sampler = by_id[eid]
-        _require(loc.get("request_exchange_id") == eid)
-        if kind == "binding":
-            _require(path == sampler.path and loc.get("element_type") == _SAMPLER)
-            var = variables[_id(item["variable_id"])]
-            if pools.get(_text(_obj(var["source"]).get("extractor_id", ""))) == "all_concat":
-                _require(_pool_locator(loc, "all_concat", var))
-            if not runtime:
-                _require(canonical_bytes(row.get("binding_location"))
-                         == canonical_bytes(item.get("location")))
-        else:
-            component_key = (_text(loc.get("element_type")), path[-1])
-            _require(path[:-1] == sampler.path and component_key in components[eid])
-            if concat_plan and kind == "extractor" and component_key[0] == "JSONPostProcessor":
-                actual = components[eid][component_key]
-                declared = owners.get(key[1], [])
-                _require(actual in unmapped and len(declared) == 1
-                         and loc.get("extraction_policy") == DIRECT_POLICY
-                         and item.get("area") == "response_body")
-                _check_direct(actual, declared[0], item, _id(declared[0]["id"]) in bound)
-                unmapped.remove(actual)
-            if kind == "extractor" and key[1] in pools:
-                owner = pool_owners[key[1]]
-                _require(_pool_locator(loc, pools[key[1]], owner))
-                _check_direct(components[eid][component_key], owner, item,
-                              _id(owner["id"]) in bound)
-            if (kind in ("initialize", "variable")
-                    and _obj(item["source"]).get("kind") == "extracted"):
-                extractor = declarations[_id(_obj(item["source"]).get("extractor_id"))]
-                if (policy := extractor.get("cardinality")) in ("random_one", "all_concat"):
-                    _require(writes[_ref_name(item, policy)] == 1
-                             and _pool_locator(loc, policy, item))
-                if loc.get("extraction_policy") == DIRECT_POLICY:
-                    _check_direct(components[eid][component_key], item, extractor, key[1] in bound)
-    _require(not expected and not unmapped)
-
-
-def _ref_name(var: _Row, policy: JSONValue) -> str:
-    name = _id(var["name"])
-    return name.removesuffix("_ALL") if policy == "all_concat" else name
-
-
-def _pool_locator(loc: _Row, policy: JSONValue, var: _Row) -> bool:
-    concat = policy == "all_concat"
-    return (loc.get("extraction_policy") == DIRECT_POLICY
-            and loc.get("selection_policy") == policy and type(loc.get("match_number")) is int
-            and loc["match_number"] == (-1 if concat else 0)
-            and (not concat or loc.get("reference_name") == _ref_name(var, policy)
-                 and loc.get("export_name") == var["name"]))
-
-
-def _check_direct(node: ET.Element, var: _Row, ext: _Row, bound: bool) -> None:
-    _require(node.tag == "JSONPostProcessor" and node.get("enabled") == "true")
-    _require(not node.findall("*[@name='Scope.variable']")
-             and not node.findall("*[@name='Sample.scope']"))
-    policy = ext.get("cardinality")
-    name = _ref_name(var, policy)
-    marker = "ERROR_" + name
-    expected_default = '"' + marker + '"' if bound and var["value_type"] != "string" else marker
-    expression = _obj(ext["selector"])["expression"]
-    _require(_prop(node, "JSONPostProcessor.referenceNames") == name
-             and _prop(node, "JSONPostProcessor.jsonPathExprs") == expression
-             and _prop(node, "JSONPostProcessor.match_numbers") ==
-             ("-1" if policy == "all_concat" else "0" if policy == "random_one" else "1")
-             and _prop(node, "JSONPostProcessor.compute_concat", "boolProp") ==
-             ("true" if policy == "all_concat" else "false")
-             and _prop(node, "JSONPostProcessor.defaultValues") == expected_default)
+        loc = _obj(row["locator"])
+        eid = _text(item["exchange_id"])
+        _require(row["status"] == "generated" and row["disposition"] == "constant_materialized"
+                 and loc["request_exchange_id"] == eid and loc["element_type"] == _SAMPLER
+                 and loc["component_path"] == list(by_id[eid].path)
+                 and canonical_bytes(row["binding_location"]) == canonical_bytes(item["location"]))
+    _require(not expected)
 
 
 def _consumer(fact: _Facts, binding: _Row, source: _Row, *, runtime: bool) -> None:
@@ -415,16 +189,6 @@ def _consumer(fact: _Facts, binding: _Row, source: _Row, *, runtime: bool) -> No
 
 def _summary(items: list[JSONValue]) -> _Row:
     return {"count": len(items), "items": items[:_ITEM_LIMIT]}
-
-
-def _native_headers(children: ET.Element) -> list[tuple[str, str]]:
-    managers = children.findall("HeaderManager")
-    if not managers:
-        return []
-    _require(len(managers) == 1)
-    collection = _one(managers[0], "HeaderManager.headers", "collectionProp")
-    _require(all(n.tag == "elementProp" and n.get("elementType") == "Header" for n in collection))
-    return [(_prop(n, "Header.name"), _prop(n, "Header.value")) for n in collection]
 
 
 def _omitted(name: str, i: int, fact: _Facts, nominated: set[str]) -> bool:
@@ -517,26 +281,6 @@ def _headers(request: _Row, children: ET.Element, fact: _Facts, has_body: bool) 
             "emitted_body_kind": kind if has_body else "none"}
 
 
-def _emitted_body(sampler: ET.Element, method: str, representation: str) -> str:
-    raw = _prop(sampler, "HTTPSampler.postBodyRaw", "boolProp")
-    args = _one(sampler, "HTTPsampler.Arguments", "elementProp")
-    items = _one(args, "Arguments.arguments", "collectionProp")
-    _require(all(n.tag == "elementProp" and n.get("elementType") == "HTTPArgument" for n in items))
-    for item in items:
-        _require(item.get("name") == _prop(item, "Argument.name"))
-        _prop(item, "Argument.value")
-    if representation == "editable":
-        _require(raw == "false" and len(items) > 0 and method in ("GET", "POST"))
-        _require(all(n.get("name") for n in items))
-        _require(method != "GET" or "?" not in _prop(sampler, "HTTPSampler.path"))
-        return "form_arguments" if method == "POST" else "none"
-    if raw == "true":
-        _require(len(items) == 1 and items[0].get("name") == "" and method in jmeter.BODY_METHODS)
-        return "raw"
-    _require(raw == "false" and not len(items))
-    return "none"
-
-
 def _safe_path(path: str) -> str | None:
     # Fail closed on ambiguous delimiters, encoded/nested URLs and oversized paths.
     return path if _DISPLAY_PATH.fullmatch(path) and "//" not in path else None
@@ -613,7 +357,8 @@ def _page(capture: Capture, facts: dict[str, _Facts], maps: list[_Row], samplers
 
 
 def rows(capture: Capture, scenario: _Row, report: _Row, root: ET.Element,
-         source_indices: list[int] | None, offset: int, limit: int) -> list[JSONValue]:
+         source_indices: list[int] | None, offset: int, limit: int, *,
+         native_maps_verified: bool = False) -> list[JSONValue]:
     """Validate all joins; resume at offset + len(result). Caller verifies hashes, XML
     bounds, pinned model and any source indices against both HAR byte streams."""
     validate_range(offset, limit, MAX_PAGE_ENTRIES)
@@ -630,7 +375,8 @@ def rows(capture: Capture, scenario: _Row, report: _Row, root: ET.Element,
         _parameters(facts, parameters,
                     runtime=_obj(report.get("generation")).get("profile") != "static_literals_v1")
         _recorded_checks(facts, report)
-        _check_parameter_maps(parameters, report, samplers, root)
+        if not native_maps_verified:
+            _static_maps(parameters, report, samplers)
         return _page(capture, facts, _request_maps(report), samplers,
                      source_indices, offset, limit)
     except (KeyError, ValueError):

@@ -352,7 +352,7 @@ def test_plan_is_deterministic_declaration_only_and_not_aliased() -> None:
     assert plan["code_semantics"] == "unverified"
     targets = obj(plan["targets"])
     jmeter = obj(targets["jmeter"])
-    assert jmeter["helper_placement"] == "setup_registry"
+    assert jmeter["helper_placement"] == "unsupported"
     assert [item["id"] for item in records(jmeter, "helpers")] == ["z", "a"]
     assert [item["id"] for item in records(jmeter, "blocks")] == ["early", "b"]
     assert records(jmeter, "blocks")[0]["group_id"] == "g"

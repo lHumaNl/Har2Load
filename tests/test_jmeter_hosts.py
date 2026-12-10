@@ -5,22 +5,18 @@ from dataclasses import replace
 
 import pytest
 
-from har2load import jmeter, jmeter_runtime
-from har2load.domain import Har2LoadError, JSONValue
+from har2load import jmeter
+from har2load.domain import Har2LoadError
 from har2load.generation_types import NativeGroup, NativeRequest, RequestPlan
 from har2load.jmeter import ARTIFACT, JMeterGenerator
 from har2load.jmeter_composition import compose_jmx
 from har2load.jmeter_hosts import HostLayoutRejected, canonical_authority, host_variables
-from har2load.runtime_types import RuntimeSlot, RuntimeTemplate
-from har2load.shared_steps import SharedBlock
+from har2load.shared_steps import SharedBlock, StepUse
 from tests.test_jmeter import blocked
-from tests.test_jmeter_composition import FIRST, SECOND
 from tests.test_jmeter_cookies import seed
-from tests.test_jmeter_extensions import authored
-from tests.test_jmeter_runtime import plan as runtime_plan
-from tests.test_jmeter_runtime import prop
-from tests.test_jmeter_shared_steps import block, local_runtime, private_rows
-from tests.test_jmeter_sources import external
+from tests.test_jmeter_json_extractor import _plan as runtime_plan
+
+FIRST, SECOND = "TF_UC1.1", "TF_UC2"
 
 DOMAIN = "stringProp[@name='HTTPSampler.domain']"
 ORIGINAL = "stringProp[@name='Har2Load.original_domain']"
@@ -110,29 +106,19 @@ def test_shared_aliases_count_called_occurrences_not_fragment_nodes() -> None:
     # but has only two physical samplers after factoring. The first request is private.
     urls = ("http://private.invalid/x", "https://shared.invalid/s", "http://shared.invalid:80/s")
     one, two = (generate(plan(*urls), mode) for mode in (True, False))
-    root = ET.fromstring(compose(one, two, True, block(("g1", "g2"), ("g1", "g2"))))
+    shared = SharedBlock("TF_Common", tuple(
+        StepUse(uc, "0" * 64, ("g1", "g2")) for uc in (FIRST, SECOND)))
+    root = ET.fromstring(compose(one, two, True, shared))
     assert args(root) == [("mainHost", "shared.invalid"), ("host2", "private.invalid")]
     assert [s.findtext(DOMAIN) for s in root.iter("HTTPSamplerProxy")] == [
         "${host2}", "${host2}", "", ""]
     assert len(list(root.iter("ConfigTestElement"))) == 1
 
 
-def test_authored_explicitly_blocked_with_no_partial_layout() -> None:
-    candidate = authored()
-    blocked(JMeterGenerator(host_defaults=True).generate(candidate),
-            "JMETER_HOST_DEFAULTS_AUTHORED_UNSUPPORTED")
-    assert generate(candidate, False) == JMeterGenerator().generate(candidate).files[ARTIFACT]
-
-
-@pytest.mark.parametrize("runtime_first", [True, False])
-def test_mixed_composition_full_global_defaults(runtime_first: bool) -> None:
-    inputs = [generate(runtime_plan(), False), generate(plan("http://safe.invalid/"), True)]
-    if not runtime_first:
-        inputs.reverse()
-    root = ET.fromstring(compose(*inputs, True))
-    assert args(root)[0] == ("mainHost", "example.invalid" if runtime_first else "safe.invalid")
-    assert prop(root.find(".//JSR223PreProcessor"), "script") == jmeter_runtime.HOST_DEFAULTS_SCRIPT
-    assert ET.fromstring(compose(*inputs, False)).find(".//ConfigTestElement") is None
+@pytest.mark.parametrize("defaults", [False, True])
+def test_historical_runtime_layout_is_rejected_even_for_a_native_extractor(defaults: bool) -> None:
+    blocked(JMeterGenerator(host_defaults=defaults, environment_aliases=None).generate(
+        runtime_plan()), "JMETER_NATIVE_FIELDS_REQUIRE_ORDINARY_LAYOUT")
 
 
 @pytest.mark.parametrize("url", ["http://bad_host.invalid/", "http://foo%20bar/",
@@ -161,46 +147,8 @@ def test_every_layout_field_round_trips_before_any_transform(xpath: str, value: 
         assert exc.value.code == "COMPOSE_JMX_INVALID"
 
 
-def dynamic(parts: tuple[str | RuntimeSlot, ...]) -> RequestPlan:
-    candidate = runtime_plan(external("x"))
-    runtime = candidate.runtime
-    assert runtime is not None
-    request = replace(runtime.requests[0], url=RuntimeTemplate(parts))
-    return replace(candidate, runtime=replace(runtime, requests=(request,)))
-
-
-def scalar_method(method: str) -> RequestPlan:
-    candidate = dynamic(("https://[2001:0DB8::1]:08443?p=+%2F&p=", RuntimeSlot("b", "v1", "form")))
-    runtime = candidate.runtime
-    assert runtime is not None
-    original = candidate.requests[0]
-    native = replace(original, method=method, body=None if method == "GET" else original.body)
-    template = runtime.requests[0]
-    request = replace(template, body=None if method == "GET" else template.body)
-    return replace(candidate, requests=(native,), runtime=replace(runtime, requests=(request,)))
-
-
-@pytest.mark.parametrize("method", ["GET", "DELETE", "POST"])
-def test_scalar_uses_fixed_authority_and_full_url_for_unmodified_suffix(method: str) -> None:
-    candidate = scalar_method(method)
-    legacy, layout = (generate(candidate, mode) for mode in (False, True))
-    root = ET.fromstring(layout)
-    assert args(root) == [("token", "x"), ("mainHost", "[2001:db8::1]")]
-    sampler = root.find(".//HTTPSamplerProxy")
-    assert sampler.find(ORIGINAL) is None
-    assert prop(sampler, "HTTPSampler.protocol") == "https"
-    assert prop(sampler, "HTTPSampler.port") == "8443"
-    assert prop(sampler, "HTTPSampler.domain") == ""
-    assert prop(sampler, "HTTPSampler.path") == jmeter_runtime.FAILED_URL
-    assert "sampler.getDomain()" in prop(root.find(".//JSR223PreProcessor"), "script")
-    assert prop(root.find(".//JSR223PostProcessor"), "script") == jmeter_runtime.SCRIPT
-    assert compose(legacy, layout, False) == compose(legacy, legacy, False)
-    assert compose(legacy, layout, True) == compose(legacy, legacy, True)
-
-
-@pytest.mark.parametrize("candidate", [plan("http://example.invalid/"), runtime_plan()])
-def test_redundant_marker_is_not_a_recognized_layout(candidate: RequestPlan) -> None:
-    layout = generate(candidate, True)
+def test_redundant_marker_is_not_a_recognized_layout() -> None:
+    layout = generate(plan("http://example.invalid/"), True)
     tree = ET.fromstring(layout)
     sampler = tree.find(".//HTTPSamplerProxy")
     ET.SubElement(sampler, "stringProp", name="Har2Load.original_domain").text = "example.invalid"
@@ -209,61 +157,10 @@ def test_redundant_marker_is_not_a_recognized_layout(candidate: RequestPlan) -> 
     assert exc.value.code == "COMPOSE_JMX_INVALID"
 
 
-def test_shared_scalar_keeps_caller_local_configs_and_new_script_only_before() -> None:
-    one, two = generate(local_runtime("x"), True), generate(local_runtime("y"), False)
-    shared = block(("gx",), ("gy",))
-    layout, literal = (ET.fromstring(compose(one, two, mode, shared)) for mode in (True, False))
-    for label in (FIRST, SECOND):
-        assert private_rows(layout, label) == private_rows(literal, label)
-    for pre in layout.iter("JSR223PreProcessor"):
-        assert prop(pre, "script") == jmeter_runtime.HOST_DEFAULTS_SCRIPT
-        assert prop(pre, "parameters").startswith("${har2load.shared.")
-    for post in layout.iter("JSR223PostProcessor"):
-        assert prop(post, "script") == jmeter_runtime.SCRIPT
-
-
-@pytest.mark.parametrize("parts", [
-    ("https://", RuntimeSlot("b", "v1", "path"), "/"),
-    ("https://safe.invalid", RuntimeSlot("b", "v1", "form")),
-    ("https://${untrusted}/x",), ("ftp://safe.invalid/",), ("https://[::1]:65536/",),
-])
-def test_cannot_enable_static_host_policy_over_unexpandable_scalar(
-    parts: tuple[str | RuntimeSlot, ...],
-) -> None:
-    candidate = dynamic(parts)
-    blocked(JMeterGenerator(host_defaults=True).generate(candidate),
-            "JMETER_HOST_DEFAULTS_AUTHORITY_UNSUPPORTED")
-    old = generate(candidate, False)
-    with pytest.raises(Har2LoadError) as exc:
-        compose(old, old, True)
-    assert exc.value.code == "COMPOSE_HOST_DEFAULTS_AUTHORITY_UNSUPPORTED"
-
-
-@pytest.mark.parametrize("declaration", [external(None, key="mainHost"),
-                                         {**external("x"), "name": "mainHost"}])
-def test_existing_keys_even_absent_and_exported_names_are_not_shadowed(
-    declaration: dict[str, JSONValue],
-) -> None:
-    candidate = runtime_plan(declaration)
-    blocked(JMeterGenerator(host_defaults=True).generate(candidate),
-            "JMETER_HOST_DEFAULTS_NAME_COLLISION")
-    old = generate(candidate, False)
-    with pytest.raises(Har2LoadError) as exc:
-        compose(old, old, True)
-    assert exc.value.code == "COMPOSE_HOST_DEFAULTS_NAME_COLLISION"
-
-
-def test_collision_is_checked_against_actual_global_aliases() -> None:
-    runtime = generate(runtime_plan({**external(None), "name": "host2"}), True)
-    second = generate(plan("http://second.invalid/"), False)
-    with pytest.raises(Har2LoadError) as exc:
-        compose(runtime, second, True)
-    assert exc.value.code == "COMPOSE_HOST_DEFAULTS_NAME_COLLISION"
-
-
 @pytest.mark.parametrize("first,claim", [(True, False), (False, True)])
 def test_manifest_layout_claim_must_match_verified_jmx(first: bool, claim: bool) -> None:
-    inputs = [(FIRST, generate(runtime_plan(), first)), (SECOND, generate(runtime_plan(), False))]
+    candidate = plan("http://static.invalid/")
+    inputs = [(FIRST, generate(candidate, first)), (SECOND, generate(candidate, False))]
     with pytest.raises(Har2LoadError) as exc:
         compose_jmx(inputs, source_layouts=(claim, False))
     assert exc.value.code == "COMPOSE_JMX_INVALID"
@@ -301,11 +198,14 @@ def test_layout_output_limit_is_not_bypassed(monkeypatch: pytest.MonkeyPatch) ->
 
 
 @pytest.mark.parametrize("xpath", [".//JSR223PreProcessor", ".//JSR223PostProcessor"])
-def test_wrong_script_role_is_never_normalized(xpath: str) -> None:
-    data = generate(runtime_plan(), True)
+def test_unexpected_script_on_static_sampler_is_never_normalized(xpath: str) -> None:
+    data = generate(plan("http://static.invalid/"), True)
     root = ET.fromstring(data)
-    root.find(xpath + "/stringProp[@name='script']").text = (
-        jmeter_runtime.SCRIPT if "PreProcessor" in xpath else jmeter_runtime.HOST_DEFAULTS_SCRIPT)
+    owner = root.find(".//HTTPSamplerProxy/..")
+    branch = owner[list(owner).index(owner.find("HTTPSamplerProxy")) + 1]
+    script = ET.SubElement(branch, xpath.removeprefix(".//"), testname="unexpected", enabled="true")
+    ET.SubElement(script, "stringProp", name="script").text = "// synthetic"
+    ET.SubElement(branch, "hashTree")
     with pytest.raises(Har2LoadError) as exc:
         compose(data, ET.tostring(root), False)
     assert exc.value.code == "COMPOSE_JMX_INVALID"

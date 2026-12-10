@@ -1,4 +1,4 @@
-"""Verify an existing trusted local generation bundle; never regenerate or execute it."""
+"""Verify an existing local generation bundle without publishing or executing artifacts."""
 
 import hashlib
 import xml.etree.ElementTree as ET
@@ -6,10 +6,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from xml.parsers.expat import ExpatError
 
-from har2load import __version__ as producer_version
 from har2load import composition, jmeter_composition
 from har2load.application import Application
 from har2load.domain import Har2LoadError, JSONValue
+from har2load.exchange_review_native import NATIVE_PRODUCERS, verify_native
 from har2load.generation_types import MAX_GENERATED_BYTES
 from har2load.jmeter import ARTIFACT
 from har2load.presentation import envelope, validate_range
@@ -18,7 +18,8 @@ from har2load.serialization import canonical_bytes, metadata_object
 type _Row = dict[str, JSONValue]
 _REQUIRED = {"report.json", "report.md", ARTIFACT}
 _PROFILES = {
-    **composition._PROFILES,
+    "static_literals_v1": ("generated_static_artifacts", "1", "1.3"),
+    "scalar_runtime_v1": ("generated_runtime_artifacts", "5", "1.7"),
     "authored_scalar_runtime_v1": ("generated_runtime_artifacts", "4", "1.7"),
 }
 
@@ -90,7 +91,9 @@ def _load(directory: Path) -> _Bundle:
                             "Review requires an ordinary native-editable JMeter bundle.", 3)
     if (report.get("producer_version") not in (
             "0.20.0a4", "0.20.0a5", "0.20.0a6", "0.21.0a1", "0.21.0a2", "0.21.0a3",
-            producer_version)
+            "0.21.0a4", *NATIVE_PRODUCERS)
+            or (profile != "static_literals_v1"
+                and report["producer_version"] not in NATIVE_PRODUCERS)
             or report["producer_version"] != gen.get("producer_version")):
         raise _bad()
     if (target.get("status") != "generated" or target.get("files") != [ARTIFACT]
@@ -147,10 +150,24 @@ def review_exchanges(app: Application, workspace: Path, directory: Path, *,
     if canonical_bytes(bundle.report.get("extraction_checks")) != canonical_bytes(checks):
         raise _bad()
     try:
-        page = rows(capture, snapshot.scenario, bundle.report, bundle.root, indices, offset, limit)
-        from har2load.exchange_review_fields import verify_fields
+        native = bundle.report.get("producer_version") in NATIVE_PRODUCERS
+        geometry = snapshot.scenario.get("jmeter_layout")
+        if bundle.report.get("jmeter_layout") != geometry:
+            raise _bad()
+        if (isinstance(geometry, dict) and "fragments" in geometry
+                and bundle.report.get("producer_version") not in ("0.22.0a2", "0.23.0a1",
+                                                                  "0.23.0a2")):
+            raise _bad()
+        if native:
+            baseline = app._load(workspace, bundle.revision - 1)[0] if bundle.revision > 1 else None
+            base = app._report_artifact(snapshot, capture, grouping, baseline)
+            verify_native(snapshot, capture, grouping, base.document, bundle.report, bundle.root)
+        page = rows(capture, snapshot.scenario, bundle.report, bundle.root, indices, offset, limit,
+                    native_maps_verified=native)
+        if not native:
+            from har2load.exchange_review_fields import verify_fields
 
-        verify_fields(capture, grouping, snapshot.scenario, bundle.report, bundle.root)
+            verify_fields(capture, grouping, snapshot.scenario, bundle.report, bundle.root)
     except (KeyError, TypeError, IndexError, ValueError, AttributeError):
         raise _bad() from None
     # rows() reserves 4 KiB for the response envelope, including its continuation.

@@ -20,6 +20,9 @@ LoadRunner artifacts. The application has no LLM client and contacts no captured
   params-only forms.
 - Diagnostics for invalid fields and conflicting URL/query, form/text, and MIME
   representations. Diagnostics never silently repair captured data.
+- [Bulk binding proposals](#one-recorded-id-many-consumers): preview later
+  request-field matches for an extracted ID, then publish explicit bindings.
+  No find-and-replace on JMX, headers, UDV or response bodies.
 - Initial grouping by consecutive `entry.comment` annotations, otherwise a
   configurable idle gap (default **5 seconds**, inclusive). Overlap and missing
   timing are diagnosed; no think-time timers are inferred.
@@ -38,17 +41,18 @@ LoadRunner artifacts. The application has no LLM client and contacts no captured
   dependency/order contracts, source digests and per-target missing-implementation checks.
 - First static/literal generation profile: selected request materialization, structural
   JMX and intermediate LoadRunner C source, per-target capability errors and digest-linked reports.
-- Scalar runtime artifact profile: literal/extracted variables, body JSON/boundary extraction,
-  lifecycle actions and exact request templates, with explicit failure markers and source maps.
-- Explicit `scalar_body_v1` Groovy/C wrappers, JMeter setup helper registry, typed helper
-  calls and per-output publication; correlation markers never override native result status.
-- Native initial strings in JMeter Test Plan UDV and bounded VuGen `.prm/.dat`
-  integration assets; five lifecycle-driven scalar generators, without a JSON input loader.
+- JMeter correlation through supported native extractors and visible `${name}`
+  bindings. Unsupported declarations block that target. A justified sampler-local
+  operation can use explicitly authored `jmeter_local_groovy_v1` source.
+- LoadRunner scalar extraction, lifecycle actions, `scalar_body_v1` C blocks
+  and typed helpers. The C scaffold supports five lifecycle-driven generators
+  and bounded `.prm/.dat` input assets; it is not a JMeter runtime contract.
 - Native cookie sessions: empty initial jars by default, with explicit selected HAR
   cookie seeds through `generate --initial-cookie`; no fixed captured Cookie headers.
-- Native response-header sources for existing variables, bindings and lifecycle.
+- Recorded response-header checks, native JMeter extraction for eligible header
+  occurrences, and LoadRunner response-header capture.
 - Offline [JMeter composition](#compose-independent-jmeter-use-cases) of supported
-  generated use cases (UCs), each with its own single-user debug entry point.
+  static use cases (UCs), each with its own single-user debug entry point.
   Optionally reuse explicitly selected common steps without sharing user state.
 - [Transfer one donor Test Fragment](#transfer-one-donor-test-fragment) into the
   prerequisites of a declared JMeter UC, in the receiving user's cookie session.
@@ -56,13 +60,13 @@ LoadRunner artifacts. The application has no LLM client and contacts no captured
   preparation, read-only review instructions and cautious JMeter UC transfer guidance.
 
 **Not implemented yet:** overrides of imported HAR group boundaries, automatic filters, expressions,
-collection variables, regex/native selectors, native component properties/allowlists,
+collection variables, arbitrary regex selectors, arbitrary native component properties,
 response-cookie runtime
 extraction, complete verified VuGen projects,
 runnable bundle export/handoff/redaction,
 per-workspace native validation, and replay. Both JMeter and LoadRunner
 remain required for the first complete release. Alpha workspaces are not a stable
-interchange format. Version `0.21.0a4` writes workspace schema `2.1` with scenario
+interchange format. Version `0.23.0a2` writes workspace schema `2.1` with scenario
 schema `1.5` by default; declaring a [JMeter business layout](#declared-jmeter-business-layout)
 requires an explicit upgrade to scenario `1.6`. Existing `0.2.0a1` workspaces/scenario `1.1` remain readable and support
 their previous edits; parameters require an explicit `upgrade_parameters` change.
@@ -70,11 +74,11 @@ The previous `0.1.0a1`/workspace `1.0` format is **read-only**. Unknown versions
 rejected; no workspace is silently migrated.
 Existing `0.3.0a1`/`0.4.0a1` scenarios 1.2 remain readable/editable with their previous
 operations. Target extensions and `agent_code` require an explicit `upgrade_extensions`
-change to scenario 1.3. Explicit wrapper ABI opt-in additionally requires
+change to scenario 1.3. Explicit runtime ABI opt-in additionally requires
 `upgrade_extension_runtime` to scenario 1.4. Reads never perform these upgrades;
-upgrading never opts existing opaque source into wrappers automatically.
+upgrading never assigns an ABI to existing opaque source automatically.
 Existing `0.5.0a1`/`0.6.0a1`/`0.7.0a1` workspaces remain readable/editable for their
-previous operations without an upgrade; wrapper opt-in requires the explicit 1.4 transition.
+previous operations without an upgrade; runtime ABI opt-in requires the explicit 1.4 transition.
 Existing `0.8.0a1` workspaces remain readable/editable. Adding `source.initial_value`
 requires audited `upgrade_native_inputs` from scenario 1.4 to 1.5. The upgrade
 preserves existing declarations and never invents initial values; historical revisions
@@ -138,7 +142,7 @@ or a later common JMX. Filenames and matching URLs are not identity proof. The
 agent confirms primary recordings and labels such as `TF_UC1` or `TF_UC1.1` rather
 than inventing their meaning. Existing workspaces can also be resumed without import.
 
-For a common JMX with independent debug users, [compose the generated UCs](#compose-independent-jmeter-use-cases).
+For a common JMX with independent debug users, [compose eligible static UCs](#compose-independent-jmeter-use-cases).
 At intake, the agent asks once whether to look for reusable steps or keep the UCs separate,
 unless you already answered. Requesting one JMX is not permission to look for shared steps.
 “No” or no reply means no search and no sharing. If you opt in, the agent shows every
@@ -159,7 +163,10 @@ and load/replay need separate explicit authorization. Redaction remains off.
 
 ### Select a load copy and trace the generated samplers
 
-`select har` is a pre-import operation, not a heuristic filter. Pin the source
+`select har` is a pre-import operation, not a heuristic filter. For a commented
+SAZ select from the verified `annotated.har`, so the approved step labels survive
+both selection and any later HTTP/1.x conversion. See the [all-session acceptance
+check](skills/har2load/references/cli.md#accept-a-commented-saz). Pin the source
 SHA-256 and explicitly decide every source entry. For a three-entry example:
 
 ```json
@@ -169,11 +176,11 @@ SHA-256 and explicitly decide every source entry. For a three-entry example:
 ```
 
 ```sh
-har2load select har raw.har --plan plan.json --check
-har2load select har raw.har --plan plan.json --output selection
+har2load select har annotated.har --plan plan.json --check
+har2load select har annotated.har --plan plan.json --output selection
 har2load import selection/selected.har --workspace ws
 har2load generate --workspace ws --target jmeter --output generated
-har2load review exchanges --workspace ws --bundle generated --source raw.har --selection selection
+har2load review exchanges --workspace ws --bundle generated --source annotated.har --selection selection
 ```
 
 Ranges are inclusive and zero-based; only `keep` and `exclude` are supported.
@@ -289,9 +296,14 @@ Python wheel. Offline preparation never starts a browser or authorizes a live ru
 
 ### Optional Fiddler Classic review copy
 
+The export command can be used independently. For a JMX delivery with the
+authoring skill, however, the SAZ is required: export the exact final HAR
+imported into that JMX workspace (after any selection/conversion). A separate
+full-capture preview is optional and cannot stand in for a different input.
+
 ```sh
-har2load export saz capture.annotated.har --check
-har2load export saz capture.annotated.har --output review.saz
+har2load export saz FINAL.har --check
+har2load export saz FINAL.har --output review.saz
 ```
 
 Open `review.saz` directly in Fiddler Classic. No browser, workspace, proxy, replay,
@@ -491,7 +503,7 @@ Supported operations (unknown keys/operations are rejected):
 | `clear_resolution` | `exchange_id`, `location` | Remove a choice as a new, audited change |
 | `upgrade_parameters` | none | Explicitly upgrade scenario 1.1 to 1.2 within a revision |
 | `upgrade_extensions` | none | Explicitly upgrade scenario 1.2 to 1.3 within a revision |
-| `upgrade_extension_runtime` | none | Explicitly upgrade scenario 1.3 to 1.4 without opting existing source into wrappers |
+| `upgrade_extension_runtime` | none | Explicitly upgrade scenario 1.3 to 1.4 without assigning an ABI to existing source |
 | `upgrade_native_inputs` | none | Explicitly upgrade scenario 1.4 to 1.5 without inventing initial strings |
 | `upsert_variable` / `upsert_extractor` / `upsert_binding` | `variable` / `extractor` / `binding` | Add or replace a complete typed declaration |
 | `remove_variable` / `remove_extractor` / `remove_binding` | `id` | Remove a declaration without cascading deletion |
@@ -519,7 +531,70 @@ counts both. Future serializers must honor these choices and separately check
 capabilities. `author`, rationale and evidence are declarations, not authenticated
 identity or proof that the decision is correct.
 
-Rules and limits:
+### One recorded ID, many consumers
+
+After defining an extractor and its variable, use the **variable ID**, not a
+captured secret or `${reference}`. The tool obtains the recorded string or
+integer from that variable's extraction check. One rule can cover a hundred
+later requests. For agent handoff, keep intent, evidence and output in **three
+separate files**. For example, save this as `bindings-plan.json`:
+
+```json
+{
+  "schema_version": "1.0",
+  "workspace": "WS",
+  "base_revision": 2,
+  "rules": [
+    {"variable_id": "var_order", "purpose": "Reuse the new order ID", "exclude": []}
+  ]
+}
+```
+
+```text
+har2load bulk check bindings-plan.json
+har2load bulk check bindings-plan.json --report bindings-review.json
+har2load bulk prepare bindings-plan.json --review bindings-review.json --output new-bindings.json
+har2load changes validate new-bindings.json --workspace WS
+har2load changes apply new-bindings.json --workspace WS
+har2load generate --workspace WS --revision 3 --target jmeter --check
+```
+
+`bulk check` writes nothing unless given `--report FILE`. Stdout stays a JSON
+summary; the optional report is an ordinary indented UTF-8 JSON file with
+`summary`, `inputs` and **all** `rules[].sites`, not just the first page.
+`summary.can_prepare` is the readiness signal; a completed check can report
+conflicts. Relative workspace and artifact paths in these two commands resolve
+from the plan's directory. Existing files are never replaced. Paths and operator
+notes may be sensitive; keep the artifacts local.
+
+When `orderId` and `page` both contain `1`, copy the unrelated `site_id` into
+that rule's `exclude` array as `{"site_id":"site_…","reason":"Pagination"}`.
+Check again with a **new report filename**. `prepare` reads current HEAD,
+recomputes the result, and requires byte-for-byte equality with the saved
+report. Edited report formatting or plan notes also invalidate the old review.
+This detects drift, not engineer identity. Only `changes apply` edits the
+workspace. The older `bulk bindings --variable … --check` remains available
+for ad hoc paged inspection.
+Check timing separately: a request later in HAR order may start before its
+producer finishes, or timestamps may be missing. Neither a lexical match nor
+ordered timestamps establish that the consumer needs this ID.
+
+JSON scalars and native GET query/POST URL-encoded parameter values match as
+whole values. In supported `text/*` bodies the command can bind repeated
+literal substrings separately. URL path segments, request headers and partial
+structured values are not automatically replaced. An empty literal never inserts
+text. For `aa` in `aaa`, overlapping candidate ranges conflict; exclude one
+before accepting. Review unsupported matches
+and unscanned coverage before setting the plan's optional `"allow_partial": true`
+(`--allow-partial` with the flag-based interface). Competing bindings must
+be resolved, even when partial coverage is accepted. A resource cutoff that
+could hide more competing locations blocks publication; `--allow-partial` is
+not an override for conflicts or a truncated match set. Preview lists rule/site
+counts separately from distinct selected requests. `--output` writes a new
+model changeset, not a modified capture or JMX. The ordinary generation check
+is still required; an accepted location is not proof of native runtime behavior.
+
+### Changeset rules and limits
 
 - `change_id`: 1–64 ASCII letters/digits/`_`/`.`/`-`, starting with a letter/digit.
   Repeating **the same document and ID** returns its original `applied_revision`
@@ -530,12 +605,19 @@ Rules and limits:
   including the under-lock recheck. That revision is not a promise that no later
   writer has committed; inspect it before preparing a new changeset.
 - `author`: nonblank, up to 128 characters; `rationale`: nonblank, up to 4096.
-  Require 1–32 existing evidence references and 1–100 operations. Pointers are
+  Require 1–32 existing evidence references and 1–100 operations (up to 1024
+  when every operation is `upsert_binding`). `base_capture_sha256` and
+  `base_model_sha256` are optional together for hand-authored changes, and
+  included in bulk binding proposals to prevent applying to other inputs. Pointers are
   limited to 256 characters; new display names to 256. Changeset input: 1 MiB.
 - Undo is another changeset with a **new ID and current base revision**; no
   history rewriting or generic rollback command exists. Restore an earlier name
   with `rename_group`, its captured default with `reset_group_name`, or clear/replace
-  a representation selection.
+  a representation selection. To undo a bulk proposal, use the binding IDs from
+  the applied changeset and first check for intervening edits. Remove only
+  bindings still owned by that change, with at most 100 `remove_binding`
+  operations per changeset. Re-read HEAD and validate before each batch;
+  recovery across batches is not atomic.
 - History metadata is paginated; full author/rationale/evidence/operations are
   available through bounded `inspect --section history`. They are private data.
 - Group membership/order, source IDs, timing settings and execution/target states
@@ -719,16 +801,34 @@ order across prerequisites and major steps; nested lists, when used, must
 partition the parent's list. Use stable IDs and short English identifier names.
 An empty UI-only step adds no HTTP call and does not measure browser rendering.
 
-In scalar-runtime plans with a declaration, a zero-delay Flow Control Action
-runs iteration initialization via a JSR223 PreProcessor **before prerequisites**,
-without an initializer sample. JSR223 processor labels list exported scalar
-outputs in the order they were declared in the pinned change history, not in
-alphabetical ID order. Updating a declaration keeps its position; removing and
-redeclaring it puts it last. Authored block outputs follow their explicit list
-order. A processor without outputs describes its action. Naming does not
-substitute a native JSON Extractor or
-change error handling. The normal Debug Sampler remains a sample. Without a
-declaration, previous plans retain their ordinary layout and initializer.
+The layout controls where the requests appear, not how variables are
+initialized. No extra sample or processor schedules scalar lifecycle events.
+
+**Named fragments from a single HAR.** To place recorded login under `TF_Auth`
+and business steps under `TF_UC1.3`, add this field to the layout above:
+
+```json
+"fragments": [
+  {"name":"TF_Auth","prerequisites":["EX1"]},
+  {"name":"TF_UC1.3","steps":["fill","save"]}
+]
+```
+
+In the debug thread `MC_Auth` runs first, outside the business transaction;
+the business TC then runs `MC_UC1.3`. Both have the same cookie jar. Multiple
+business modules run serially inside that TC. No donor JMX or XML edits are
+needed. Fragment membership must partition the existing exchanges/steps once
+in order; if omitted, the previous geometry is unchanged.
+
+For new recordings, opt in with `--tf TF_Auth` on recorder `start` and specify
+`--tf` on each subsequent `step`. `har2load-record steps --id REC` shows committed
+step numbers, labels, and TFs separately from a pending marker. `finish` preserves
+ordinary annotations and additionally seals `tf-map.json`. `har2load layout
+fragments` can turn that map into a **proposal**, not a live edit. See the
+[recording recipe](skills/har2load-record/references/capture.md) and
+[proposal and recovery commands](skills/har2load/references/cli.md#propose-named-fragments).
+Older recordings need no new visit: declare `fragments` from reviewed workspace
+exchange IDs and major step IDs instead of inferring them from comments.
 
 ### Transfer one donor Test Fragment
 
@@ -767,8 +867,7 @@ Literal path segments may still be sensitive; labels and JTLs are not redacted.
 Multiple requests can intentionally share a metric label. In source maps use
 `locator.request_exchange_id` (the HTTP sampler's `Har2Load.exchange_id` property
 in ordinary plans, its comment in historical layouts) to
-disambiguate their `component_path`; for additional reset locations, pair paths
-with `additional_request_exchange_ids` in order. Existing bundles are not rewritten.
+disambiguate their `component_path`. Existing bundles are not rewritten.
 
 **Query labels and editable parameters (independent options).** With
 `generate --sampler-label-query`, URL query names/values are decoded once for
@@ -789,50 +888,44 @@ as readable rows (with **URL Encode?** checked) when JMeter's spelling is the
 same as the original. `editable` also allows normalization, e.g. `%20` to `+`.
 Use `raw` for signed requests or byte-sensitive integrations. The POST query
 stays in the URL. The bounded renderer preserves pair order, duplicates and
-empty values; unsupported syntax, unsafe literals, other bodies or encodings
-stay raw. Each request's private source-map row gives `argument_representation`,
+empty values. Static fields that do not qualify for the table stay raw if
+representable. Each request's private source-map row gives `argument_representation`,
 including raw fallback reasons. If a table would exhaust the JMX document's
-node budget, that request stays raw (`raw_node_limit`); no field is dropped.
+node budget, a representable static request stays raw (`raw_node_limit`); no field is dropped.
 In ordinary generation this also works in scenarios with runtime variables.
 For example, a GET `/items?page=1` with a binding on `page` has Path `/items`
 and a Parameters row `page` = `${pageNumber}`. A POST keeps its URL query in
 Path; its form fields appear in Parameters or its text/JSON in Body Data.
 Editable dynamic rows use JMeter's native form encoding (`*` literal, `~` as `%7E`);
-use `raw` when the declared runtime percent-encoding is required. A JSON binding
+`raw` does not provide a missing encoder for a runtime value. Dynamic path
+segments or raw query slots that require encoding block instead. A JSON binding
 replaces **only the selected value token**: neighboring Cyrillic, existing `\u` escapes,
 whitespace, key order and number spelling stay as recorded in the selected body.
 If a literal and a reference in the same sampler property cannot be combined
 without JMeter interpreting the literal as an expression or escape, generation
 refuses that field rather than rewriting the other JSON tokens.
-A JSON-only variable appears as `"${buildingId}"` for a string or `${buildingId}`
-for an integer. A strict producer escapes string contents when needed; numeric failure
-exports a quoted error marker rather than invalid JSON. When a variable also feeds
-another field, or authored code may read it raw, the JSON slot instead uses a separate
-`H2L_field_json_…` reference representing a complete JSON token (no extra quotes).
-Escaped path segments and safe header values can also have derived exports. Do not use the
-`H2L_field_` prefix for your own variable or input names. Literal-only models
-still fold immutable values; `${…}` refers to **runtime** bindings. If the
-worst-case substitutions cannot fit the 1 MiB runtime field budget, generation
-blocks rather than silently truncating the request or installing an assembler.
+A direct JSON binding appears as `"${buildingId}"` for a string or `${buildingId}`
+for an integer. Both reference the producer's actual export. If the value would
+need a separate encoder, formatter or hidden field, JMeter generation blocks;
+literal-only models still fold immutable values at preparation time.
 
 The ordinary root is `Test Plan`. Generated IDs are kept out of GUI comments,
 including fragment, transaction, simple and module controllers. A plan-scoped **HTTP Cache
 Manager** clears the cache each iteration (`useExpires` off); the cache can
 still affect repeated requests **within** an iteration. No `Prepare request`
-script overwrites the editable fields. Lifecycle, extraction and explicitly
-authored scripts may still appear on the requests where they are needed.
+script overwrites the editable fields. Native extraction and explicitly justified
+local authored operations stay under their own HTTP samplers.
 Existing output files are not changed; regenerate to a new directory.
 
-**JSON Extractor for editable plans.** Ordinary JMeter generation defaults to
-one JSON Extractor directly under the producing sampler for each eligible scalar:
-**Main sample only**, the actual variable name and JSONPath, match `1` unless a
-random draw is explicitly declared, and a literal
+**JSON Extractor for editable plans.** Ordinary JMeter generation emits one
+JSON Extractor directly under the producing sampler for each eligible JSON scalar:
+**Main sample only**, the actual variable name and JSONPath, match `1` for
+`exactly_one` (`0` for `random_one`, `-1` for `all_concat`), and a literal
 default (e.g. `ERROR_itemId` for a string). The consumer uses `"${itemId}"` for a
 JSON string, `${itemId}` for a number. For an unquoted numeric destination only,
 the default includes JSON quotes so a miss still produces valid JSON. No duplicate
 response buffer, formatter, test-plan seed, producer reset or iteration reset for
-these exports. An absent/skipped producer does not write a default. Other explicit
-initializers/transformations are not removed. See `native_json_extractor_count` and
+these exports. An absent/skipped producer does not write a default. See the generated JMX and
 the pinned source maps, not sampler labels.
 
 Choose by the business rule, not by an incidental array index. Example authored
@@ -840,8 +933,7 @@ response-body selector: `{"dialect":"json_path_filter_v1","expression":"$.store.
 Only bounded field/string equality is supported (including nested filters); no
 scripts, interpolation or regex. Confirm the rule and exactly one matching scalar
 on the capture; if several match, do not silently take the first as a business rule.
-This filter dialect is not implemented for LoadRunner or strict JMeter; those
-targets report a blocker instead of interpreting it differently.
+LoadRunner reports a blocker for this filter dialect rather than interpreting it differently.
 
 **One random eligible scalar.** When the scenario permits *any one* item, author
 the following fields on the producer's response-body extractor, keeping the usual
@@ -869,8 +961,8 @@ has no match, the extractor uses its usual default. One match is fine; duplicate
 values are not deduplicated and a later draw may repeat. This is not a generated
 random ID, an array binding, a distinct sample of N items, or separate draws
 for fields of the same row. Only use it when the scenario permits this choice.
-The existing exactly-one direct mode stays at `1`. Strict JMeter, historical
-layouts and LoadRunner do not silently substitute the first match.
+The exactly-one direct mode stays at `1`. Historical layouts do not support
+runtime correlations; LoadRunner does not substitute the first match.
 
 **Optional concatenation of all IDs (JMeter only).** Use this only when a consumer
 needs the full comma-separated text. In a separate response-body extractor set:
@@ -905,11 +997,19 @@ where this behavior is unacceptable.
 
 Direct native JSONPath returns **text**, not a checked JSON serialization.
 Native match `1` does not enforce uniqueness at runtime; it does not reject a
-matching response solely because its HTTP status failed. Use `--jmeter-json-extractor strict`
-on both check and output when the scenario needs strict type/precision, arbitrary
-string escaping, or guarded failure handling. Recorded plain IDs are not a guarantee
-that future arbitrary text is safe inside JSON quotes. Unsupported direct lowering
-stays strict where implemented. Explicit historical layouts retain their old default.
+matching response solely because its HTTP status failed. Recorded plain IDs do
+not guarantee that future arbitrary text is safe inside JSON quotes. If the
+scenario requires stronger precision, escaping or failure semantics, report the
+unsupported requirement. There is no automatic script alternative.
+
+**Text extractors.** For a string with `cardinality: occurrence` and
+`allow_empty: true`, eligible `response_body/boundary_v1` declarations use a
+Boundary Extractor for occurrence **1**; eligible `response_headers/name_v1`
+declarations use a Regular Expression Extractor on response headers for the
+specified one-based occurrence. The header pattern is generated from a bounded
+literal name, not supplied by the user. Both use the main sample, can return
+an empty match and do not enforce live uniqueness. Do not change `allow_empty`
+or a required occurrence just to make a declaration eligible.
 
 **Redirects:** `har2load inspect --workspace WS --section redirects` looks for
 later requests matching an HTTP 301/302/303/307/308 target (`Location` and/or
@@ -980,12 +1080,9 @@ host inventory and counts of absolute links in `Origin`, `Referer` and URL-value
 query parameters. It is a preview, not the effective generated plan or proof that
 no other references exist. Never infer that seeds or credentials are portable.
 
-The layout works for static requests and for scalar requests whose URL authority
-is fixed before any dynamic path/query slot. In the latter case the generated
-before-request processor uses the sampler's effective domain with the original
-scheme, port and rendered suffix. Only the hostname is configurable by this
-layout. A dynamic/unsupported authority, collision with a declared input/export,
-or authored extension cannot be forced into it. Edit environment variables in
+Explicit historical host layouts are **static only**. They cannot be used to
+generate a runtime plan. Only the hostname is configurable by this layout.
+Edit environment variables in
 your **working copy** of the final JMX, not in a source bundle intended for
 verified composition. Use a valid hostname (bracket IPv6), not a URL or `host:port`.
 
@@ -995,7 +1092,7 @@ does not perform native loading; separate synthetic-fixture evidence is describe
 below. It contains DebugTG (one thread/iteration, continue on
 error), Module Controllers referencing final root Test Fragment names, Transaction
 Controllers, HTTP samplers, a native Cookie Manager, Debug Sampler and View Results
-Tree. There are no Backend Listeners, Cache Manager, timers, disabled samplers,
+Tree. There are no Backend Listeners, inferred timers, disabled samplers,
 automatic redirects or embedded-resource downloads. Debug output can expose secrets.
 
 Raw bodies are supported for POST/PUT/PATCH/DELETE. GET/HEAD/OPTIONS bodies are
@@ -1050,7 +1147,7 @@ uniqueness across the whole recording.
 
 ### Compose independent JMeter use cases
 
-Use the `0.21.0a4` CLI with 2–16 **trusted local output directories** from `generate --output`,
+Use the `0.23.0a2` CLI with 2–16 **trusted local static output directories** from `generate --output`,
 each containing a generated JMeter plan, its report and completion manifest. For a common
 plan, generate these source bundles specifically with `--host-layout defaults` or `literal`;
 the composer does not combine independently editable Target/Base panels. For example,
@@ -1064,19 +1161,13 @@ har2load compose jmeter --uc TF_UC1 workspaces/catalog --uc TF_UC1.1 workspaces/
 Each `--uc LABEL GEN_DIR` adds one UC in the supplied order. Labels must match
 `TF_[A-Za-z0-9][A-Za-z0-9_.-]{0,59}` and be unique ignoring case. Each UC gets a
 callable fragment with that exact label and a separate single-user debug Thread Group,
-cookie jar and initial variable storage. Plan order is not an execution schedule;
+cookie jar. Runtime inputs are not composed. Plan order is not an execution schedule;
 `TF_UC1.1` does not call `TF_UC1` or share its session.
 
 For example, `DebugTG_TF_UC1` calls `TF_UC1` through its own Module Controller.
-For scalar UCs, supplied external inputs are in **Initial inputs** (User Parameters
-under that group's **Runtime iteration**), not in the combined Test Plan UDV.
-The composer qualifies input keys internally; identical exported names such as
-`token` remain unchanged. To change initial values reproducibly, update the source
-UC, regenerate it, and compose into a new directory. Do not move the module calls
-into one shared thread and expect the same isolation.
-
-Accepted producers are `0.11.0a1` through `0.21.0a1` (alpha-1 releases), `0.20.0a2`, `0.20.0a3`, `0.20.0a4`, `0.20.0a5`, `0.20.0a6`, `0.21.0a2`, `0.21.0a3` and `0.21.0a4`; supported profiles are
-`static_literals_v1` version 1 and `scalar_runtime_v1` version 5 without extensions.
+Composition accepts only eligible `static_literals_v1` version 1 bundles.
+Deliver runtime UCs separately; do not strip extraction or authored operations
+to force eligibility. Existing artifacts are not converted or rewritten.
 The CLI verifies source manifests and file digests. Matching hashes detect changes
 relative to a manifest; they do **not** authenticate its author or make an unknown
 plan safe. A bundle with `business_layout_policy: declared_uc_v1` is generated
@@ -1096,7 +1187,7 @@ files or establishes native readiness.
 does not detect or reuse common steps. With it, one root TF represents each accepted
 block; each participating UC calls it in place through a Module Controller. For example,
 two UCs can open the catalog and subcatalog before one browses an item and the other
-searches. Their suffixes, cookie jars and runtime values remain independent.
+searches. Their suffixes and cookie jars remain independent.
 
 Prepare a private [shared-step plan](skills/har2load/references/jmeter-composition.md#write-and-check-the-plan)
 from the verified generation reports and manifest hashes. Then, with `H2L` set to the CLI path:
@@ -1176,8 +1267,9 @@ For long diagnostic lists follow revision-pinned `diagnostics_continuation`.
 The same `generate --check` / `--output NEW_DIRECTORY` commands select
 `scalar_runtime_v1` when a model declares an extractor or a nonliteral variable.
 Literal-only models keep `static_literals_v1` and its preparation-time folding.
-In a runtime plan, **all** variables—including literals—follow their declared
-initialization/reset events. No generated script is executed during preparation.
+The model declares lifecycle events. JMeter does not implement a general
+runtime scheduler: the native component must represent the declaration, or the
+target blocks. No generated script is executed during preparation.
 
 ```sh
 har2load inspect --workspace workspaces/demo --section runtime-plan
@@ -1190,7 +1282,7 @@ typed literal/variable segments, not magic placeholders to search for in recorde
 strings. Every binding keeps its model ID and exact location. Bound recorded values
 are not fallback live values. Unbound fields remain capture-derived data.
 
-### Supported declarations and explicit limits
+### LoadRunner scalar runtime: supported declarations and limits
 
 - Sources: `literal`, `extracted`, native `external` inputs and the five `generated`
   scalar kinds; scalar string, integer, number, boolean and null.
@@ -1201,8 +1293,7 @@ are not fallback live values. Unbound fields remain capture-derived data.
   header names have no special semantic rules. See the bounded native profile below.
 - Strict JSON extraction distinguishes missing from null and strings from numeric tokens.
   Duplicate keys, invalid Unicode, non-scalar results and resource-limit violations
-  fail extraction; no binary-float conversion is used for decimal values. The ordinary
-  native JMeter JSON Extractor instead applies JMeter JSONPath text semantics.
+  fail extraction; no binary-float conversion is used for decimal values.
 - Boundary extraction follows Har2Load's first-left/nearest-right, non-overlapping
   algorithm. It is **not** a direct mapping to LoadRunner's last-left native boundary
   matching. LoadRunner captures the response and uses a controlled scanner.
@@ -1226,7 +1317,7 @@ not made safe merely by adding runtime variables. Target-specific errors can sti
 leave another target's files and diagnostic reports; exit status remains 3 if any
 requested target is blocked.
 
-### Native response-header extraction
+### LoadRunner response-header extraction
 
 `native_response_headers_v1` adds an ordinary source to existing correlation.
 Declare `area: "response_headers"` and `selector: {"dialect": "name_v1", "name":
@@ -1243,7 +1334,7 @@ field as an ordinary string, not a cookie value; no cookie parser or jar lookup 
 
 Only a declared producer attempt resets and refreshes its outputs. Unrelated responses
 preserve saved values; declared lifecycle boundaries still reset them. Successful-native-
-result gating is unchanged (`prev.isSuccessful()` / `h2l_rc == LR_PASS`). Missing,
+result gating uses `h2l_rc == LR_PASS`. Missing,
 ambiguous or invalid extraction leaves `ERROR_<name>` and value-free diagnostics,
 continues, and does not generate a native-status override. Independent valid header
 or body outputs survive another extraction/channel failure. A binding-local unsafe
@@ -1256,8 +1347,7 @@ after a blank terminator fail closed. Limits: 1 MiB capture, 1000 fields and 64 
 selected value. Selected values use bounded ASCII; valid UTF-8 non-ASCII unselected
 values may remain. These are output/parser limits, not process-memory caps.
 
-JMeter reads `SampleResult.getResponseHeaders()` independently of response-body
-decoding. Its HTTP stack may already unfold or normalize headers. LoadRunner registers
+LoadRunner registers
 a separate `Scope=Headers` capture before the producer and keeps body/header buffers,
 registration results and cleanup independent. `H2L_RESPONSE_HEADERS` is reserved.
 Exact SDK serialization, capture-overflow/status effects and HTTP wire parity remain
@@ -1272,24 +1362,22 @@ integration. Existing native scalar initial inputs are separate and remain suppo
 ### Native initial inputs and generated sources
 
 An external source optionally carries `initial_value`, a **string**, even for a
-numeric/boolean/null variable. It is native configuration text parsed against the
-declared scalar type at runtime, not an expression or a captured-value fallback.
+numeric/boolean/null model variable. It is configuration text, not an expression
+or a captured-value fallback. Generation support depends on the target.
 Model strings must be valid UTF-8, NUL-free and at most 65,536 bytes. Absence differs
 from an explicit empty string; `allow_empty` permits empty string values, not invalid
 numeric input. Shared keys deduplicate equal initials; conflicting explicit strings
 reject the final changeset. An absent declaration can share another variable's initial.
 Redaction is off: explicit secrets are preserved in private native artifacts.
 
-**Standalone generated JMeter plan:** initials live in the native Test Plan User Defined Variables panel, not
-a custom runtime file. Missing keys are omitted; add a UDV entry to supply one.
-Generated and manually edited values must follow `jmeter_udv_literal_v1`: double
-every backslash, then prefix every `${` opener with a backslash. The runtime reverses
-this encoding once as text. Do not enter raw JMeter functions. XML 1.0 unsupported
-characters block generation rather than silently changing data. Native inputs are
-snapshotted once per thread **before** runtime variable writes, preserving key/name
-collisions and legitimate `ERROR_*` strings.
-JMeter reserves variable names/input keys beginning `__jm__` or `__jmv_`; generation
-rejects them instead of silently consuming or overwriting native controller state.
+**JMeter:** only an explicitly seeded constant string initialized at session or
+iteration start is eligible as an external input. One native Test Plan UDV
+is named by `source.key`, even when multiple declarations share that key.
+For example, with key `API_TOKEN` a supported visible field uses `${API_TOKEN}`,
+not the model variable's name; local scripts read `vars.get('API_TOKEN')`.
+Do not pass an unseeded key, an empty seed when disallowed, non-string data,
+`${` expressions, backslashes or unsafe literal text. Unsupported dynamic
+sources, encodings and error semantics block; there is no fabricated default.
 
 **LoadRunner:** `native_inputs.prm` and `data/input_<sha256>.dat` are native parameter
 integration assets, **not a complete VuGen project**. Integrate them with a real
@@ -1306,19 +1394,19 @@ native capture keys `H2L_RESPONSE` and `H2L_RESPONSE_HEADERS` are reserved. Runt
 still undergo strict UTF-8/type/size checks. This is not proof of arbitrary native
 table encoding or quiet missing-parameter detection.
 
-`native_initial_snapshot_v1` reads those snapshots at declared initialization events.
+In LoadRunner, `native_initial_snapshot_v1` reads those snapshots at declared initialization events.
 Missing/invalid values emit `ERROR_<name>` and value-free diagnostics, continue, and
 never override native status; there is no external-input preflight stop. Native loader
 failures are not claimed to be contained. Dataset preflight/EOF is outside this core.
 
-`per_user_generated_scalars_v1` uses per-user state and computes only at declared
+The LoadRunner `per_user_generated_scalars_v1` implementation uses per-user state and computes only at declared
 lifecycle events, never per binding: inclusive signed-64 integers (including the full
 range), printable-ASCII strings, lowercase UUIDv4, UTC second-precision timestamps
 with the declared offset, and inclusive ISO date ranges in years 0001–9999.
 Bindings reuse saved values. There is no cryptographic, global-uniqueness or
 identical-cross-target-stream guarantee. Preparation computes no live values.
 
-### Lifecycle and approved failure-wire behavior
+### LoadRunner lifecycle and failure behavior
 
 Session initialization is per user/thread; iteration initialization repeats per
 iteration. `before_request` / `after_response` initializers remain attached to their
@@ -1336,8 +1424,7 @@ distinguishable internally from failure.
 
 **`markers_only_native_status_v1` (owner-approved policy change in 0.8):** extraction,
 initialization, binding, block and helper errors change variable state and diagnostics,
-not native sample/transaction success. JMeter adds no correlation failure assertion
-and never forces a result successful or unsuccessful. LoadRunner ends transactions
+not native sample/transaction success. LoadRunner ends transactions
 with `LR_AUTO` and logs generated correlation diagnostics through `lr_output_message`,
 not `lr_error_message` (which can fail transactions through a runtime setting).
 Native transport errors and user-authored assertions are not hidden or forced green.
@@ -1346,16 +1433,9 @@ the new policy. Rejection at one header binding does not erase a valid shared sc
 
 ### Native construction and verification boundary
 
-JMeter uses fixed inline cached JSR223 processors and a per-thread state object;
-configuration is encoded data, not interpolated Groovy source. In ordinary plans
-HTTP fields are native sampler properties. Unsupported captured expression syntax
-is rejected, not promoted to JMeter functions. JSON parsing uses the Jackson Core already bundled with the
-intended JMeter 5.5 distribution, not an automatically downloaded dependency.
-The debug layout, enabled Debug Sampler and View Results Tree remain intact.
-Only in historical layouts (`--host-layout`), if a whole request field cannot be
-assembled, the JMeter sampler uses an invalid-URL
-failed-sample sentinel rather than sending a partial/stale request or falling back
-to localhost. This is an explicit safety failure, not an automatically disabled sampler.
+JMeter uses visible HTTP sampler and header properties. Captured expression
+syntax is not promoted to executable source. A field that cannot express its
+binding directly blocks generation; there is no request-assembly preprocessor.
 
 LoadRunner emits controlled C parsing/encoding and lifecycle code alongside the
 existing `web_custom_request` scaffold. JSON numeric values are retained without
@@ -1364,14 +1444,9 @@ It remains an **incomplete VuGen project** with unknown target version, unverifi
 native state isolation and no `.usr`/run-logic template. System C compilation would
 not establish VuGen compatibility.
 
-Both engines are bounded, deliberately conservative profiles—not interchangeable
-general-purpose JSON libraries. Response/body and field limits are 1 MiB, scalar
-values 64 KiB, JSON nesting 64 containers, and boundary matches at most 1000.
-Per-target numeric, Unicode, response decoding and allocation limits are recorded
-in generated target metadata. Limits are not a total process-memory guarantee.
-JMeter accepts strict UTF-8 responses (missing charset is treated as UTF-8), rejects
-other charsets and extraction from unsuccessful HTTP samples, and bounds decimal
-scale to ±65536. Known literal scale violations block preparation. LoadRunner rejects
+The LoadRunner implementation is bounded: response/body and field limits are
+1 MiB, scalar values 64 KiB, JSON nesting 64 containers, and boundary matches
+at most 1000. These are not total process-memory guarantees. It rejects
 embedded NUL, limits parsed response JSON to 4096 nodes and 1024 keys per object,
 and limits response numeric exponents to ±10000. Its request-field preflight uses
 worst-case encoded size for every slot, so a field may be blocked even when expected
@@ -1379,14 +1454,10 @@ live values are small—for example, three maximum-size JSON slots exceed 1 MiB.
 Native representation details such as numeric spelling/negative zero may differ;
 successful JSON numeric values are not intentionally converted through binary floats.
 
-The runtime report uses schema **1.7**; static generation uses 1.3 and ordinary
-model-only `report` remains 1.1. Runtime maps link each variable, initializer, reset,
-extractor and binding to actual native locations and file hashes; missing, duplicate
-or unexpected declaration mappings refuse publication. Removed mappings remain in
-revision history. Reports disclose failure-wire policy and per-target implementation
-status separately from captured extraction checks. The scalar runtime profile now
-reports `profile_version: "5"` for native response headers. Authored wrappers use
-`authored_scalar_runtime_v1`, version 4, with `per_output_validated_v1` publication.
+Use the generated report for the target's actual component locations, file
+hashes and blockers. A model lifecycle field alone is not evidence that a
+native processor exists. Read captured extraction checks and target generation
+status separately; the ordinary model-only report does not verify a JMX.
 
 **Runtime correctness/native compatibility is not certified by these artifacts.**
 The default Python `tests/` suite inspects structure, data, ordering and contracts;
@@ -1397,9 +1468,9 @@ secrets; redaction is still off. Native acceptance remains a separate explicit s
 ### Separate synthetic execution harness
 
 The opt-in developer suite in [`validation/`](validation/README.md) runs outside
-ordinary preparation. It has exercised generated JMX loading/module resolution and
-fixed JSR223 processors on **JMeter 5.5 / Azul Zulu Java 8u512**, macOS ARM64, with
-synthetic response objects and an OS-enforced network prohibition. It does not
+ordinary preparation. Historical fixtures exercised JMX loading/module resolution
+on **JMeter 5.5 / Azul Zulu Java 8u512**, macOS ARM64, with synthetic response
+objects and an OS-enforced network prohibition. They do not certify 0.22. The suite does not
 start a JMeter engine or sample HTTP requests. Successful fixtures do not certify
 all scenarios, full thread-engine behavior, GUI operation or wire parity.
 
@@ -1584,12 +1655,13 @@ Supported source objects:
 - `{"kind":"generated","generator":"utc_datetime","offset_seconds":0,"format":"iso8601"}`.
 - `{"kind":"generated","generator":"utc_date_range","minimum":"2026-01-01","maximum":"2026-12-31","format":"iso8601"}`.
 
-Generated sources are **not evaluated during preparation**. Native implementations
-exist in the bounded profiles; engine/wire parity remains unverified. `purpose` is a
+Generated sources are **not evaluated during preparation**. The LoadRunner
+scaffold supports the bounded generators; model validity does not imply
+JMeter generation support. Engine/wire parity remains unverified. `purpose` is a
 required nonblank explanation (up to 1024 characters), and `sensitive` is a required
 boolean annotation—not automatic redaction.
 
-Initialization events are `session_start`, `iteration_start`, `before_request`
+Model initialization events are `session_start`, `iteration_start`, `before_request`
 and `after_response`; the latter two also require `exchange_id`. The initializer
 repeats at **each occurrence** of that event, not at every substitution. Scope
 controls visibility/reset and does not imply a hidden once-only initialization:
@@ -1616,8 +1688,8 @@ that the capture proves causality. The scenario remains sequential.
   nearest pairs left-to-right, case-sensitive and non-overlapping.
 - `response_body` + `json_path_filter_v1`: restricted string equality over array rows
   (see **JSON Extractor for editable plans** above). Recorded checks count matches;
-  ordinary native JMeter supports eligible single scalar exports. Strict JMeter and
-  LoadRunner reject this dialect. It is not a request JSON pointer or general JSONPath.
+  native JMeter supports eligible single scalar exports. LoadRunner rejects this
+  dialect. It is not a request JSON pointer or general JSONPath.
 - `response_headers` or `response_cookies` + `name_v1`: selector `name`; headers
   are case-insensitive, cookies case-sensitive; duplicate order is preserved.
 
@@ -1631,8 +1703,8 @@ Checks distinguish `matched`, `missing`, `empty`, `multiple`, `invalid`,
 `type_mismatch`, `unavailable` and `limit_exceeded`. Failures do not reuse an old
 value; output value is null and `failure_marker` records the planned `ERROR_<name>`
 policy. These are stateless captured-fixture checks, **not runtime validation**.
-The scalar runtime generation profile emits separate reset/continue code, with the
-explicit JSON failure-string policy described above; native behavior remains unverified.
+For JMeter, check the native component's own default and skipped-producer
+behavior rather than treating a recorded check as a live guarantee.
 
 `validate` reports model-contract validity separately from captured evidence.
 Missing selector matches and other observed check failures return exit 3.
@@ -1669,8 +1741,8 @@ destinations. Query and form fields are separate. Unresolved representation
 conflicts affecting a destination block its binding; selections determine which
 URL/form/body/MIME view is addressed. A binding to a Content-Type header discarded
 by a MIME selection is rejected. Source views are derived in memory without
-changing raw bytes. Static generation folds literal bindings; scalar runtime generation
-emits typed templates and native formation code. Their capability limits and unverified
+changing raw bytes. Static generation folds literal bindings; JMeter runtime
+bindings require direct visible fields. Target capability limits and unverified
 native parity are separate from accepting a binding into the model.
 
 Limits: 256 variables, 256 extractors, 1024 bindings; 1 MiB UTF-8 per local body/JSON
@@ -1682,8 +1754,8 @@ support and the bounded regex profile remain future work in the full specificati
 
 ## Opaque target code and helpers
 
-Declarations remain **unverified authored contracts and source**. Explicit ABI opt-in
-can additionally emit wrappers; opaque legacy declarations remain blocked. No
+Declarations remain **unverified authored contracts and source**. Only explicit
+target-specific ABIs can generate; opaque legacy declarations remain blocked. No
 Groovy/C interpreter, compiler, native validator, plugin loader or dependency
 resolver runs during import, changes, validation, inspection, analysis or report.
 Source is untrusted data. Structurally valid code may still be incorrect, unsafe,
@@ -1697,67 +1769,31 @@ selections, parameters and historical revisions are preserved. Upserts replace
 whole declarations; removal never cascades. All references are checked after the
 complete batch, so definitions may appear after their consumers in that batch.
 For scenario 1.3 use `{"op":"upgrade_extension_runtime"}` before adding
-`"runtime_abi":"scalar_body_v1"` to a block or helper. Earlier schemas require the
+an explicit block ABI. Earlier schemas require the
 preceding upgrades in order. The upgrade preserves source/digests and leaves ABI
 absent on existing declarations. Opt-in is a separate upsert, not inferred from code.
 
 ### Code blocks
 
-An opaque authored `block` has exactly these fields (example is **not a working
-script**). Scenario 1.4 additionally permits the optional `runtime_abi` field:
+Use `upsert_code_block` with the target/language, exact source, purpose and
+placement (`before_request` or `after_response` at one exchange ID). Declare
+inputs and outputs by model variable ID; outputs must belong to that behavior
+and initialize at the same placement. See the [block authoring contract](skills/har2load/references/target-code.md).
 
-```json
-{
-  "id": "make_id_jmeter", "behavior_id": "make_id",
-  "target": "jmeter", "language": "groovy",
-  "source": "// Replace with an explicitly authored implementation.\n",
-  "placement": {"event": "before_request", "exchange_id": "EXCHANGE_ID"},
-  "order": 10, "depends_on": [], "inputs": [], "outputs": ["order_id"],
-  "helper_calls": [], "dependencies": [], "side_effects": ["unknown"],
-  "failure_policy": "mark_error_and_continue",
-  "failed_input_policy": "skip_and_mark_outputs", "reset_outputs": true,
-  "purpose": "Author explanation of the output algorithm and its limitations"
-}
-```
-
-Put this object in `{"op":"upsert_code_block","block":...}`. Declare `order_id`
-as a scalar variable whose source is `{"kind":"agent_code","behavior_id":"make_id"}`
-and whose `initialize` exactly matches the block's placement. Add a separate block
-with the same `behavior_id`, `target: "loadrunner"`, `language: "c"` for the other
-target. The actual source is independently authored—not translated automatically.
-Each existing counterpart must declare every output variable of that behavior.
-At least one producer must exist; otherwise the model has a dangling source.
-
-Supported targets/languages are only `jmeter`/`groovy` and `loadrunner`/`c`.
-Placement is currently `before_request` or `after_response` at a stable exchange
-ID. Group placement is derived from that exchange. Session/init/iteration blocks,
-standalone samplers, arbitrary native nodes and a registration placed before a
-request with delayed output after its response are outside this initial profile.
-Baseline extractors' eventual native registration remains generator work.
-
-`inputs`/`outputs` name variable IDs; they must be disjoint. Only `agent_code`
-variables of the same behavior may be outputs. The variable's type/scope/reset
-remain in its declaration. Request-scoped inputs cannot cross exchanges.
-`depends_on` names same-target blocks at strictly earlier declared positions;
-`helper_calls` names same-target helpers. No call is inferred by scanning source.
-
-Scheduling is a **declared generator contract**: baseline variable and
-extractor actions precede code blocks at the same event; blocks run in ascending
-`order`, then before-request bindings read their saved outputs. Equal-event code
-inputs need an earlier same-target producer. Positions cannot share an order;
-use-before-initialization, cycles and duplicate writers are rejected. Initializers
-repeat each time their event occurs; no hidden once-only behavior is implied.
-Explicit ABI wrappers implement this schedule; source semantics remain unverified.
-
-Only `mark_error_and_continue`, `skip_and_mark_outputs` and `reset_outputs: true`
-are accepted. Wrappers clear outputs, avoid stale values, skip a block
-when a known failed input makes it unusable, mark outputs `ERROR_<variable>` and
-continue debugging. `mark_error_and_continue` describes variable errors, not native
-sample/transaction failure. Each validated output is published independently:
-already-valid outputs survive another output failure or a later handled body error.
-Missing/invalid outputs retain markers, and legitimate null differs from no output.
-A marker is not typed success. Preparation does not simulate the body. Wrappers
-are not fault containment for native crashes, undefined behavior or infinite loops.
+**JMeter:** use native components first. Only when a specific local operation
+is explicitly justified, use `runtime_abi: jmeter_local_groovy_v1` on a
+`jmeter`/`groovy` block. Its source is a standalone script, not a function
+body. It reads/writes `vars` by native name (the `source.key` for an external
+input, the declared export for an output) and appears directly under
+its HTTP sampler as a JSR223 PreProcessor or PostProcessor. `helper_calls`,
+`depends_on` and `dependencies` must be empty. The agent authors the source;
+never import it from HAR text or silently synthesize it to bypass a blocker.
+Set `"failure_policy": "author_managed"`, `"failed_input_policy": "author_managed"`
+and `"reset_outputs": false`. No generated code resets outputs, supplies a
+failure marker or validates what the script wrote. See the [synthetic producer
+example](skills/har2load/references/target-code.md#example-classify-a-catalog-response).
+Older JMeter ABIs and helpers are not converted. Existing bundles
+remain unchanged; use a new revision and output directory for an approved edit.
 
 One implementation may be saved while the other is still missing. Storage and
 reports remain available; `validate` exits 3 and marks **only the missing target's
@@ -1766,14 +1802,14 @@ or readiness. Even side-effect-only behaviors with no outputs need a counterpart
 for both targets. Counterparts may use different inputs/helpers/source; equivalent
 business behavior is not proven by matching `behavior_id`.
 
-### Helpers and runtime dependencies
+### LoadRunner helpers and declared runtime dependencies
 
 An opaque authored `helper` contains exactly the following fields; scenario 1.4
 also permits optional `runtime_abi: "scalar_body_v1"`:
 
 ```json
 {
-  "id": "normalize_jmeter", "target": "jmeter", "language": "groovy",
+  "id": "normalize_c", "target": "loadrunner", "language": "c",
   "source": "// Explicitly authored helper implementation goes here.\n",
   "namespace": "scenario_helpers", "symbol": "normalize",
   "parameters": [{"name": "value", "value_type": "string"}],
@@ -1788,9 +1824,8 @@ Use `upsert_helper` with `helper`. Helpers declare scalar parameter/return types
 form a same-target DAG, registered in deterministic topological order. Namespace/
 symbol pairs must be unique per target; C symbols must also be unique across
 LoadRunner namespaces. Identifier spelling is checked, not native compilation.
-The intended placement is JMeter setup registry / LoadRunner helper definitions;
-preparation emits source for registry/functions but never creates native runtime
-objects. JMeter code remains inline in JMX, not external `.groovy` files.
+LoadRunner can emit opted-in helper definitions as C source. The local JMeter
+ABI does not support helper declarations or calls.
 
 `stateless: true` and `thread_safe: true` are required declarations, not verified
 properties. Helpers cannot declare `shared_state` effects. Other allowed effect
@@ -1831,7 +1866,7 @@ Default validation/summary omit source text and dependency paths. Explicit inspe
 and reports contain private source, effects, provenance, source digests, declared
 helper call sites, scheduling, and dependencies. They are not safe public handoffs.
 
-### `scalar_body_v1` invocation API
+### LoadRunner `scalar_body_v1` invocation API
 
 Opted-in `source` is a **function body**, not a whole function, class or file.
 Existing source must be adapted explicitly; an ABI-only upsert does not rewrite it.
@@ -1839,35 +1874,6 @@ The body remains opaque during preparation—even syntactically invalid code can
 serialized. Any declared external dependency currently blocks wrapper generation;
 it is not silently ignored, fetched or bundled. Full source is private report/artifact
 data, never included in public generation-summary metadata.
-
-**JMeter:** the generated `Authored setup` group compiles source from base64 JMX
-configuration into isolated classes once per run and replaces a revision-specific
-registry in `props`. No external `.groovy` files or per-request compilation are used.
-Base64 prevents JMeter `${...}` expansion from changing source; Groovy string rules
-still apply. Shared helper implementations do not inherit setup-thread bindings.
-
-Block bodies receive `inputs` (read-only variable-ID map), `emit`, `helpers`
-(declared helper-ID callables), and `context` (explicit native `vars`, `ctx`, `prev`,
-`sampler`, `log`). For declared input `raw`, output `normalized`, and helper `clean`:
-
-```groovy
-emit('normalized', helpers.clean(inputs.raw))
-```
-
-The helper's arguments are positional in declared parameter order. A string helper
-with parameter `text` could have this body:
-
-```groovy
-return inputs.text.trim()
-```
-
-Helpers receive only `inputs` (parameter-name map) and their declared dependency
-`helpers`. Arguments and return values are validated; `void` requires null.
-Block return values are ignored: only explicit `emit` publishes outputs. Strings
-must be `String`, not GString; numbers accept BigDecimal, BigInteger and boxed
-integral types, not Float/Double or numeric strings. Boolean/null remain distinct.
-Use `.toString()` explicitly for intended GStrings. Strict UTF-8 and scalar limits
-apply. A missing output differs from an explicitly emitted null.
 
 **LoadRunner:** bodies are inserted into hashed static functions with an
 `h2l_frame *frame` argument. Return 1 for success, 0 for a reported failure;
@@ -1916,7 +1922,7 @@ h2l_release(&result);
 return ok;
 ```
 
-**Both targets:** before every block invocation all outputs reset. Each valid emit
+Before every LoadRunner block invocation all outputs reset. Each valid emit
 commits only its own output; an invalid replacement invalidates only that slot.
 Other successful outputs survive later handled errors. No correlation error changes
 native sample/transaction status. Authors can still directly change native state or
@@ -2045,7 +2051,7 @@ include the development wheels only if needed. In the disconnected environment:
 ```sh
 python -m venv .venv
 # Activate the environment, then:
-python -m pip install --no-index --find-links wheelhouse har2load==0.21.0a4
+python -m pip install --no-index --find-links wheelhouse har2load==0.23.0a2
 # Optional development installation:
 python -m pip install --no-index --find-links wheelhouse -r requirements-dev.txt
 python -m pip install --no-index --no-build-isolation --no-deps -e .

@@ -12,7 +12,7 @@ For scenario 1.4+, a block upsert is `{"op":"upsert_code_block","block":...}`.
 The block requires all of: `id`, `behavior_id`, `target`, `language`, `source`,
 `placement`, `order`, `depends_on`, `inputs`, `outputs`, `helper_calls`,
 `dependencies`, `side_effects`, `failure_policy`, `failed_input_policy`,
-`reset_outputs`, `purpose`. Opt in explicitly with `runtime_abi: scalar_body_v1`.
+`reset_outputs`, `purpose`. Use the ABI of the requested target.
 Do not supply derived `change_id` or `source_digest` inside the block.
 
 - Target/language pairs: `jmeter`/`groovy`, `loadrunner`/`c`.
@@ -22,33 +22,72 @@ Do not supply derived `change_id` or `source_digest` inside the block.
   placement. Use a valid scope/reset pair as for other variables.
 - Use integer order 0–10000, unique at a declared target/event position. Dependencies
   must be earlier same-target blocks; no cycles/use-before-initialization.
-- Required policies: `failure_policy: mark_error_and_continue`,
-  `failed_input_policy: skip_and_mark_outputs`, `reset_outputs: true`.
 - Declare effects honestly (`network`, `filesystem`, `process`, `environment`,
   `shared_state`, `unknown` as applicable); declarations are not a sandbox.
 - Counterparts use the same behavior ID but independently authored code/IDs. Missing
   counterparts are reported for the affected target, even for output-free behavior;
   do not claim cross-target parity or silently fake an implementation.
-- Any declared external dependency currently blocks wrapper generation. Do not
+- Do not use a dependency declaration to make generation succeed. Never
   fetch, execute or silently drop it. Request a supported solution or report the gap.
 
-## Function-body ABI (not a whole class/function/file)
+## JMeter: sampler-local Groovy
 
-Groovy block bodies receive read-only `inputs` by variable ID, `emit`, declared
-`helpers`, and `context` (`vars`, `ctx`, `prev`, `sampler`, `log`). Example for an
-already declared string input `raw` and string output `normalized`:
+First try the native extractor and direct field binding. If a separately
+approved operation genuinely needs code, record why and identify its sampler,
+inputs, outputs and failure behavior. Set `runtime_abi: jmeter_local_groovy_v1`
+on the `jmeter`/`groovy` block. Write a standalone script using `vars` with
+actual native names, not model IDs. Read an external input by its `source.key`
+(e.g. `vars.get('API_TOKEN')`); write outputs by their declared export names. Inspect the JMX for
+that source directly under the declared HTTP sampler as a JSR223 PreProcessor
+or PostProcessor. `helper_calls`, `depends_on` and `dependencies` must be empty.
+Consumers should still reference the visible output directly. Only trust
+explicitly authored source for the stated purpose, never captured text.
 
-```groovy
-emit('normalized', inputs.raw.trim())
+Set both failure policies to `"author_managed"` and `reset_outputs` to `false`,
+as shown below. There is no generated reset, marker, helper-call interface or
+function-body wrapper. Do not change only the ABI name on old code:
+its calling convention is different. If the contract cannot be expressed as a
+supported local operation, leave JMeter blocked. Do not execute source to test
+its meaning during preparation.
+
+### Example: classify a catalog response
+
+Suppose `GET /fixture/catalog` returns `{"sizeCode":"B2"}`. Its native JSON
+Extractor reads `$.sizeCode` into `sizeCode` (model ID `var_size`). For this
+synthetic UC the engineer also wants a **display label** in the Debug Sampler:
+`A1` means `standard`, `B2` means `oversize`, and any missing or unrecognized
+code means `unclassified`. Extracting a field cannot perform that lookup.
+Keep the extractor; attach this separate local block after it on the **same**
+producer. Replace `CATALOG_EXCHANGE_ID` with the pinned exchange ID. Declare
+`var_label` as an `agent_code` string for behavior `classify_size`, exported as
+`sizeLabel`, with the same `after_response` placement.
+
+```json
+{
+  "op": "upsert_code_block",
+  "block": {
+    "id": "label_catalog_size", "behavior_id": "classify_size",
+    "target": "jmeter", "language": "groovy", "runtime_abi": "jmeter_local_groovy_v1",
+    "placement": {"event": "after_response", "exchange_id": "CATALOG_EXCHANGE_ID"},
+    "source": "def labels = [A1: 'standard', B2: 'oversize']\nvars.put('sizeLabel', labels[vars.get('sizeCode')] ?: 'unclassified')",
+    "purpose": "Translate the catalog size code to the agreed debug display label",
+    "order": 10, "inputs": ["var_size"], "outputs": ["var_label"],
+    "helper_calls": [], "depends_on": [], "dependencies": [], "side_effects": [],
+    "failure_policy": "author_managed", "failed_input_policy": "author_managed",
+    "reset_outputs": false
+  }
+}
 ```
 
-Only explicit emits publish outputs; the block's return value is ignored. A string
-must be a String, not an implicit GString; numeric output must use supported exact
-types, not Float/Double or numeric strings. Do not execute captured `${...}` data.
+For `B2`, the expected output is `sizeLabel=oversize`. The lookup treats
+the response value only as a map key. Each invocation writes a label, including
+for an extractor miss; `unclassified` is the agreed display value, not a
+generated marker. If this sampler is skipped, neither component writes.
+
+## LoadRunner: `scalar_body_v1` function body
 
 C bodies receive `h2l_frame *frame`. Return 1 for success or 0 for reported failure.
-For already declared string input `raw` and string output `normalized`, a copy body
-(not equivalent to the trim example) is:
+For already declared string input `raw` and string output `normalized`, a copy body is:
 
 ```c
 const h2l_value *value = h2l_input(frame, "raw");

@@ -195,29 +195,13 @@ def test_auto_fallback_is_visible_and_explicit_defaults_never_downgrade(tmp_path
     invoke(capsys, *combine, "--check", "--host-layout", "defaults", code=3)
 
 
-@pytest.mark.parametrize("declared_scalar", [False, True])
-def test_xml_must_match_reported_execution_profile(tmp_path, capsys, declared_scalar):
-    static = setup(tmp_path, capsys)
-    root = tmp_path / "scalar"
-    root.mkdir()
-    _, scalar = scalar_workspace(root)
-    bundles = [tmp_path / "static-input", tmp_path / "scalar-input"]
-    for ws, out in zip((static, scalar), bundles, strict=True):
-        invoke(capsys, "generate", "--workspace", ws, "--target", "jmeter",
-               "--host-layout", "defaults", "--output", out)
-    target, other = bundles[declared_scalar], bundles[not declared_scalar]
-    path = "jmeter/scenario.jmx"
-    replaced = (other / path).read_bytes()
-    (target / path).write_bytes(replaced)
-    report = json.loads((target / "report.json").read_bytes())
-    manifest = json.loads((target / "manifest.json").read_bytes())
-    sha = hashlib.sha256(replaced).hexdigest()
-    report["generation"]["native_artifact_digests"][path] = manifest["files"][path] = sha
-    rb = json.dumps(report).encode()
-    (target / "report.json").write_bytes(rb)
-    manifest["files"]["report.json"] = manifest["report_sha256"] = hashlib.sha256(rb).hexdigest()
-    (target / "manifest.json").write_text(json.dumps(manifest))
-    out = tmp_path / "derived"
-    error = invoke(capsys, "compose", "jmeter", "--uc", "TF_A", target,
-                   "--uc", "TF_B", other, "--output", out, code=3)
-    assert error["diagnostics"][0]["code"] == "COMPOSE_JMX_INVALID" and not out.exists()
+@pytest.mark.parametrize("layout", ["auto", "literal", "defaults"])
+def test_dynamic_host_layout_refuses_instead_of_building_guarded_bundle(tmp_path, capsys, layout):
+    _, ws = scalar_workspace(tmp_path, input_only=True)
+    base = ("generate", "--workspace", ws, "--target", "jmeter")
+    assert invoke(capsys, *base, "--check")["data"]["targets"]["jmeter"]["status"] == "generated"
+    out = tmp_path / "refused"
+    refused = invoke(capsys, *base, "--host-layout", layout, "--output", out, code=3)
+    assert "JMETER_NATIVE_FIELDS_REQUIRE_ORDINARY_LAYOUT" in {d["code"] for d in
+                                                              refused["diagnostics"]}
+    assert not (out / "jmeter").exists()

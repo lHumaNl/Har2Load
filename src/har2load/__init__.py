@@ -1,3 +1,3 @@
 """Offline HAR preparation. Importing this package performs no I/O."""
 
-__version__ = "0.21.0a4"
+__version__ = "0.23.0a2"

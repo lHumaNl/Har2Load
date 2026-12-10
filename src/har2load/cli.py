@@ -9,6 +9,7 @@ from typing import Never
 
 from har2load import __version__
 from har2load.application import Application, error_response
+from har2load.bulk_plan import local_file_argument
 from har2load.domain import Har2LoadError, JSONValue
 
 
@@ -25,6 +26,53 @@ def parser() -> argparse.ArgumentParser:
     root.add_argument("--version", action="version", version=f"Har2Load {__version__}")
     root.add_argument("--verbose", action="store_true", help="Value-free progress logs to stderr")
     commands = root.add_subparsers(dest="operation", required=True)
+    bulk = commands.add_parser("bulk", help="Propose offline typed model changes in batches")
+    bulk_actions = bulk.add_subparsers(dest="action", required=True)
+    check = bulk_actions.add_parser("check", help="Check a JSON binding plan; stdout summary")
+    check.add_argument("plan", type=local_file_argument)
+    check.add_argument("--report", metavar="FILE", type=local_file_argument,
+                       help="New complete JSON report; relative paths start at the plan directory")
+    prepare = bulk_actions.add_parser("prepare", help="Verify a saved review and propose changes")
+    prepare.add_argument("plan", type=local_file_argument)
+    prepare.add_argument("--review", type=local_file_argument, required=True,
+                         help="Exact saved JSON report")
+    prepare.add_argument("--output", type=local_file_argument, required=True,
+                         help="New changeset (not applied)")
+    bindings = bulk_actions.add_parser(
+        "bindings", help="Find later request fields for confirmed extracted scalar variables")
+    bindings.add_argument("--workspace", type=Path, required=True)
+    bindings.add_argument("--revision", type=int, required=True)
+    bindings.add_argument("--variable", action="append", required=True, metavar="VARIABLE_ID",
+                          help="Existing extracted variable ID (repeat for more rules)")
+    bindings.add_argument("--exclude", action="append", default=[], metavar="SITE_ID",
+                          help="Omit a reviewed location; repeat preview after changing rules")
+    bindings.add_argument("--offset", type=int, default=0)
+    bindings.add_argument("--limit", type=int, default=10, help="Private sites per page, 1..20")
+    bindings.add_argument("--preview-pin", help="Expected preview digest for continuation/output")
+    bindings.add_argument("--allow-partial", action="store_true",
+                          help="Acknowledge reported unsupported sites or unscanned coverage")
+    bulk_dest = bindings.add_mutually_exclusive_group(required=True)
+    bulk_dest.add_argument("--check", action="store_true", help="Preview only; never apply")
+    bulk_dest.add_argument("--output", type=Path, help="Publish a new changeset, not a JMX")
+    layout = commands.add_parser("layout", help="Prepare an offline JMeter layout proposal")
+    tf = layout.add_subparsers(dest="action", required=True).add_parser(
+        "fragments", help="Propose named Test Fragments from a pinned recorder tf-map.json")
+    tf.add_argument("map", type=Path)
+    tf.add_argument("--map-sha256", required=True, help="Expected digest from recorder finish")
+    tf.add_argument("--workspace", type=Path, required=True)
+    tf.add_argument("--revision", type=int, required=True)
+    basis = tf.add_mutually_exclusive_group()
+    basis.add_argument("--layout", type=Path, help="Approved base layout JSON (without fragments)")
+    basis.add_argument("--business-from", metavar="TF_NAME",
+                       help="Propose SC steps from the recording, starting with this business TF")
+    tf.add_argument("--uc-id", help="UC identifier for --business-from, e.g. UC1.1")
+    tf.add_argument("--name", help="Business name for --business-from, e.g. SearchRooms")
+    tf.add_argument("--source", type=Path, help="Original mapped HAR before select har")
+    tf.add_argument("--selection", type=Path, help="Matching select har output directory")
+    tf.add_argument("--before-http1", type=Path, help="Exact input of a final convert http1 step")
+    tf_dest = tf.add_mutually_exclusive_group(required=True)
+    tf_dest.add_argument("--check", action="store_true", help="Preview fragment counts; no writes")
+    tf_dest.add_argument("--output", type=Path, help="New proposed changeset file; does not apply")
     select = commands.add_parser("select", help="Derive an explicit private load copy")
     har = select.add_subparsers(dest="format", required=True).add_parser(
         "har", help="Select source entries by pinned zero-based ranges")
@@ -168,9 +216,8 @@ def parser() -> argparse.ArgumentParser:
     generate.add_argument("--workspace", required=True, type=Path)
     generate.add_argument("--revision", type=int)
     generate.add_argument("--target", choices=("both", "jmeter", "loadrunner"), default="both")
-    generate.add_argument("--jmeter-json-extractor", choices=("strict", "native"),
-                          help="Direct main-sample JSONPath for eligible ordinary JMeter exports "
-                               "(default); strict retains guarded scalar validation")
+    generate.add_argument("--jmeter-json-extractor", choices=("native",),
+                          help="Native extractors (default); unsupported declarations block JMeter")
     generate.add_argument("--sampler-label-query", action="store_true",
                           help="Include readable URL query fields in private JMeter labels")
     generate.add_argument("--jmeter-arguments", choices=("auto", "editable", "raw"), default="auto",
@@ -213,7 +260,30 @@ def main(argv: list[str] | None = None) -> int:
         if args.verbose:
             logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
         app = Application()
-        if operation == "select":
+        if operation == "bulk" and args.action in ("check", "prepare"):
+            from har2load.bulk_files import run_file_plan
+
+            operation = f"bulk.{args.action}"
+            result = (run_file_plan(app, args.plan, report=args.report) if args.action == "check"
+                      else run_file_plan(app, args.plan, review=args.review, output=args.output))
+        elif operation == "bulk":
+            from har2load.bulk_proposal import propose as propose_bindings
+
+            operation = "bulk.bindings"
+            result = propose_bindings(app, args.workspace, args.revision, args.variable,
+                                      exclude=args.exclude, offset=args.offset, limit=args.limit,
+                                      preview_pin=args.preview_pin,
+                                      allow_partial=args.allow_partial, output=args.output)
+        elif operation == "layout":
+            from har2load.fragment_proposal import propose
+
+            operation = "layout.fragments"
+            result = propose(app, args.workspace, args.revision, args.map, args.map_sha256,
+                             layout_file=args.layout, business_from=args.business_from,
+                             uc_id=args.uc_id, name=args.name, source=args.source,
+                             selection=args.selection, before_http1=args.before_http1,
+                             output=args.output)
+        elif operation == "select":
             from har2load.har_selection import select_har
 
             operation = "select.har"

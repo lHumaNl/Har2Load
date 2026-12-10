@@ -5,7 +5,7 @@ import pytest
 
 from har2load.domain import Har2LoadError
 from har2load.exchange_review import review_exchanges
-from har2load.exchange_review_rows import rows
+from tests.test_exchange_review_fields import _repin
 from tests.test_parameter_application import changes, declarations, setup
 
 
@@ -49,9 +49,11 @@ def test_random_one_no_preparation_draw_and_one_native_extractor(tmp_path, expre
     assert audited["data"]["rows"][0]["recorded_extraction_checks"]["items"][0][
         "selection_policy"] == "random_one"
     post.find("*[@name='JSONPostProcessor.match_numbers']").text = "1"
-    snap, capture, _ = app._load(ws, None)
-    with pytest.raises(Har2LoadError, match="do not agree"):
-        rows(capture, snap.scenario, report, root, None, 0, 1)
+    _repin(bundle, root)
+    with pytest.raises(Har2LoadError) as err:
+        review_exchanges(app, ws, bundle, source=None, selection=None, offset=0, limit=1,
+                         review_pin=None)
+    assert err.value.code == "REVIEW_BOUND_FIELD_MISMATCH"
 
 
 @pytest.mark.parametrize("items", [[], [{"id": 7}, {"id": "wrong"}], [{"id": [7]}]])
@@ -66,8 +68,8 @@ def test_random_one_rejects_empty_or_bad_pool_not_just_first(tmp_path, items):
 def test_random_one_never_falls_back_to_first_for_other_targets(tmp_path):
     app, ws = _fixture(tmp_path, "$.content[*].id", [{"id": 7}])
     assert app.generate(ws)["data"]["generation_status"] == "partial"
-    for opts in ({"json_extractor": "strict"}, {"host_layout": "literal"}):
-        result = app.generate(ws, targets=("jmeter",), **opts)
+    for layout in ("auto", "defaults", "literal"):
+        result = app.generate(ws, targets=("jmeter",), host_layout=layout)
         assert result["data"]["generation_status"] == "blocked"
 
 

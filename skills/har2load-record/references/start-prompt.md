@@ -30,7 +30,9 @@ a fresh agent at. This is a conversation mode, not a recorder or Har2Load CLI co
 ## Template for the generated Markdown
 
 Replace the brackets with actual context, omitting irrelevant sections. The
-prompt must make sense without the conversation that produced it.
+prompt must make sense without the conversation that produced it. Prepend the
+filled-in [opening block](stage-opening.md) to this template and to each later
+stage prompt. Do not just link to a blank template.
 
 ```markdown
 # [UC] — [requested deliverables]
@@ -41,9 +43,26 @@ Scope for this run: [environment, allowed UI/origins/role, allowed actions;
 prerequisites versus measured UC; prohibited changes and stop conditions].
 Stand notes: [relative memo or a short non-sensitive hint; what to recheck].
 
-Workflow: [har2load-record for authorized capture and capture-notes; har2load
-for requested offline preparation/review. Refer to the installed skills rather
-than reproducing their commands.] Do not run load or replay the generated plan.
+Workflow: run only [current stage] in this top-level chat with the engineer;
+do not launch later stages in subsessions. The full route is discovery →
+clean recording (`har2load-record`) → offline HAR analysis → JMX authoring/generation
+(`har2load`). Ask the engineer directly when a material choice affects your
+stage, wait, and record the answer. Each stage owns one private
+checkpoint: `recon-notes.md` (discovery locator cards), `capture-notes.md`
+(clean-run evidence), `analysis-notes.md` (offline findings), `handoff.md`
+(JMX checks/delivery). Return the actual note path and its input/output paths,
+hashes/revision, who decided what and what is pending, observations vs hypotheses,
+last action/result, gaps/questions and next safe action. If read-only or check-only,
+return the would-be note content and proposed path without writing.
+At entry and after every compact, reread the installed skill(s) for this stage,
+their relevant references, this prompt and the current checkpoint before resuming.
+Recheck discovery locator cards against a fresh snapshot; never repeat an
+uncertain submission. When this stage is complete and another requested stage
+remains, hand over the note plus a new `prompt-<next-stage>-<UC>.md` with
+verified paths/pins, scope, questions, first safe action and stop condition.
+Give the engineer a ready-to-paste launch message and stop. In no-write mode
+return both texts inline. No continuation prompt is needed after the last stage.
+Do not run load or replay.
 Selection: honor explicit scenario rules. Otherwise use actual eligible response
 rows and the receiving request to propose or choose a strategy. Ask if different
 choices would change what is tested. Never silently substitute the first row.

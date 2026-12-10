@@ -4,6 +4,7 @@ import json
 from copy import deepcopy
 from dataclasses import FrozenInstanceError
 from decimal import Decimal
+from hashlib import sha256
 from typing import cast
 
 import pytest
@@ -12,6 +13,7 @@ from har2load.domain import Capture, Har2LoadError, JSONValue
 from har2load.grouping import StepGrouper
 from har2load.importer import HarImporter
 from har2load.scenario import ChangeSet, ScenarioEditor
+from har2load.serialization import canonical_bytes
 
 QUERY = "/request/queryString"
 PARAMS = "/request/postData/params"
@@ -111,6 +113,28 @@ def test_changeset_copies_document_and_is_frozen(capture: Capture) -> None:
     assert objects(change.document["operations"])[0]["name"] == "Renamed"
     with pytest.raises(FrozenInstanceError):
         change.change_id = "different"  # type: ignore[misc]
+
+
+def test_optional_pins_are_a_pair_and_checked_against_model_and_capture(capture: Capture) -> None:
+    document = change_document(capture)
+    document["base_model_sha256"] = sha256(canonical_bytes(initial(capture))).hexdigest()
+    with pytest.raises(Har2LoadError, match="Invalid"):
+        ChangeSet.parse(document)
+    document["base_capture_sha256"] = capture.sha256
+    assert apply(capture, document)["revision"] == 2
+    for key in ("base_model_sha256", "base_capture_sha256"):
+        with pytest.raises(Har2LoadError) as err:
+            apply(capture, {**document, key: "0" * 64})
+        assert err.value.code == "CHANGE_BASE_PIN_MISMATCH"
+
+
+def test_large_batch_is_reserved_for_explicit_bindings(capture: Capture) -> None:
+    bind = {"op": "upsert_binding", "binding": {"id": "b", "variable_id": "v",
+            "exchange_id": capture.exchanges[0].id,
+            "location": {"area": "request_json", "pointer": "/id"}}}
+    for ops in ([bind] * 100 + [rename(capture)], [bind] * 1025):
+        with pytest.raises(Har2LoadError):
+            ChangeSet.parse(change_document(capture, *ops))
 
 
 @pytest.mark.parametrize("key,value", [

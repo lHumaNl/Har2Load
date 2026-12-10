@@ -74,6 +74,9 @@ def test_explicit_abi_and_dependencies_are_target_specific_capabilities():
         "GENERATION_EXTENSION_ABI_REQUIRED"]
     assert not capability_diagnostics(plan, "loadrunner")
     plan.blocks[0]["runtime_abi"] = "scalar_body_v1"
+    assert [d.code for d in capability_diagnostics(plan, "jmeter")] == [
+        "GENERATION_EXTENSION_ABI_REQUIRED"]
+    plan.blocks[0]["runtime_abi"] = "jmeter_local_groovy_v1"
     assert not capability_diagnostics(plan, "jmeter")
     plan.blocks[0]["dependencies"] = [{"kind": "file", "path": "private/no-read"}]
     assert [d.code for d in capability_diagnostics(plan, "jmeter")] == [

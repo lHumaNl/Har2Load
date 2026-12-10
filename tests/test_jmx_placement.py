@@ -13,7 +13,7 @@ from har2load.generation_types import RequestPlan
 from har2load.jmx_placement import ModelDependencyError, place
 from tests.test_jmeter_business import _plan
 from tests.test_jmeter_business_runtime import _layout
-from tests.test_jmeter_runtime import correlation, variable
+from tests.test_jmeter_runtime import variable
 
 type Row = dict[str, JSONValue]
 type Pair = tuple[ET.Element, ET.Element]
@@ -158,7 +158,8 @@ def test_ambiguous_new_module_label_is_also_blocked() -> None:
 
 
 def test_lost_response_producer_is_not_replaced_by_a_donor_with_the_same_label() -> None:
-    data, scenario = _base(correlation(), 1)
+    data, scenario = _base(_plan(), 1)
+    cast(Row, scenario["parameters"])["extractors"] = [{"id": "e1", "exchange_id": "r1"}]
     with pytest.raises(ModelDependencyError) as error:
         _run(data, scenario, _donor())
     assert error.value.code == "JMX_PLACEMENT_MODEL_DEPENDENCY"
@@ -198,20 +199,12 @@ def test_opaque_target_effects_are_not_inferred_from_declared_placement(
     assert "opaque test string" not in str(error.value)
 
 
-def test_safe_replacement_keeps_target_native_inputs_and_iteration_initialization_intact() -> None:
-    candidate = correlation()
-    assert candidate.runtime is not None
-    seed = variable({"kind": "external", "key": "TOKEN", "allow_empty": False,
-                     "initial_value": "private ${literal}"})
-    model = replace(candidate.runtime, variables=(seed,), extractors=())
-    data, scenario = _base(replace(candidate, runtime=model), 1)
-    before = ET.fromstring(data)
-    after = ET.fromstring(_run(data, scenario, _donor()))
-    assert _execution(after) == ["TestAction", "TF_Login", _FRAGMENT, "DebugSampler"]
-    for path in (".//TestPlan", ".//TestAction/../hashTree", ".//CookieManager"):
-        assert ET.tostring(after.find(path)) == ET.tostring(before.find(path))
-    value = after.findtext(".//TestPlan//stringProp[@name='Argument.value']")
-    assert value == r"private \${literal}"
+def test_unowned_script_in_donor_cannot_be_published() -> None:
+    data, scenario = _base(_plan(), 1)
+    pair = _donor()
+    jmeter._component(pair[1], "JSR223PreProcessor", "TestBeanGUI", "undeclared")
+    with pytest.raises(Har2LoadError):
+        _run(data, scenario, pair)
 
 
 @pytest.mark.parametrize("bad", ["route", "alias", "seed", "defaults", "order"])

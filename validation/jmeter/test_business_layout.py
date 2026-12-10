@@ -17,36 +17,39 @@ import threading
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from uuid import UUID
 
 import pytest
 
 from har2load.application import Application
 from har2load.generation_types import NativeGroup, NativeRequest, RequestPlan
-from har2load.jmeter import JMeterGenerator
+from har2load.jmeter import ARTIFACT, JMeterGenerator
 from har2load.runtime_types import RuntimePlan, RuntimeRequest, RuntimeSlot, RuntimeTemplate
 from tests.test_changes_application import write_change
-from tests.test_jmeter_runtime import ARTIFACT, extractor, variable
 from validation.support import SANDBOX
 
 UC = "UC1.3-CreateBooking"
 OUTER = "TC_" + UC
 MEASURED = OUTER + "_1-Choose"
 PATHS = ("login", "select", "save")
+FIELDS = ("roomId", "deskId")
 STEP = "SC_" + UC + "_1.1-SelectRoom"
 LOGICAL = "SC_" + UC + "_2-SaveBooking"
 
 
 def _declarations(login):
-    variables = [dict(variable({"kind": "generated", "generator": "uuid"}), name="iterationId")]
+    variables = []
     extractors = []
-    for name in ("roomId", "deskId"):
+    for name in FIELDS:
         eid = "ext_" + name
-        extractors.append({**extractor(), "id": eid, "exchange_id": login,
+        extractors.append({"id": eid, "exchange_id": login, "area": "response_body",
+                           "allow_empty": False, "cardinality": "exactly_one",
+                           "on_failure": "mark_error_and_continue",
                            "selector": {"dialect": "json_path_subset_v1",
                                         "expression": "$." + name}})
         variables.append({
-            **variable({"kind": "extracted", "extractor_id": eid}), "id": name, "name": name,
+            "source": {"kind": "extracted", "extractor_id": eid}, "id": name, "name": name,
+            "purpose": "Synthetic fixture", "sensitive": False, "value_type": "string",
+            "scope": "iteration", "reset": "iteration_start",
             "initialize": {"event": "after_response", "exchange_id": login},
         })
     return variables, extractors
@@ -62,36 +65,36 @@ def _layout(ids):
     ]}
 
 
-def _headers(path):
-    return [("X-Iteration", "v1")] + (
-        [] if path == "login" else [("X-Room", "roomId"), ("X-Desk", "deskId")])
+def _query(path):
+    return [] if path == "login" else [{"name": f, "value": "recorded-" + f} for f in FIELDS]
 
 
-def _post_outputs(variables):
-    names = [v["name"] for v in variables if v["initialize"]["event"] == "after_response"]
-    assert sorted(names) == ["deskId", "roomId"]
-    return names
+def _url(path, port):
+    base = f"http://127.0.0.1:{port}/{path}"
+    return base if path == "login" else base + "?" + "&".join(
+        row["name"] + "=" + row["value"] for row in _query(path))
 
 
 def _direct(out, port):
     variables, extractors = _declarations("login")
     requests, runtime = [], []
     for path in PATHS:
-        url = f"http://127.0.0.1:{port}/{path}"
-        headers = _headers(path)
-        requests.append(NativeRequest(path, "g1", "GET", url,
-                                      tuple((name, "recorded") for name, _ in headers)))
-        runtime.append(RuntimeRequest(path, RuntimeTemplate((url,)), tuple(
-            (name, RuntimeTemplate((RuntimeSlot(path + var, var, "header"),)))
-            for name, var in headers), None))
+        url = _url(path, port)
+        requests.append(NativeRequest(path, "g1", "GET", url))
+        parts = [url.split("?")[0]]
+        for index, row in enumerate(_query(path)):
+            field = row["name"]
+            parts.extend((("?" if index == 0 else "&") + field + "=",
+                          RuntimeSlot(path + field, field, "form")))
+        runtime.append(RuntimeRequest(path, RuntimeTemplate(tuple(parts)), (), None))
     plan = RequestPlan(tuple(requests), (NativeGroup("g1", "Captured", PATHS),),
                        runtime=RuntimePlan(tuple(variables), tuple(extractors), tuple(runtime)),
                        jmeter_layout=_layout(PATHS))
-    result = JMeterGenerator().generate(plan)
+    result = JMeterGenerator(environment_aliases={}).generate(plan)
     assert result.status == "generated", result.diagnostics
     original = out / "generated.jmx"
     original.write_bytes(result.files[ARTIFACT])
-    return original, _post_outputs(variables)
+    return original
 
 
 def _application(out, port):
@@ -102,8 +105,8 @@ def _application(out, port):
         body = {"roomId": "recorded-roomId", "deskId": "recorded-deskId"} if i == 0 else {}
         entries.append({
             "startedDateTime": f"2026-01-01T00:00:0{i}Z", "time": 1,
-            "request": {"method": "GET", "url": f"http://127.0.0.1:{port}/{path}", "headers": [
-                {"name": name, "value": "recorded-" + vid} for name, vid in _headers(path)]},
+            "request": {"method": "GET", "url": _url(path, port), "headers": [],
+                        "queryString": _query(path)},
             "response": {"status": 200, "content": {
                 "mimeType": "application/json", "text": json.dumps(body)}},
         })
@@ -119,10 +122,11 @@ def _application(out, port):
         *({"op": "upsert_variable", "variable": v} for v in variables),
     ]
     for path, eid in zip(PATHS, ids, strict=True):
-        for i, (_, vid) in enumerate(_headers(path)):
+        for i, row in enumerate(_query(path)):
+            vid = row["name"]
             operations.append({"op": "upsert_binding", "binding": {
                 "id": path + vid, "variable_id": vid, "exchange_id": eid,
-                "location": {"area": "request_header", "index": i}}})
+                "location": {"area": "request_query", "index": i}}})
     change = write_change(out, ids[0], operations)
     assert app.changes_validate(ws, change)["data"]["proposed_revision"] == 2
     assert app.changes_apply(ws, change)["scenario_revision"] == 2
@@ -130,16 +134,11 @@ def _application(out, port):
     assert published["status"] == "ok", published["diagnostics"]
     assert published["scenario_revision"] == 2
     target = published["data"]["targets"]["jmeter"]
-    assert (target["host_layout_requested"], target["host_layout"]) == ("grouped_udv", "grouped_udv")
+    assert target["host_layout_requested"] == target["host_layout"] == "grouped_udv"
     original = bundle / ARTIFACT
     manifest = json.loads((bundle / "manifest.json").read_bytes())
     assert manifest["files"][ARTIFACT] == _digest(original)
-    # Storage keeps canonical ID order; processor display follows authored declarations.
-    params = app.inspect(ws, section="parameters", revision=2)
-    stored = json.loads(params["data"]["content"])["variables"]
-    assert [v["id"] for v in stored] == ["deskId", "roomId", "v1"]
-    assert _post_outputs(variables) == ["roomId", "deskId"]
-    return original, _post_outputs(variables)
+    return original
 
 
 def _digest(path):
@@ -156,13 +155,12 @@ def _fixture(events):
             pass
 
         def do_GET(self):
-            iteration = self.headers.get("X-Iteration")
-            events.append({"path": self.path, "iteration": iteration,
-                           "cookie": self.headers.get("Cookie"), "room": self.headers.get("X-Room"),
-                           "desk": self.headers.get("X-Desk")})
+            events.append({"path": self.path, "cookie": self.headers.get("Cookie")})
+            iteration = sum(call["path"] == "/login" for call in events)
             data = json.dumps({"roomId": "room-" + str(iteration),
                                "deskId": "desk-" + str(iteration)}).encode()
-            self.send_response(200 if self.path in {"/" + p for p in PATHS} else 404)
+            self.send_response(200 if self.path.partition("?")[0] in {"/" + p for p in PATHS}
+                               else 404)
             if self.path == "/login":
                 self.send_header("Set-Cookie", f"fixture={iteration}; Path=/")
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -190,7 +188,7 @@ def _prepare(out, original):
     return root, executed
 
 
-def _structure(root, post_outputs):
+def _structure(root):
     pairs = {node: tree for h in root.iter("hashTree")
              for node, tree in zip(h[::2], h[1::2], strict=True)}
     by_name = {el.get("testname"): el for el in pairs}
@@ -204,19 +202,12 @@ def _structure(root, post_outputs):
             assert tc.findtext(f"boolProp[@name='TransactionController.{prop}']") == "false"
     for name in (STEP, LOGICAL):
         assert by_name[name].tag == "GenericController"
-    action, = root.iter("TestAction")
-    init, = pairs[action].findall("JSR223PreProcessor")
-    assert init.attrib["testname"] == "iterationId <<< JSR223 PreProcessor"
-    assert action.findtext("intProp[@name='ActionProcessor.target']") == "0"
-    assert action.findtext("intProp[@name='ActionProcessor.action']") == "1"
-    assert action.findtext("stringProp[@name='ActionProcessor.duration']") == "0"
-    assert not list(root.iter("JSR223Sampler"))
-    debug = pairs[by_name["DebugTG"]]
-    assert debug[0] is action
-    assert pairs[by_name["login"]].find("JSR223PostProcessor").get("testname") == (
-        ",".join(post_outputs) + " <<< JSR223 PostProcessor")
-    assert pairs[by_name["login"]].find("JSR223PreProcessor").get("testname") == "Prepare request"
-    assert pairs[by_name["save"]].find("JSR223PostProcessor").get("testname") == "Process response"
+    assert not any(node.tag.startswith("JSR223") or node.tag == "TestAction"
+                   for node in root.iter())
+    writers = pairs[by_name["login"]].findall("JSONPostProcessor")
+    assert sorted(node.findtext("stringProp[@name='JSONPostProcessor.referenceNames']")
+                  for node in writers) == sorted(FIELDS)
+    assert list(root.iter("JSONPostProcessor")) == writers
 
 
 def _run(out, port, executed):
@@ -261,22 +252,20 @@ def _verify(out, port, events):
     assert [r["label"] for r in rows] == expected * 2
     assert all(r["success"] == "true" for r in rows)
     assert len({r["threadName"] for r in rows}) == 1
-    assert [e["path"] for e in events] == ["/" + p for p in PATHS] * 2
-    ids, timings = [], []
+    assert len(events) == 6
+    timings = []
     for index in range(2):
         login, select, measured, save, outer, _debug = rows[index * 6:][:6]
         calls = events[index * 3:][:3]
-        uid = calls[0]["iteration"]
-        assert str(UUID(uid)) == uid and UUID(uid).version == 4
-        ids.append(uid)
+        uid = str(index + 1)
+        query = "?roomId=room-" + uid + "&deskId=desk-" + uid
+        assert [e["path"] for e in calls] == ["/login", "/select" + query, "/save" + query]
         assert calls[0]["cookie"] is None
         for row, event in zip((login, select, save), calls, strict=True):
             assert row["URL"] == f"http://127.0.0.1:{port}{event['path']}"
             assert row["responseCode"] == "200"
-            assert event["iteration"] == uid
         for call in calls[1:]:
-            assert (call["cookie"], call["room"], call["desk"]) == (
-                "fixture=" + uid, "room-" + uid, "desk-" + uid)
+            assert call["cookie"] == "fixture=" + uid
         # JMeter 5.5's non-parent TC reports controller traversal calls, not wire count.
         # This tree emits two HTTP results and one inner TC during the outer transaction.
         for tc, children, count in ((measured, [select], 1), (outer, [select, save], 3)):
@@ -291,23 +280,22 @@ def _verify(out, port, events):
         assert first_business_start <= int(select["timeStamp"]) + 1
         timings.append({r["label"]: int(r["elapsed"]) for r in (login, select, measured, save,
                                                                  outer)})
-    assert ids[0] != ids[1]
     return timings
 
 
 @pytest.mark.skipif(os.environ.get("HAR2LOAD_BUSINESS_LOOPBACK") != "1",
                     reason="Requires separate explicit sandbox loopback fixture opt-in")
-@pytest.mark.parametrize("generate", [_direct, _application], ids=["direct-literal", "public-udv"])
+@pytest.mark.parametrize("generate", [_direct, _application], ids=["direct-native", "public-udv"])
 def test_business_layout_two_iterations(tmp_path, generate):
     out = tmp_path.resolve()
     events = []
     with _fixture(events) as server:
         port = server.server_port
-        original, post_outputs = generate(out, port)
+        original = generate(out, port)
         root, executed = _prepare(out, original)
-        _structure(root, post_outputs)
+        _structure(root)
         defaults = root.findall(".//ConfigTestElement[@guiclass='HttpDefaultsGui']")
-        assert len(defaults) == (1 if generate is _application else 0)
+        assert len(defaults) == 1
         before = [_digest(p) for p in (original, executed)]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -322,9 +310,9 @@ def test_business_layout_two_iterations(tmp_path, generate):
     _write_json(out / "verification.json", {
         "status": "pass", "fixture": "one synthetic user; one allowed loopback port",
         "generation": "public revision 2; grouped UDV" if generate is _application
-                      else "direct RequestPlan; literal",
+                      else "direct RequestPlan; native fields",
         "original": str(original.relative_to(out)),
-        "post_outputs_in_declared_model_order": post_outputs,
+        "native_login_exports": list(FIELDS),
         "plan_change": "DebugTG/ThreadGroup.main_controller/LoopController.loops: 1 -> 2 only",
         "elapsed_ms": timings, "requests": len(events), "other_loopback_port_denied": True,
         "per_iteration": {"wire_prerequisites": 1, "wire_business_requests": 2,

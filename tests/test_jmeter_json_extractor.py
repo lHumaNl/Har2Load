@@ -13,7 +13,7 @@ from har2load.generation_types import RequestPlan
 from har2load.jmeter_runtime import RuntimeRejected
 from har2load.runtime_types import RuntimePlan, RuntimeSlot, RuntimeTemplate
 from tests.test_jmeter_business_runtime import _layout
-from tests.test_jmeter_runtime import correlation, prop, resolve_path, variable
+from tests.test_jmeter_runtime import assert_blocked, correlation, prop, resolve_path, variable
 
 
 def _plan(path: str = "$.record[0].id", kind: str = "string", scope: str = "iteration"
@@ -35,12 +35,12 @@ def _runtime() -> RuntimePlan:
 
 def _tree(plan: RequestPlan) -> tuple[ET.Element, list[dict[str, JSONValue]]]:
     return jmeter._document(plan, legacy_sampler_labels=False, include_query=False,
-                            native_fields=True, argument_mode="raw")
+                            argument_mode="raw")
 
 
 def _attach(plan: RequestPlan) -> tuple[ET.Element, list[dict[str, JSONValue]]]:
     assert plan.runtime is not None
-    _, selected = native.split(plan.runtime)
+    selected = native.select(plan.runtime)
     root, maps = _tree(plan)
     native.attach(root, plan.runtime, selected, maps)
     return root, maps
@@ -51,11 +51,11 @@ def _attach(plan: RequestPlan) -> tuple[ET.Element, list[dict[str, JSONValue]]]:
     "$.a[-1]", "$.a[01]", "$.a[2147483648]", "$.x\n", "$.x[?(@.name)]",
     "$" + ".x" * 65, "$." + "a" * 256,
 ])
-def test_unsupported_selectors_keep_the_unchanged_strict_plan(expr: str) -> None:
+def test_unsupported_selectors_do_not_acquire_a_native_writer(expr: str) -> None:
     model = _plan(path=expr).runtime
     assert model is not None
-    unchanged, selected = native.split(model)
-    assert unchanged is model and not selected
+    selected = native.select(model)
+    assert not selected
 
 
 @pytest.mark.parametrize("attribute,update", [
@@ -70,16 +70,16 @@ def test_unsupported_selectors_keep_the_unchanged_strict_plan(expr: str) -> None
 def test_unsupported_placement_cardinality_and_types(attribute: str, update: dict) -> None:
     model = _runtime()
     model = replace(model, **{attribute: ({**getattr(model, attribute)[0], **update},)})
-    assert native.split(model) == (model, ())
+    assert native.select(model) == ()
 
 
 @pytest.mark.parametrize("name", ["__jm__x", "${name}", "a'b", "a,b", "H2L_field_json_test",
                                   "userAgent2", "tenantPortSuffix", "altHost", "anyProtocol",
                                   "encoding", "protocol", "START_HMS"])
-def test_reserved_or_non_identifier_export_names_stay_strict(name: str) -> None:
+def test_reserved_or_non_identifier_export_names_are_not_lowered(name: str) -> None:
     model = _runtime()
     model = replace(model, variables=({**model.variables[0], "name": name},))
-    assert native.split(model) == (model, ())
+    assert native.select(model) == ()
 
 
 @pytest.mark.parametrize("key", ["token", "token_matchNr", "token_1", "token_10"])
@@ -88,26 +88,25 @@ def test_external_inputs_and_native_sibling_side_effects(key: str) -> None:
     ext = {**variable({"kind": "external", "key": key, "allow_empty": True}),
            "id": "v2", "name": "other"}
     model = replace(model, variables=(*model.variables, ext))
-    assert native.split(model) == (model, ())
+    assert native.select(model) == ()
     if key != "token":
         model = _runtime()
-        assert native.split(model, reserved_names=frozenset({key, "token"})) == (model, ())
+        assert native.select(model, reserved_names=frozenset({key, "token"})) == ()
 
 
-def test_shared_extractor_authored_jmeter_code_and_each_non_json_consumer_block_selection() -> None:
+def test_ambiguous_owner_early_consumer_and_unsafe_binding_locations_block_selection() -> None:
     model = _runtime()
     shared = replace(model, variables=(*model.variables, {**model.variables[0], "id": "v2",
                                                           "name": "other"}))
     slot = RuntimeSlot("bad", "v1", "json")
     producer, consumer = model.requests
     unsafe_url = replace(consumer, url=RuntimeTemplate((slot,)))
-    for spec in (shared, replace(model, blocks=({"target": "jmeter"},)),
-                 replace(model, helpers=({"target": "jmeter"},)),
+    for spec in (shared,
                  replace(model, requests=(replace(producer, body=consumer.body), consumer)),
                  replace(model, requests=(producer, unsafe_url)),
                  replace(model, requests=(producer, replace(consumer, headers=(
                      ("X-ID", RuntimeTemplate((replace(slot, encoding="header"),))),))))):
-        assert native.split(spec) == (spec, ())
+        assert native.select(spec) == ()
 
 
 def test_partition_is_independent_preserves_other_bindings_and_never_mutates_input() -> None:
@@ -120,10 +119,8 @@ def test_partition_is_independent_preserves_other_bindings_and_never_mutates_inp
                     extractors=(*model.extractors, {**model.extractors[0], "id": "unowned"}),
                     requests=(source, replace(consumer, body=both)))
     before = deepcopy(model)
-    rest, (chosen,) = native.split(model)
+    (chosen,) = native.select(model)
     assert model == before and chosen.bindings == (("r2", "b1"),)
-    assert rest.variables == (other,) and rest.extractors == (model.extractors[1],)
-    assert rest.requests[1].body.parts == ("[", ",", RuntimeSlot("b2", "v2", "json"), "]")
 
 
 def test_recorded_evidence_exclusions_are_per_variable_not_per_producer() -> None:
@@ -133,10 +130,8 @@ def test_recorded_evidence_exclusions_are_per_variable_not_per_producer() -> Non
     second = {**model.extractors[0], "id": "e2"}
     model = replace(model, variables=(*model.variables, other),
                     extractors=(*model.extractors, second))
-    rest, (chosen,) = native.split(model, strict_ids=frozenset({"v1"}))
+    (chosen,) = native.select(model, excluded_ids=frozenset({"v1"}))
     assert chosen.variable_id == "v2" and not chosen.bindings
-    assert rest.variables == (model.variables[0],) and rest.extractors == (model.extractors[0],)
-    assert rest.requests == model.requests
 
 
 def _later_producer(scope: str) -> RequestPlan:
@@ -209,25 +204,14 @@ def test_filter_selection_preserves_validated_expression(path: str, eligible: bo
         [path] if eligible else [])
 
 
-def test_mixed_business_plan_keeps_only_the_strict_startup_action() -> None:
+def test_mixed_business_plan_never_drops_an_unrepresentable_startup_action() -> None:
     plan = _later_producer("iteration")
     model = plan.runtime
     assert model is not None
-    other = {**variable(), "id": "v2", "name": "other"}
+    other = {**variable({"kind": "generated", "generator": "uuid"}), "id": "v2", "name": "other"}
     model = replace(model, variables=(*model.variables, other))
     plan = _layout(replace(plan, runtime=model), prerequisites=1)
-    build = jmeter.JMeterGenerator(environment_aliases={}, json_extractor="native").generate(plan)
-    assert build.status == "generated", build.diagnostics
-    root = ET.fromstring(build.files[jmeter.ARTIFACT])
-    _, = root.iter("TestAction")
-    action_tree = root.find(".//TestAction/../hashTree")
-    assert action_tree is not None and [c.tag for c in action_tree[::2]] == [
-        "JSR223PreProcessor"]
-    extractor, = root.iter("JSONPostProcessor")
-    assert prop(extractor, "JSONPostProcessor.referenceNames") == "token"
-    loc = next(r["locator"] for r in build.source_map if r["kind"] == "variable" and
-               r["entity_id"] == "v2")
-    assert resolve_path(root, loc["component_path"]).tag == "JSR223PreProcessor"
+    assert_blocked(jmeter.JMeterGenerator().generate(plan))
 
 
 @pytest.mark.parametrize("kind", ["string", "integer", "number"])
@@ -239,8 +223,7 @@ def test_unbound_sibling_emits_its_own_direct_extractor_and_no_lifecycle(kind: s
              "source": {"kind": "extracted", "extractor_id": "e2"}}
     model = replace(model, variables=(*model.variables, other),
                     extractors=(*model.extractors, {**model.extractors[0], "id": "e2"}))
-    build = jmeter.JMeterGenerator(environment_aliases={}, json_extractor="native").generate(
-        _layout(replace(plan, runtime=model)))
+    build = jmeter.JMeterGenerator().generate(_layout(replace(plan, runtime=model)))
     assert build.status == "generated", build.diagnostics
     root = ET.fromstring(build.files[jmeter.ARTIFACT])
     assert [prop(n, "JSONPostProcessor.referenceNames") for n in root.iter("JSONPostProcessor")
@@ -256,7 +239,7 @@ def test_budget_check_is_exact_and_precedes_tree_writes(monkeypatch: pytest.Monk
     plan = _plan()
     model = plan.runtime
     assert model is not None
-    _, selection = native.split(model)
+    selection = native.select(model)
     root, maps = _tree(plan)
     final_size = len(list(_attach(plan)[0].iter()))
     original = ET.tostring(root)
@@ -272,7 +255,7 @@ def test_budget_check_is_exact_and_precedes_tree_writes(monkeypatch: pytest.Monk
 def test_direct_export_does_not_shadow_an_installed_thread_variable() -> None:
     plan = _plan(scope="session")
     assert plan.runtime is not None
-    _, selection = native.split(plan.runtime)
+    selection = native.select(plan.runtime)
     root, maps = _tree(plan)
     args = root.find(".//elementProp[@name='TestPlan.user_defined_variables']/collectionProp")
     assert args is not None

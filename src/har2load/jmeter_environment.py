@@ -13,7 +13,6 @@ from har2load import (
     jmeter_native_fields,
     jmeter_native_runtime,
     jmeter_presentation,
-    jmeter_runtime,
     jmeter_udv_groups,
 )
 from har2load.domain import JSONValue
@@ -127,16 +126,15 @@ class _HeaderSettings:
 
 
 def _headers(request: NativeRequest, dynamic: RuntimeRequest | None,
-             settings: _HeaderSettings, names: dict[str, str]) -> tuple[tuple[str, str], ...]:
+             settings: _HeaderSettings) -> tuple[tuple[str, str], ...]:
     if dynamic and len(dynamic.headers) != len(request.headers):
         raise EnvironmentRejected(_INVALID)
     values: list[tuple[str, str]] = []
     for i, (name, value) in enumerate(request.headers):
         if dynamic and _bound(dynamic, i, name, value):
             slot = cast(RuntimeSlot, dynamic.headers[i][1].parts[0])
-            values.append((name, ref(jmeter_native_fields.variable(names[slot.variable_id],
-                                                                   "header"))))
-            continue
+            # A header needs a live control-character check; raw interpolation is not equivalent.
+            raise jmeter_native_fields.UnsupportedBinding(slot)
         folded = i in request.bound_header_positions
         if folded and not dynamic and name.lower() == "user-agent" and "\\" in value:
             raise EnvironmentRejected(_HEADER)
@@ -200,20 +198,12 @@ def _layout(root: ET.Element, plan: RequestPlan, aliases: dict[str, str],
     _validate_header_layout(plan, origins)
     reserved = set(jmeter_hosts._names(plan.runtime)) if plan.runtime else set()
     reserved.update(plan.jmeter_reserved_names)
-    names = {cast(str, v["id"]): cast(str, v["name"]) for v in plan.runtime.variables
-             } if plan.runtime else {}
-    if any(n.startswith("H2L_field_") for n in reserved):
-        raise EnvironmentRejected("JMETER_ENVIRONMENT_NAME_COLLISION")
-    if any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", n) or n.startswith("__")
-           for n in names.values()):
-        raise EnvironmentRejected("JMETER_NATIVE_NAME_RESERVED")
-    reserved.update(jmeter_native_fields.variable(names[p.variable_id], p.encoding)
-                    for r in dynamic.values() for template in jmeter_runtime.templates(r)
-                    for p in template.parts if isinstance(p, RuntimeSlot) and p.encoding != "text")
+    names = (jmeter_native_runtime.binding_names(plan.runtime, plan.jmeter_reserved_names)
+             if plan.runtime else {})
     known = services(origins.values(), aliases, reserved)
     settings = _HeaderSettings(known, reserved)
     # Assign userAgent ordinals in capture order, before visiting authored sampler geometry.
-    headers = {r.id: _headers(r, dynamic.get(r.id), settings, names) for r in plan.requests}
+    headers = {r.id: _headers(r, dynamic.get(r.id), settings) for r in plan.requests}
     _settings(root, known, settings.agents, groups)
     return _Layout(known, origins, dynamic, headers, {r.id: r for r in plan.requests},
                    names, plan.jmeter_captured_hosts,

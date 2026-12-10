@@ -66,8 +66,8 @@ def _place(branch: _Branch, ids: list[str], requests: _Requests, maps: list[_Row
 
 
 def _steps(parent: _Branch, uc: str, steps: list[_Row], requests: _Requests,
-           maps: list[_Row]) -> None:
-    for i, step in enumerate(steps, 1):
+           maps: list[_Row], *, start: int = 1) -> None:
+    for i, step in enumerate(steps, start):
         branch = parent.controller(maps, "business_step", cast(str, step["id"]),
                                    cast(str, step["controller"]),
                                    f"{uc}_{i}-{step['name']}")
@@ -80,12 +80,54 @@ def _steps(parent: _Branch, uc: str, steps: list[_Row], requests: _Requests,
             _place(child, cast(list[str], sub["exchange_ids"]), requests, maps)
 
 
-def _module(debug: _Branch, fragment: _Branch, uc: str, identifier: str, maps: list[_Row]) -> None:
-    module, _ = jmeter._component(debug.tree, "ModuleController", "ModuleControllerGui", "MC_" + uc)
+def _module(parent: _Branch, fragment: _Branch, identifier: str, maps: list[_Row]) -> None:
+    name = "MC_" + fragment.path[-1].removeprefix("TF_")
+    module, _ = jmeter._component(parent.tree, "ModuleController", "ModuleControllerGui", name)
     path = ET.SubElement(module, "collectionProp", name="ModuleController.node_path")
-    for index, name in enumerate(("Test Plan", *fragment.path)):
-        jmeter._property(path, str(index), name)
-    maps.append(jmeter._map("business_module", identifier, module, debug.path))
+    for index, segment in enumerate(("Test Plan", *fragment.path)):
+        jmeter._property(path, str(index), segment)
+    maps.append(jmeter._map("business_module", identifier, module, parent.path))
+
+
+def _named_route(business: _Branch, parent: _Branch, spec: _Row, maps: list[_Row]) -> _Branch:
+    name = cast(str, spec["name"])
+    fragment = business.controller(maps, "business_fragment", name, "TF", name.removeprefix("TF_"))
+    _module(parent, fragment, name, maps)
+    return fragment
+
+
+def _named(debug: _Branch, business: _Branch, layout: _Row, uc: str,
+           requests: _Requests, maps: list[_Row]) -> None:
+    steps = cast(list[_Row], layout["steps"])
+    transaction = None
+    offset = 0
+    # Emit root definitions in call order: XML traversal must also preserve HAR order.
+    for spec in cast(list[_Row], layout["fragments"]):
+        if "prerequisites" in spec:
+            fragment = _named_route(business, debug, spec, maps)
+            _place(fragment, cast(list[str], spec["prerequisites"]), requests, maps)
+        else:
+            if transaction is None:
+                transaction = debug.controller(maps, "business_transaction",
+                                               cast(str, layout["uc_id"]), "TC", uc)
+            fragment = _named_route(business, transaction, spec, maps)
+            end = offset + len(cast(list[str], spec["steps"]))
+            _steps(fragment, uc, steps[offset:end], requests, maps, start=offset + 1)
+            offset = end
+
+
+def _geometry(debug: _Branch, business: _Branch, layout: _Row, requests: _Requests,
+              maps: list[_Row]) -> None:
+    identifier = cast(str, layout["uc_id"])
+    uc = f"{identifier}-{layout['name']}"
+    if "fragments" in layout:
+        _named(debug, business, layout, uc, requests, maps)
+        return
+    _place(debug, cast(list[str], layout["prerequisites"]), requests, maps)
+    fragment = business.controller(maps, "business_fragment", identifier, "TF", uc)
+    _module(debug, fragment, identifier, maps)
+    transaction = fragment.controller(maps, "business_transaction", identifier, "TC", uc)
+    _steps(transaction, uc, cast(list[_Row], layout["steps"]), requests, maps)
 
 
 def _replace(parent: ET.Element, tag: str, replacement: ET.Element) -> None:
@@ -112,13 +154,7 @@ def render(root: ET.Element, mappings: list[_Row], layout: _Row) -> None:
     business = _Branch(ET.Element("hashTree"), [jmeter.PLAN_NAME])
     requests = _requests(root, mappings, layout)
     maps = [row for row in mappings if row["kind"] not in ("group", "transaction", "request")]
-    identifier = cast(str, layout["uc_id"])
-    uc = f"{identifier}-{layout['name']}"
-    _place(debug, cast(list[str], layout["prerequisites"]), requests, maps)
-    fragment = business.controller(maps, "business_fragment", identifier, "TF", uc)
-    _module(debug, fragment, uc, identifier, maps)
-    transaction = fragment.controller(maps, "business_transaction", identifier, "TC", uc)
-    _steps(transaction, uc, cast(list[_Row], layout["steps"]), requests, maps)
+    _geometry(debug, business, layout, requests, maps)
     _replace(debug_tree, "ModuleController", debug.tree)
     _replace(top, "TestFragmentController", business.tree)
     mappings[:] = maps

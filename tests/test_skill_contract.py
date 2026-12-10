@@ -4,11 +4,13 @@ import hashlib
 import json
 import re
 import shlex
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
 
 from har2load.cli import main, parser
+from har2load.extensions import TargetExtensions
 
 SKILL = Path(__file__).resolve().parents[1] / "skills" / "har2load"
 
@@ -26,6 +28,23 @@ def invoke(capsys, *args, code=0):
 def example():
     document = (SKILL / "references" / "model.md").read_text()
     return json.loads(re.search(r"```json\n(.*?)\n```", document, re.S)[1])
+
+
+def assert_documented_native_binding(output: Path) -> None:
+    tree = ET.parse(output / "jmeter" / "scenario.jmx")
+    extractors = tree.findall(".//JSONPostProcessor")
+    assert len(extractors) == 1
+    assert extractors[0].findtext("stringProp[@name='JSONPostProcessor.referenceNames']") == "token"
+    assert any(node.text == '{"token":"${token}","page":"1"}' for node in tree.iter("stringProp"))
+    assert not any(node.tag.startswith("JSR223") for node in tree.iter())
+
+
+def test_documented_sampler_local_block_has_a_valid_model_contract() -> None:
+    guide = (SKILL / "references" / "target-code.md").read_text(encoding="utf-8")
+    sample = guide.split("### Example: classify a catalog response\n", 1)[1]
+    operation = json.loads(sample.split("```json\n", 1)[1].split("\n```", 1)[0])
+    assert operation["block"]["runtime_abi"] == "jmeter_local_groovy_v1"
+    assert TargetExtensions.validate_operation(operation)
 
 
 def test_skill_metadata_and_local_resources_are_complete():
@@ -48,8 +67,9 @@ def test_skill_metadata_and_local_resources_are_complete():
             assert target.is_relative_to(SKILL.resolve()) and target.is_file(), link
             references.add(target)
     assert set((SKILL / "references").glob("*.md")) <= references
-    # One explicit read-only helper for existing results, never a JMeter runner.
-    assert set(SKILL.rglob("*.py")) == {SKILL / "scripts" / "jtl_summary.py"}
+    # Private offline artifact review only; neither helper executes the load plan.
+    assert set(SKILL.rglob("*.py")) == {SKILL / "scripts" / name for name in
+                                       ("jtl_summary.py", "verify_saz_comments.py")}
 
 
 def test_documented_cli_recipes_parse_with_the_current_cli(capsys):
@@ -89,9 +109,10 @@ def test_documented_changeset_and_pinned_cli_round_trip(tmp_path, capsys):
     source = tmp_path / "recording one.har"
     source.write_text(json.dumps({"log": {"entries": [
         {"request": {"method": "GET", "url": "https://example.invalid/start"},
-         "response": {"status": 200, "headers": [{"name": "X-Token", "value": "captured"}]}},
+         "response": {"status": 200, "content": {
+             "mimeType": "application/json", "text": '{"token":"1"}'}}},
         {"request": {"method": "POST", "url": "https://example.invalid/finish",
-            "postData": {"mimeType": "application/json", "text": '{"token":"captured"}'}},
+            "postData": {"mimeType": "application/json", "text": '{"token":"1","page":"1"}'}},
          "response": {"status": 200}},
     ]}}))
     workspace = tmp_path / "workspace one"
@@ -131,6 +152,7 @@ def test_documented_changeset_and_pinned_cli_round_trip(tmp_path, capsys):
     for path, digest in manifest["files"].items():
         assert hashlib.sha256((output / path).read_bytes()).hexdigest() == digest
     assert manifest["native_validation"] == manifest["execution"] == "not_run"
+    assert_documented_native_binding(output)
     assert (workspace / "capture.har").read_bytes() == source.read_bytes()
     preserved = hashes(output)
     invoke(capsys, "generate", "--workspace", str(workspace), "--revision", "2",

@@ -1,5 +1,6 @@
 import hashlib
 import json
+import xml.etree.ElementTree as ET
 
 import pytest
 
@@ -8,7 +9,7 @@ from har2load.cli import main
 
 
 def setup(tmp_path, *, value_type="string", selector=None, area="response_body", unused=False,
-          consumer_body=None):
+          consumer_body=None, occurrence=None, text_consumer=False):
     app = Application()
     source = tmp_path / "source.har"
     value = {"string": "recorded", "integer": 7, "number": 1.5, "boolean": True,
@@ -19,8 +20,9 @@ def setup(tmp_path, *, value_type="string", selector=None, area="response_body",
                       "content": {"mimeType": "application/json",
                                   "text": json.dumps({"id": value})}}},
         {"request": {"method": "POST", "url": "https://example.invalid/next",
-                     "postData": {"mimeType": "application/json",
-                                  "text": consumer_body if consumer_body is not None
+                     "postData": {"mimeType": "text/plain" if text_consumer else "application/json",
+                                  "text": "recorded" if text_consumer else
+                                  consumer_body if consumer_body is not None
                                   else json.dumps({"id": value})}},
          "response": {"status": 200}},
     ]}}))
@@ -33,6 +35,9 @@ def setup(tmp_path, *, value_type="string", selector=None, area="response_body",
         "selector": selector or {"dialect": "json_path_subset_v1", "expression": "$.id"},
         "cardinality": "exactly_one", "allow_empty": False,
         "on_failure": "mark_error_and_continue"}}]
+    if occurrence is not None:
+        operations[0]["extractor"].update(cardinality="occurrence", occurrence=occurrence,
+                                          allow_empty=True)
     if not unused:
         operations += [{"op": "upsert_variable", "variable": {
             "id": "v", "name": "token", "value_type": value_type,
@@ -41,6 +46,8 @@ def setup(tmp_path, *, value_type="string", selector=None, area="response_body",
             "scope": "iteration", "reset": "iteration_start", "purpose": "Synthetic correlation",
             "sensitive": True}}, {"op": "upsert_binding", "binding": {"id": "b", "variable_id": "v",
                 "exchange_id": consumer, "location": {"area": "request_json", "pointer": "/id"}}}]
+        if text_consumer:
+            operations[-1]["binding"]["location"] = {"area": "request_text", "start": 0, "end": 8}
     changes = tmp_path / "changes.json"
     changes.write_text(json.dumps({"schema_version": "1.0", "change_id": "runtime",
         "base_revision": 1, "author": "fixture", "rationale": "Explicit scalar runtime correlation",
@@ -60,7 +67,8 @@ def test_two_target_scalar_runtime_generation_and_maps(tmp_path, value_type):
     app, workspace = setup(tmp_path, value_type=value_type)
     before = digest_tree(workspace)
     checked = app.generate(workspace)
-    assert checked["status"] == "ok", checked
+    jmeter_supported = value_type in {"string", "integer", "number"}
+    assert checked["status"] == ("ok" if jmeter_supported else "error"), checked
     assert checked["data"]["profile"] == "scalar_runtime_v1"
     output = tmp_path / "generated"
     written = app.generate(workspace, output=output)
@@ -68,12 +76,20 @@ def test_two_target_scalar_runtime_generation_and_maps(tmp_path, value_type):
     report = json.loads((output / "report.json").read_bytes())
     manifest = json.loads((output / "manifest.json").read_bytes())
     assert report["report_schema_version"] == "1.7"
-    assert report["generation"]["failure_wire_policy"] == "error_marker_json_string_v1"
+    assert report["generation"]["failure_wire_policy"] == (
+        "per_variable" if jmeter_supported else "error_marker_json_string_v1")
     assert report["generation"]["runtime_validation"] == "not_run"
-    assert report["generation"]["native_status_policy"] == "markers_only_native_status_v1"
+    assert report["generation"]["native_status_policy"] == (
+        "target_specific" if jmeter_supported else "markers_only_native_status_v1")
+    assert report["targets"]["loadrunner"]["native_status_policy"] == (
+        "markers_only_native_status_v1")
     assert report["generation"]["profile_version"] == "5"
     assert report["variables"][0]["lifecycle"]["runtime_implementation"] == "target_specific"
     for target in ("jmeter", "loadrunner"):
+        if target == "jmeter" and not jmeter_supported:
+            assert report["targets"][target]["status"] == "blocked"
+            assert not (output / target).exists()
+            continue
         for kind, entity in (("variable", "v"), ("initialize", "v"), ("reset", "v"),
                              ("extractor", "e"), ("binding", "b")):
             rows = [r for r in report["source_map"] if r["kind"] == kind
@@ -93,14 +109,31 @@ def test_two_target_scalar_runtime_generation_and_maps(tmp_path, value_type):
     assert digest_tree(workspace) == before
 
 
-def test_unreferenced_boundary_extractor_is_emitted_not_silently_ignored(tmp_path):
+def test_unreferenced_boundary_extractor_is_not_silently_ignored(tmp_path):
     app, workspace = setup(tmp_path, selector={"dialect": "boundary_v1", "left": '"', "right": '"'},
                            unused=True)
     output = tmp_path / "generated"
-    assert app.generate(workspace, output=output)["status"] == "ok"
+    assert app.generate(workspace, output=output)["data"]["generation_status"] == "partial"
     report = json.loads((output / "report.json").read_bytes())
-    assert len([r for r in report["source_map"] if r["kind"] == "extractor"
-                and r["status"] == "generated"]) == 2
+    assert [r["target"] for r in report["source_map"] if r["kind"] == "extractor"
+            and r["status"] == "generated"] == ["loadrunner"]
+    assert not (output / "jmeter").exists()
+
+
+def test_boundary_occurrence_publishes_one_producer_child_without_generated_code(tmp_path):
+    app, ws = setup(tmp_path, selector={"dialect": "boundary_v1", "left": '"id": "',
+                                        "right": '"'}, occurrence=1, text_consumer=True)
+    dest = tmp_path / "generated"
+    assert app.generate(ws, output=dest)["status"] == "ok"
+    tree = ET.parse(dest / "jmeter/scenario.jmx")
+    producer, consumer = tree.iter("HTTPSamplerProxy")
+    branch = next(b[i + 1] for b in tree.iter("hashTree") for i, n in enumerate(b)
+                  if n is producer)
+    child, = tree.iter("BoundaryExtractor")
+    assert child in branch and child.findtext("*[@name='BoundaryExtractor.refname']") == "token"
+    assert child.findtext("*[@name='BoundaryExtractor.match_number']") == "1"
+    assert consumer.findtext(".//*[@name='Argument.value']") == "${token}"
+    assert not any(n.tag.startswith("JSR223") for n in tree.iter())
 
 
 def test_runtime_plan_inspection_is_private_and_revision_pinned(tmp_path, capsys):
@@ -170,7 +203,7 @@ def test_generated_runtime_report_keeps_removed_mapping_history(tmp_path):
         "operations": [{"op": "remove_binding", "id": "b"}, {"op": "remove_variable", "id": "v"}]}))
     app.changes_apply(workspace, changes)
     output = tmp_path / "generated"
-    assert app.generate(workspace, output=output)["status"] == "ok"
+    assert app.generate(workspace, output=output)["data"]["generation_status"] == "partial"
     report = json.loads((output / "report.json").read_bytes())
     removed = [r for r in report["source_map"] if r["entity_id"] in {"b", "v"}]
     assert len(removed) == 8 and all(r["disposition"] == "removed" for r in removed)
@@ -192,15 +225,17 @@ def test_native_sources_render_without_reading_or_fabricating_live_values(tmp_pa
     changes.write_text(json.dumps({"schema_version": "1.0", "change_id": "source",
         "base_revision": 2, "author": "fixture", "rationale": "Unsupported producer is explicit",
         "evidence": [{"exchange_id": entity, "location": "/response"}],
-        "operations": [{"op": "upsert_variable", "variable": variable}]}))
+        "operations": [{"op": "upsert_variable", "variable": variable},
+                       {"op": "remove_extractor", "id": "e"}]}))
     app.changes_apply(workspace, changes)
     output = tmp_path / "prepared"
     result = app.generate(workspace, output=output)
-    assert result["status"] == "ok"
-    assert all(t["status"] == "generated" for t in result["data"]["targets"].values())
+    assert result["data"]["generation_status"] == "partial"
+    assert result["data"]["targets"]["loadrunner"]["status"] == "generated"
+    assert result["data"]["targets"]["jmeter"]["status"] == "blocked"
     assert "PRIVATE_INPUT" not in json.dumps(result)
     assert {p.name for p in output.iterdir()} == {
-        "manifest.json", "report.json", "report.md", "jmeter", "loadrunner"}
+        "manifest.json", "report.json", "report.md", "loadrunner"}
 
 
 @pytest.mark.parametrize("fault", ["duplicate", "empty_locator", "unknown_entity"])

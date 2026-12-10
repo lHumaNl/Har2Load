@@ -81,7 +81,7 @@ the agent chooses from the step's purpose, eligible rows and consumer shape; a
 specific row in a HAR proves neither “always this row” nor “always random.” Ask
 only when the choice is material and the evidence cannot resolve it.
 
-| Intent | JMeter design | Har2Load 0.21.0a4 |
+| Intent | JMeter design | Har2Load 0.23.0a2 |
 |---|---|---|
 | Exactly one named item | Confirm a unique response match, e.g. `$.items[?(@.kind == 'chosen')].id`, match `1`. | Supported for eligible single scalar exports. |
 | Any one eligible item | Use e.g. `$.items[*].id` if all qualify, otherwise filter first; match `0` draws one. Draw once at the producer and reuse downstream. | `cardinality: random_one` + `json_path_candidates_v1` for eligible direct scalar JSON exports. |
@@ -119,25 +119,13 @@ response instead of generating a plausible value. If two reasonable readings
 produce different requests, ask the engineer the smallest question that resolves
 the difference; do not silently implement a guess.
 
-For an authored JMX, compose Function Helper functions before writing Groovy.
-For example, if **any** offset of 1–14 elapsed 24-hour days is allowed, and the
-JMeter engine's time zone is appropriate, use
-`${__timeShift(yyyy-MM-dd,,P${__Random(1,14)}D,,bookingDate)}` in a field that
-evaluates functions. The inner draw supplies `P1D` through `P14D`; the outer
-function formats the shifted date and stores it in `bookingDate`. Evaluate
-once before the first consumer for that booking, then use `${bookingDate}` in
-search and submit. Re-evaluating the whole expression makes a fresh draw.
-This is a JMX authoring example, not a value to paste into a HAR or a literal
-CLI input. It implements neither a duration cap nor a business calendar.
-
-If the rule requires future weekdays, a particular business time zone, or
-dependent start/end dates, use a Groovy JSR223 PreProcessor scoped to the first
-request needing the choice when native functions cannot express it reliably.
-Use one reference date in the agreed zone; build eligible days or intervals
-inside the confirmed window, then select. For a continuous booking validate
-the **whole interval**, not just its endpoints. For a list of dates, emit the
-list in the observed API format. Reuse the result across related requests.
-Do not silently substitute today, a past date, or an out-of-range value.
+For example, a booking may require a whole interval within a business calendar,
+not two independent valid dates. Confirm the rule, time zone and consumers
+before choosing a representation. Reuse the selected value across related
+requests. Do not insert expressions into captured fields or promise an
+unsupported generator. Report a capability gap separately from a missing
+business decision; see [explicit target code](target-code.md) for the narrow
+authored exception.
 
 ### Would the same workflow still find the intended object at load-test time?
 

@@ -1,13 +1,8 @@
 """Offline contract tests using synthetic, generator-produced 0.11 plans."""
 
-import base64
 import hashlib
-import json
-import socket
-import subprocess
 import xml.etree.ElementTree as ET
 from dataclasses import replace
-from decimal import Decimal
 
 import pytest
 
@@ -17,14 +12,10 @@ from har2load.generation_types import NativeGroup, NativeRequest, RequestPlan
 from har2load.jmeter import ARTIFACT, JMeterGenerator
 from har2load.jmeter_composition import compose_jmx
 from har2load.jmeter_labels import FOLDED_BINDINGS
-from har2load.jmeter_sources import literal_input
 from har2load.shared_steps import SharedBlock, StepUse
 from tests.test_jmeter import plan as static
+from tests.test_jmeter import prop
 from tests.test_jmeter_cookies import same_name_seeds
-from tests.test_jmeter_extensions import authored
-from tests.test_jmeter_headers import headers
-from tests.test_jmeter_runtime import config, correlation, plan, prop, variable
-from tests.test_jmeter_sources import external
 
 FIRST, SECOND = "TF_UC1.1", "TF_UC2"
 
@@ -62,51 +53,11 @@ def test_explicit_paths_and_separate_debug_groups_preserve_step_order() -> None:
         "r1", "r3", "r2"]
 
 
-def input_plan(value: str | None, spare: str | None) -> RequestPlan:
-    candidate = plan(external(value))
-    assert candidate.runtime is not None
-    extra = {**external(spare, key="spare"), "name": "unbound", "id": "v2"}
-    alias = {**external(None), "name": "alias", "id": "v3"}
-    runtime = replace(candidate.runtime, variables=(*candidate.runtime.variables, extra, alias))
-    return replace(candidate, runtime=runtime)
-
-
-def assert_declarations(nodes: list[ET.Element], label: str) -> None:
-    for node in nodes:
-        declarations = config(node)["variables"]
-        assert [d["source"]["key"] for d in declarations] == [
-            f"har2load.input.{label}.{k}" for k in ("token", "spare", "token")]
-        assert [d["name"] for d in declarations] == ["token", "unbound", "alias"]
-
-
-def test_runtime_keys_scope_all_inputs_including_missing_and_unbound() -> None:
-    first_value = '\\dir\r\n${x}\\\\end'
-    first, second = input_plan(first_value, None), input_plan(None, "SYNTHETIC_PRIVATE")
-    document = composed(first, second)
-    assert not document.findall(".//elementProp[@elementType='Argument']")
-    branch = document[0][1]
-    for offset, label, key, value in [(0, FIRST, "token", first_value),
-                                       (4, SECOND, "spare", "SYNTHETIC_PRIVATE")]:
-        children, steps = branch[offset + 1], branch[offset + 3]
-        assert tags(children) == ["CookieManager", "JSR223Sampler", "ModuleController",
-                                  "DebugSampler"]
-        parameters, subtree = children[3]
-        assert parameters.tag == "UserParameters" and len(subtree) == 0
-        assert [p.text for p in parameters.find("*[@name='UserParameters.names']")] == [
-            f"har2load.input.{label}.{key}"]
-        assert [p.text for p in parameters.findall("*[@name='UserParameters.thread_values']/*/*")
-                ] == [literal_input(value)]
-        assert_declarations([children[2], *steps.iter("JSR223PreProcessor"),
-                             *steps.iter("JSR223PostProcessor")], label)
-    assert b"SYNTHETIC_PRIVATE" not in ET.tostring(branch[1])
-    assert FIRST.encode() not in ET.tostring(branch[5])
-
-
 def test_static_body_and_names_round_trip_with_carriage_returns() -> None:
     body = b"x\r\ny\rz"
     request = NativeRequest("r", "g1", "POST", "https://example.invalid/",
                             (("Content-Type", "text/plain"),), body)
-    tree = composed(static(request, "my group\r\n2"), plan())
+    tree = composed(static(request, "my group\r\n2"), static())
     assert tree.find(".//GenericController").get("testname") == "TF_1_my group\r\n2"
     assert tree.find(".//*[@name='Argument.value']").text == body.decode()
 
@@ -124,8 +75,6 @@ def rejected(data: bytes) -> Har2LoadError:
 @pytest.mark.parametrize("candidate,defaults,historical_sha256", [
     (static(), False, "bbf85684cc04701ed41342fa297f423c86c1be6d5a1ded6373d22216dbb67e83"),
     (static(), True, "9727e34133163e2a376158037784c21dae69e64a19d2ed4555d046fbc7fe7fff"),
-    (plan(), False, "353d0cd120c4d6ce915a8fbd1250c43930faf0b0ed3cf437b3f0797b62d78032"),
-    (plan(), True, "c80752fc428b7d4cddcdfa37bcd83dbebb5ce414788d560b0367d5847ed727d2"),
 ])
 def test_compose_preserves_verified_labels_across_layout_conversion(
     candidate: RequestPlan, defaults: bool, historical_sha256: str,
@@ -210,9 +159,9 @@ def test_raw_round_trip_rejects_mixed_and_forged_sampler_labels(label: str) -> N
 
 @pytest.mark.parametrize("legacy_first", [True, False])
 def test_shared_step_uses_verified_representative_labels(legacy_first: bool) -> None:
-    model = correlation()
+    model = static()
     inputs = [(label, JMeterGenerator(host_defaults=True, legacy_sampler_labels=legacy,
-                                      argument_mode="raw" if legacy else "auto")
+                                      argument_mode="raw")
                .generate(model).files[ARTIFACT])
               for label, legacy in ((FIRST, legacy_first), (SECOND, not legacy_first))]
     expected = [n.attrib["testname"] for n in ET.fromstring(inputs[0][1]).iter("HTTPSamplerProxy")]
@@ -220,7 +169,7 @@ def test_shared_step_uses_verified_representative_labels(legacy_first: bool) -> 
     sharing = (SharedBlock("TF_Common", uses),)
     tree = ET.fromstring(compose_jmx(inputs, shared_steps=sharing, host_defaults=True))
     assert [n.attrib["testname"] for n in tree.iter("HTTPSamplerProxy")] == expected
-    assert [prop(n, "TestPlan.comments") for n in tree.iter("HTTPSamplerProxy")] == ["r1", "r2"]
+    assert [prop(n, "TestPlan.comments") for n in tree.iter("HTTPSamplerProxy")] == ["r1"]
 
 
 @pytest.mark.parametrize("other", [(), ((0, "alternate"),)])
@@ -256,12 +205,9 @@ def test_forbidden_xml_markup(prefix: bytes) -> None:
     (".//TestPlan", "enabled", "false"), (".//DebugSampler", "testclass", "PRIVATE"),
     (".//ResultCollector/stringProp[@name='filename']", "", "PRIVATE"),
     (".//ModuleController/collectionProp/stringProp[last()]", "", "PRIVATE"),
-    (".//JSR223PostProcessor/stringProp[@name='script']", "", "PRIVATE"),
-    (".//JSR223Sampler/stringProp[@name='parameters']", "", "PRIVATE"),
-    (".//JSR223PreProcessor/stringProp[@name='filename']", "", "PRIVATE"),
 ])
 def test_changed_profile_is_not_silently_accepted(xpath: str, attribute: str, value: str) -> None:
-    tree = ET.fromstring(generated(plan()))
+    tree = ET.fromstring(generated(static()))
     node = tree.find(xpath)
     assert node is not None
     if attribute:
@@ -279,20 +225,20 @@ def test_refuse_unknown_component_or_property_even_beside_valid_ones(xpath: str)
     rejected(ET.tostring(tree))
 
 
-def test_refuse_authored_even_when_only_in_an_event_config() -> None:
-    assert rejected(generated(authored())).code == "COMPOSE_AUTHORED_UNSUPPORTED"
-    tree = ET.fromstring(generated(plan()))
-    node = tree.find(".//JSR223PostProcessor")
-    record = config(node)
-    record["extensions"]["helpers"].append({"id": "PRIVATE"})
-    node.find("stringProp[@name='parameters']").text = base64.b64encode(
-        json.dumps(record).encode()).decode()
-    assert rejected(ET.tostring(tree)).code == "COMPOSE_AUTHORED_UNSUPPORTED"
+@pytest.mark.parametrize("tag", ["JSR223Sampler", "JSR223PreProcessor", "JSR223PostProcessor",
+                                 "SetupThreadGroup", "JSONPostProcessor"])
+def test_extra_runtime_component_never_survives_static_round_trip(tag: str) -> None:
+    tree = ET.fromstring(generated(static()))
+    branch = tree.find(".//HTTPSamplerProxy/../hashTree")
+    assert branch is not None
+    ET.SubElement(branch, tag, enabled="false", testname="PRIVATE")
+    ET.SubElement(branch, "hashTree")
+    assert rejected(ET.tostring(tree)).code == "COMPOSE_JMX_INVALID"
 
 
 def test_seeded_cookies_preserve_native_flags_and_locations_only_in_their_own_uc() -> None:
     one = replace(static(), initial_cookies=same_name_seeds())
-    two = replace(plan(), initial_cookies=(replace(same_name_seeds()[0], value="other"),))
+    two = replace(static(), initial_cookies=(replace(same_name_seeds()[0], value="other"),))
     branch = composed(one, two)[0][1]
     assert not branch.findall("CookieManager")
     for subtree, model in [(branch[1], one), (branch[5], two)]:
@@ -301,43 +247,15 @@ def test_seeded_cookies_preserve_native_flags_and_locations_only_in_their_own_uc
     assert b"SYNTHETIC_ROOT_COOKIE" not in ET.tostring(branch[5])
 
 
-def script_fields(data: bytes) -> list[tuple[str, str]]:
-    return [(prop(n, "parameters"), prop(n, "script")) for n in ET.fromstring(data).iter()
-            if n.tag.startswith("JSR223")]
-
-
-@pytest.mark.parametrize("candidate", [
-    headers(), correlation(), plan(variable({"kind": "generated", "generator": "uuid"})),
-    plan({**variable({"kind": "generated", "generator": "integer",
-         "minimum": -(2**63), "maximum": 2**63 - 1}), "value_type": "integer"}),
-    plan({**variable({"kind": "literal", "value": Decimal("1E-10000")}),
-          "value_type": "number", "change_id": "actual-1"}),
-])
-def test_non_external_configs_and_scripts_are_byte_for_byte_preserved(
-    candidate: RequestPlan, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def forbidden(*_: object, **__: object) -> None:
-        pytest.fail("Composition must not run a process or access the network")
-    first, other = generated(candidate), generated(static())
-    monkeypatch.setattr(subprocess, "Popen", forbidden)
-    monkeypatch.setattr(socket.socket, "connect", forbidden)
-    inputs = [(FIRST, first), (SECOND, other)]
-    composed_bytes = compose_jmx(inputs)
-    assert composed_bytes == compose_jmx(inputs)
-    assert script_fields(composed_bytes) == script_fields(first)
-
-
 @pytest.mark.parametrize("data", [b"<broken", b"<x/>", b"<x>" * 50 + b"</x>" * 50])
 def test_depth_and_malformed_xml_are_value_free(data: bytes) -> None:
     err = rejected(data)
     assert err.code == ("COMPOSE_LIMIT" if data.startswith(b"<x>") else "COMPOSE_JMX_INVALID")
 
 
-@pytest.mark.parametrize("data,code", [(b"PRIVATE malformed data", "COMPOSE_JMX_INVALID"),
-                                       (generated(authored()), "COMPOSE_AUTHORED_UNSUPPORTED")])
-def test_failed_second_input_identified_only_by_ordinal(data: bytes, code: str) -> None:
-    err = rejected(data)
-    assert err.code == code
+def test_failed_second_input_identified_only_by_ordinal() -> None:
+    err = rejected(b"PRIVATE malformed data")
+    assert err.code == "COMPOSE_JMX_INVALID"
     assert str(err) == "JMeter composition is blocked for UC input #2."
 
 
@@ -350,14 +268,11 @@ def test_aggregate_budget_is_checked_before_parsing(monkeypatch: pytest.MonkeyPa
 
 
 def test_expanded_output_budget_is_checked_independently(monkeypatch: pytest.MonkeyPatch) -> None:
-    candidate = plan(external())
-    declarations = tuple({**external(key=f"k{i}"), "id": f"v{i}", "name": f"val{i}"}
-                         for i in range(64))
-    candidate = replace(candidate, runtime=replace(candidate.runtime, variables=declarations))
-    data = generated(candidate)
+    data = generated(static())
     inputs = [(FIRST, data), (SECOND, data)]
-    assert len(compose_jmx(inputs)) > 2 * len(data)
-    monkeypatch.setattr(jmeter, "MAX_GENERATED_BYTES", 2 * len(data))
+    size = len(compose_jmx(inputs))
+    assert size > len(data)
+    monkeypatch.setattr(jmeter, "MAX_GENERATED_BYTES", size - 1)
     with pytest.raises(Har2LoadError) as err:
         compose_jmx(inputs)
     assert err.value.code == "COMPOSE_LIMIT" and err.value.exit_code == 3

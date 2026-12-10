@@ -10,6 +10,7 @@ import re
 from copy import deepcopy
 from dataclasses import dataclass
 from decimal import Decimal
+from hashlib import sha256
 from typing import NoReturn, Self, cast
 from urllib.parse import urlsplit
 
@@ -18,7 +19,7 @@ from har2load.binding_locations import BindingLocations
 from har2load.change_diagnostics import lookup as _lookup
 from har2load.domain import Capture, Exchange, Grouping, Har2LoadError, JSONValue
 from har2load.extensions import TargetExtensions
-from har2load.parameters import ParameterModel
+from har2load.parameters import MAX_BINDINGS, ParameterModel
 from har2load.serialization import canonical_bytes
 
 _MAX_AUTHOR = 128
@@ -39,6 +40,7 @@ _CHOICES = {
 }
 _CHANGE_KEYS = {"schema_version", "change_id", "base_revision", "author", "rationale",
                 "evidence", "operations"}
+_BASE_PINS = {"base_model_sha256", "base_capture_sha256"}
 _REFERENCE_KEYS = {"exchange_id", "location"}
 _NATIVE_SCHEMAS = ("1.5", jmeter_layout.LAYOUT_SCHEMA)
 _RUNTIME_SCHEMAS = ("1.4", *_NATIVE_SCHEMAS)
@@ -144,13 +146,20 @@ def _operation(value: JSONValue) -> None:
 
 def _change_document(value: JSONValue) -> dict[str, JSONValue]:
     document = _object(value)
-    _require(document.keys() == _CHANGE_KEYS and document["schema_version"] == "1.0")
+    _require(document.keys() in (_CHANGE_KEYS, _CHANGE_KEYS | _BASE_PINS)
+             and document["schema_version"] == "1.0")
+    for key in _BASE_PINS & document.keys():
+        pin = document[key]
+        _require(isinstance(pin, str) and re.fullmatch(r"[a-f0-9]{64}", pin) is not None)
     _identifier(document["change_id"])
     _integer(document["base_revision"], 1)
     _text(document["author"], _MAX_AUTHOR)
     _text(document["rationale"], _MAX_RATIONALE)
     evidence, operations = _array(document["evidence"]), _array(document["operations"])
-    _require(0 < len(evidence) <= _MAX_EVIDENCE and 0 < len(operations) <= _MAX_OPERATIONS)
+    _require(0 < len(evidence) <= _MAX_EVIDENCE and 0 < len(operations) <= MAX_BINDINGS)
+    if len(operations) > _MAX_OPERATIONS:
+        _require(all(isinstance(op, dict) and op.get("op") == "upsert_binding"
+                     for op in operations))
     for index, item in enumerate(evidence):
         with change_diagnostics.parsing(f"/evidence/{index}"):
             reference = _object(item)
@@ -469,6 +478,12 @@ class ScenarioEditor:
                  and validated.base_revision == change.base_revision)
         if validated.base_revision != scenario["revision"]:
             raise Har2LoadError("CHANGE_STALE", "Change base revision is stale.", 4)
+        if "base_capture_sha256" in validated.document and (
+                validated.document["base_capture_sha256"] != capture.sha256
+                or validated.document["base_model_sha256"] != sha256(
+                    canonical_bytes(scenario)).hexdigest()):
+            raise Har2LoadError("CHANGE_BASE_PIN_MISMATCH",
+                                "Change does not match the pinned capture and model.", 4)
         source = _Source(capture)
         change_diagnostics.verify_evidence(_array(validated.document["evidence"]), source.exchanges)
         result = deepcopy(scenario)

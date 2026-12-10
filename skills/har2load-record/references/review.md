@@ -29,8 +29,10 @@
    verify the published files against the pinned bytes. The CLI pins the byte
    length and SHA-256 of `raw.har` when it acknowledges the stop receipt after
    the native flush. This identifies the file; it does not prove body completeness. A
-   `review_required` result with no assignments has neither map nor annotated
-   file: verify the available digests and leave attribution open. Check status and
+   `review_required` result with no assignments has neither `steps.json` nor
+   `annotated.har`. A tagged recording still publishes `tf-map.json` and
+   `tf_map_sha256`; verify and retain them. Empty entry lists are not exchange
+   assignments. Leave attribution open. Check status and
    counts; `review_required` needs reconciliation and `recorded` is not business
    acceptance. Abort, missing manifest, or partial files: preserve the attempt
    as incomplete. Do not overwrite or finish it manually as if the recorder succeeded.
@@ -109,7 +111,8 @@
    inspection permission. Return `ready for handoff`, `incomplete capture`, or
    `owner decision needed`, with the specific step and gap. This is capture
    acceptance, not proof of JMX/VuGen correctness or permission to run load.
-6. **Fiddler Classic (Windows):** Export the full annotated copy offline:
+6. **Optional additional full-capture preview:** Only when requested and
+   compatible with the exporter, export the full annotated copy offline:
 
    ```sh
    har2load export saz annotated.har --check
@@ -128,8 +131,17 @@
    Report missing responses separately from missing bodies and check the indexed
    qualifications in `har2load-review.json` before handoff.
    If only an older CLI is available, offer manual local HAR import.
-   Verify order, comments on at least two steps, retained uploads and background
-   traffic. For the coloured review use the six Classic colour marks in order:
+   For a commented archive compare **every** final HAR `log.entries[i].comment`
+   to `ui-comments` in `raw/<padded i+1>_m.xml` (check `Session` SID too).
+   Require one nonblank, exactly equal label for each retained session; missing
+   labels on both sides are not a match. Verify archive/source hashes, row count,
+   session order, retained uploads and background traffic. If available, use
+   `verify_saz_comments.py` from the installed `har2load` authoring skill for
+   this offline gate. If any row differs or the check was not done, report
+   incomplete, not ready. When passing a subset downstream, start selection
+   from the verified annotated HAR with the approved language, not `raw.har`;
+   preserve standard comments through any HTTP/1 conversion.
+   For the coloured review use the six Classic colour marks in order:
    Red, Blue, Gold, Green, Orange, Purple, then Red again. Skip the separate
    strikeout mark; do not infer colour from the menu item's position or shortcut.
    The native marks use text colour (`ui-color`) and `ui-bold=user-marked`, not

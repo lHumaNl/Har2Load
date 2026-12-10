@@ -10,9 +10,8 @@ from har2load import jmeter_arguments as arguments
 from har2load.domain import JSONValue
 from har2load.generation_types import NativeRequest
 from har2load.jmeter_environment_services import EnvironmentRejected, ref
-from har2load.jmeter_native_runtime import field_name
+from har2load.jmeter_native_runtime import ENCODING_UNSUPPORTED, field_name
 from har2load.jmeter_runtime import RuntimeRejected
-from har2load.runtime_sources import MAX_GENERATED_INTEGER, MIN_GENERATED_INTEGER
 from har2load.runtime_types import (
     MAX_RUNTIME_FIELD_BYTES,
     MAX_RUNTIME_VALUE_BYTES,
@@ -24,24 +23,29 @@ from har2load.runtime_types import (
 
 _INVALID = "JMETER_ENVIRONMENT_PLAN_INVALID"
 _LIMIT = "JMETER_RUNTIME_VALUE_LIMIT"
-_UUID_BYTES = len("00000000-0000-0000-0000-000000000000")
 # JMeter 5.5 FunctionParser removes escapes before $, comma and backslash. A
 # trailing backslash can also swallow a generated reference at a segment boundary.
 _META = re.compile(r"\$\{|\\(?:[$,\\]|\Z)")
 type _Part = str | RuntimeSlot
 
 
+class UnsupportedBinding(EnvironmentRejected):
+    def __init__(self, slot: RuntimeSlot) -> None:
+        super().__init__(ENCODING_UNSUPPORTED)
+        self.entity_id = slot.binding_id
+
+
 def variable(name: str, encoding: str) -> str:
     """Return the producer's bare key; never compile a function as a plain variable reference."""
-    if encoding == "text" and name.startswith("__"):
-        raise EnvironmentRejected("JMETER_NATIVE_NAME_RESERVED")
     try:
         return field_name(name, encoding)
-    except RuntimeRejected:
-        raise EnvironmentRejected(_INVALID) from None
+    except RuntimeRejected as error:
+        raise EnvironmentRejected(str(error)) from None
 
 
 def _reference(slot: RuntimeSlot, names: dict[str, str], encoding: str) -> str:
+    if encoding != "text":
+        raise UnsupportedBinding(slot)
     return ref(variable(names.get(slot.variable_id, ""), encoding))
 
 
@@ -67,34 +71,17 @@ def _normalized(value: RuntimeTemplate) -> tuple[_Part, ...]:
     return tuple(parts)
 
 
-def _generated_size(source: dict[str, JSONValue]) -> int:
-    if source.get("generator") == "uuid":
-        return _UUID_BYTES
-    if source.get("generator") == "integer":
-        low, high = source.get("minimum"), source.get("maximum")
-        if (type(low) is int and type(high) is int
-                and MIN_GENERATED_INTEGER <= low <= high <= MAX_GENERATED_INTEGER):
-            return max(len(str(low)), len(str(high)))
-    if source.get("generator") == "string":
-        alphabet, length = source.get("alphabet"), source.get("length")
-        if isinstance(alphabet, str) and alphabet.isascii() and type(length) is int and length >= 0:
-            return min(length, MAX_RUNTIME_VALUE_BYTES)
-    return MAX_RUNTIME_VALUE_BYTES
-
-
 def _scalar_size(declaration: dict[str, JSONValue]) -> int:
     if declaration.get("value_type") == "boolean":
         return len("false")
     if declaration.get("value_type") == "null":
         return len("null")
     source = declaration.get("source")
-    if isinstance(source, dict) and source.get("kind") == "generated":
-        return _generated_size(source)
     if isinstance(source, dict) and source.get("kind") == "literal":
         literal = source.get("value")
         if isinstance(literal, str) and declaration.get("value_type") == "string":
             try:
-                return min(len(literal.encode("utf-8")), MAX_RUNTIME_VALUE_BYTES)
+                return len(literal.encode("utf-8"))
             except UnicodeEncodeError:
                 raise EnvironmentRejected("JMETER_RUNTIME_ENCODING_UNSUPPORTED") from None
     # A recorded example or editable external initial_value is never a runtime maximum.
@@ -117,8 +104,9 @@ class FieldBounds:
             return len(part.encode("utf-8"))
         raw = self._limits.get(part.variable_id, MAX_RUNTIME_VALUE_BYTES)
         if part.encoding == "json":
-            # Includes quoted failure markers, even for numeric/boolean/null declarations.
-            return 6 * raw + 2
+            # Native substitution does not JSON-escape. Strings use surrounding literal
+            # quotes; for numbers the extractor's failure default includes those quotes.
+            return raw + len('""')
         if part.encoding in {"path", "form"}:
             return 3 * raw  # One %HH per UTF-8 byte under either form codec.
         return raw
@@ -176,7 +164,7 @@ def _row(parts: list[_Part], source: str, pair: tuple[str, str],
             and slot.encoding == "form"):
         raise arguments._KeepRaw("raw_runtime_template")
     # Native Parameters owns encoding once, including its '*'/'~' convention.
-    # Raw fields, in contrast, interpolate the producer's pre-encoded form key.
+    # There is no raw fallback for a slot that needs this encoding.
     return arguments._row(pair[0], _reference(slot, names, "text"))
 
 
@@ -252,23 +240,37 @@ def _replace(sampler: ET.Element, prepared: ET.Element, path: str) -> None:
     sampler.extend(prepared)
 
 
+def _literal_path(url: RuntimeTemplate, *, omit_query: bool) -> str:
+    parts = []
+    for part in url.parts:
+        if isinstance(part, RuntimeSlot):
+            raise UnsupportedBinding(part)
+        prefix, sep, _ = part.partition("?")
+        parts.append(prefix if omit_query else part)
+        if omit_query and sep:
+            break
+    path = template(RuntimeTemplate(tuple(parts)), {})
+    if not path.startswith("/"):
+        raise EnvironmentRejected(_INVALID)
+    return path
+
+
 def render(sampler: ET.Element, request: NativeRequest, relative: RuntimeRequest,
            names: dict[str, str], mode: str, *, budget: arguments.NodeBudget | None = None,
            bounds: FieldBounds = _UNKNOWN, direct_json: dict[str, str] | None = None) -> str:
     """Install path/body/table only. Optional node budget is headroom above the full raw layout."""
     if mode not in {"auto", "editable", "raw"}:
         raise EnvironmentRejected("JMETER_ARGUMENT_MODE_INVALID")
-    path = template(relative.url, names, bounds=bounds)
-    if request.id != relative.id or not path.startswith("/"):
-        raise EnvironmentRejected(_INVALID)
-    body = (template(relative.body, names, bounds=bounds, direct_json=direct_json)
-            if relative.body is not None else None)
-    if (request.body is None) != (body is None):
+    if request.id != relative.id or (request.body is None) != (relative.body is None):
         raise EnvironmentRejected(_INVALID)
     prepared = ET.Element("HTTPSamplerProxy")
-    jmeter._body(prepared, None if body is None else body.encode("utf-8"))
+    # Reserve the raw layout's exact node count, without rendering a raw form substitution.
+    jmeter._body(prepared, None if relative.body is None else b"")
     representation = _representation(prepared, request, relative, names, mode, budget, bounds)
-    if representation == "editable" and request.method == "GET":
-        path = path.partition("?")[0]
+    editable = representation == "editable"
+    path = _literal_path(relative.url, omit_query=editable and request.method == "GET")
+    if not editable and relative.body is not None:
+        body = template(relative.body, names, bounds=bounds, direct_json=direct_json)
+        arguments._required(prepared, ".//stringProp[@name='Argument.value']").text = body
     _replace(sampler, prepared, path)
     return representation

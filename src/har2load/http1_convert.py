@@ -122,6 +122,13 @@ def convert_http1(source: Path, output: Path | None) -> Obj:
     return result
 
 
+def verify_http1_derivation(original: bytes, converted: bytes) -> None:
+    """Prove an exact conversion before reusing original HAR entry indices (not header indices)."""
+    if _render_checked(original, _analyze(original)) != converted:
+        raise Har2LoadError("HTTP1_DERIVATION_MISMATCH",
+                            "Imported HAR is not the exact conversion of the supplied file.", 3)
+
+
 def _render_checked(raw: bytes, audit: _Audit) -> bytes | None:
     if audit.blockers.counts:
         return None

@@ -10,7 +10,8 @@ import pytest
 from har2load.application import Application
 
 
-def setup(tmp_path, *, abi=True, targets=("jmeter", "loadrunner"), helpers=True):
+def setup(tmp_path, *, abi=True, targets=("jmeter", "loadrunner"), helpers=True,
+          jmeter_abi="scalar_body_v1"):
     app = Application()
     source = tmp_path / "synthetic.har"
     source.write_text(json.dumps({"log": {"entries": [{"request": {
@@ -25,7 +26,7 @@ def setup(tmp_path, *, abi=True, targets=("jmeter", "loadrunner"), helpers=True)
                   "source": "// Synthetic body, not captured source.\n", "depends_on": [],
                   "dependencies": [], "side_effects": [], "purpose": "Synthetic ABI acceptance"}
         if abi:
-            common["runtime_abi"] = "scalar_body_v1"
+            common["runtime_abi"] = jmeter_abi if target == "jmeter" else "scalar_body_v1"
         helper_ids = [f"{target}_first", f"{target}_second"] if helpers else []
         for identifier in helper_ids:
             operations.append({"op": "upsert_helper", "helper": {
@@ -35,8 +36,10 @@ def setup(tmp_path, *, abi=True, targets=("jmeter", "loadrunner"), helpers=True)
             **common, "id": target + "_block", "behavior_id": "synthetic_behavior",
             "placement": {"event": "before_request", "exchange_id": exchange}, "order": 0,
             "inputs": [], "outputs": [], "helper_calls": helper_ids,
-            "failure_policy": "mark_error_and_continue",
-            "failed_input_policy": "skip_and_mark_outputs", "reset_outputs": True}})
+            **({"failure_policy": "author_managed", "failed_input_policy": "author_managed",
+                "reset_outputs": False} if common.get("runtime_abi") == "jmeter_local_groovy_v1"
+               else {"failure_policy": "mark_error_and_continue",
+                     "failed_input_policy": "skip_and_mark_outputs", "reset_outputs": True})}})
     changes = tmp_path / "authored.json"
     changes.write_text(json.dumps({"schema_version": "1.0", "change_id": "authored",
         "base_revision": 1, "author": "fixture", "rationale": "Explicit authored ABI",
@@ -79,7 +82,6 @@ def test_c_locator_oracle_rejects_marker_in_another_function_or_in_only_a_call()
 
 def assert_real_locators(output, rows):
     paths = {}
-    root = ET.fromstring((output / "jmeter/scenario.jmx").read_bytes())
 
     def walk(branch, prefix):
         elements = list(branch)
@@ -88,7 +90,9 @@ def assert_real_locators(output, rows):
             paths[path] = node.tag
             walk(children, path)
 
-    walk(root.find("hashTree"), ())
+    jmx = output / "jmeter/scenario.jmx"
+    if jmx.exists():
+        walk(ET.parse(jmx).find("hashTree"), ())
     for row in rows:
         if row.get("status") != "generated":
             continue
@@ -102,7 +106,7 @@ def assert_real_locators(output, rows):
             assert_c_locator(text, locator)
 
 
-def test_opted_in_output_free_blocks_and_helper_maps_are_generated_once(tmp_path, monkeypatch):
+def test_scalar_body_blocks_and_helper_maps_are_loadrunner_only(tmp_path, monkeypatch):
     app, workspace = setup(tmp_path)
     before = tree(workspace)
 
@@ -113,26 +117,28 @@ def test_opted_in_output_free_blocks_and_helper_maps_are_generated_once(tmp_path
     monkeypatch.setattr("socket.socket", forbidden)
     output = tmp_path / "generated"
     result = app.generate(workspace, output=output)
-    assert result["status"] == "ok", result
+    assert result["data"]["generation_status"] == "partial", result
+    assert result["data"]["targets"]["jmeter"]["status"] == "blocked"
+    assert not (output / "jmeter").exists()
     report = json.loads((output / "report.json").read_bytes())
     assert report["report_schema_version"] == "1.7"
     assert report["generation"]["profile"] == "authored_scalar_runtime_v1"
     assert report["generation"]["native_status_policy"] == "markers_only_native_status_v1"
     assert report["generation"]["output_commit_policy"] == "per_output_validated_v1"
     assert_real_locators(output, report["source_map"])
-    for target in ("jmeter", "loadrunner"):
-        assert report["targets"][target]["profile_version"] == "4"
-        assert report["targets"][target]["output_commit_policy"] == "per_output_validated_v1"
-        rows = [r for r in report["source_map"] if r["target"] == target]
-        calls = [r for r in rows if r["kind"] == "helper_call"]
-        assert {r["helper_id"] for r in calls} == {target + "_first", target + "_second"}
-        assert len(calls) == 2
-        for kind, count in (("code_block", 1), ("reset_outputs", 1), ("helper_definition", 2)):
-            assert len([r for r in rows if r["kind"] == kind]) == count
-        for row in rows:
-            assert row["artifact_sha256"] == hashlib.sha256(
-                (output / row["artifact"]).read_bytes()).hexdigest()
-        assert report["targets"][target]["native_validation"] == "not_run"
+    target = "loadrunner"
+    assert report["targets"][target]["profile_version"] == "4"
+    assert report["targets"][target]["output_commit_policy"] == "per_output_validated_v1"
+    rows = [r for r in report["source_map"] if r["target"] == target]
+    calls = [r for r in rows if r["kind"] == "helper_call"]
+    assert {r["helper_id"] for r in calls} == {target + "_first", target + "_second"}
+    assert len(calls) == 2
+    for kind, count in (("code_block", 1), ("reset_outputs", 1), ("helper_definition", 2)):
+        assert len([r for r in rows if r["kind"] == kind]) == count
+    for row in rows:
+        assert row["artifact_sha256"] == hashlib.sha256(
+            (output / row["artifact"]).read_bytes()).hexdigest()
+    assert report["targets"][target]["native_validation"] == "not_run"
     assert tree(workspace) == before
     assert app.generate(workspace, revision=1)["data"]["profile"] == "static_literals_v1"
 
@@ -148,7 +154,8 @@ def test_absent_abi_never_implicitly_enables_old_source(tmp_path):
 
 
 def test_missing_counterpart_blocks_only_that_target(tmp_path):
-    app, workspace = setup(tmp_path, targets=("jmeter",), helpers=False)
+    app, workspace = setup(tmp_path, targets=("jmeter",), helpers=False,
+                           jmeter_abi="jmeter_local_groovy_v1")
     output = tmp_path / "partial"
     result = app.generate(workspace, output=output)
     assert result["status"] == "error"
@@ -176,18 +183,18 @@ def authored(record):
 def test_removed_helper_call_preserves_removed_row_and_emits_unused_definition(tmp_path):
     app, workspace = setup(tmp_path)
     block = next(b for b in app.store.load(workspace).scenario["target_extensions"]["blocks"]
-                 if b["target"] == "jmeter")
+                 if b["target"] == "loadrunner")
     edit(app, workspace, tmp_path / "remove-call.json", [{"op": "upsert_code_block", "block": {
-        **authored(block), "helper_calls": ["jmeter_first"]}}])
+        **authored(block), "helper_calls": ["loadrunner_first"]}}])
     output = tmp_path / "generated"
-    assert app.generate(workspace, output=output)["status"] == "ok"
+    assert app.generate(workspace, output=output)["data"]["generation_status"] == "partial"
     rows = json.loads((output / "report.json").read_bytes())["source_map"]
     removed = [r for r in rows if r["kind"] == "helper_call"
-               and r.get("helper_id") == "jmeter_second"]
+               and r.get("helper_id") == "loadrunner_second"]
     assert len(removed) == 1 and removed[0]["disposition"] == "removed"
     assert removed[0]["artifact"] is None
     definition = [r for r in rows if r["kind"] == "helper_definition"
-                  and r["entity_id"] == "jmeter_second"]
+                  and r["entity_id"] == "loadrunner_second"]
     assert len(definition) == 1 and definition[0]["status"] == "generated"
     assert definition[0]["declaration_disposition"] == "unused"
 
@@ -199,16 +206,18 @@ def test_helper_only_models_emit_unused_definitions_and_retarget_history(tmp_pat
                   for b in model["target_extensions"]["blocks"]]
     edit(app, workspace, tmp_path / "helpers-only.json", operations)
     output = tmp_path / "helpers-generated"
-    assert app.generate(workspace, output=output)["status"] == "ok"
+    assert app.generate(workspace, output=output)["data"]["generation_status"] == "partial"
     document = json.loads((output / "report.json").read_bytes())
     definitions = [r for r in document["source_map"] if r["kind"] == "helper_definition"]
     assert len(definitions) == 4
-    assert all(r["declaration_disposition"] == "unused" for r in definitions)
+    assert all(r["declaration_disposition"] == "unused" for r in definitions
+               if r["target"] == "loadrunner")
+    assert all(r["artifact"] is None for r in definitions if r["target"] == "jmeter")
     helper = next(h for h in model["target_extensions"]["helpers"] if h["id"] == "jmeter_first")
     edit(app, workspace, tmp_path / "retarget-helper.json", [{"op": "upsert_helper", "helper": {
         **authored(helper), "target": "loadrunner", "language": "c"}}])
     output = tmp_path / "retargeted-generated"
-    assert app.generate(workspace, output=output)["status"] == "ok"
+    assert app.generate(workspace, output=output)["data"]["generation_status"] == "partial"
     rows = json.loads((output / "report.json").read_bytes())["source_map"]
     definitions = [r for r in rows if r["kind"] == "helper_definition"
                    and r["entity_id"] == "jmeter_first"]

@@ -5,13 +5,13 @@ Contents: [Changeset](#complete-minimal-changeset) ·
 
 Use the current workspace's IDs and chosen representations, not copied IDs or
 offsets from another HAR. Inspect the model and concrete producer/consumer locations
-before editing. This reference covers the 0.11 scalar baseline; unsupported native
+before editing. A valid model is not a promise of generation; unsupported native
 components/selectors must not be disguised as supported declarations.
 
 ## Complete minimal changeset
 
-This executable-contract example assumes revision 1, a producer response header
-`X-Token`, and a later JSON request with an existing string at `/token`. Replace
+This example assumes revision 1, a producer JSON body with a string `token`
+and a later JSON request with an existing string at `/token`. Replace
 `PRODUCER_ID` and `CONSUMER_ID` with actual IDs. Choose a unique stable change ID,
 real author, accurate rationale and relevant evidence; do not apply an example
 unchanged to unrelated traffic. Names here have no special business semantics.
@@ -22,12 +22,12 @@ unchanged to unrelated traffic. Names here have no special business semantics.
   "change_id": "correlate-token-001",
   "base_revision": 1,
   "author": "har2load-agent",
-  "rationale": "Reuse the declared producer header at the confirmed consumer location",
-  "evidence": [{"exchange_id": "PRODUCER_ID", "location": "/response/headers/0"}],
+  "rationale": "Reuse the producer's JSON token at the confirmed consumer location",
+  "evidence": [{"exchange_id": "PRODUCER_ID", "location": "/response/content/text"}],
   "operations": [
     {"op": "upsert_extractor", "extractor": {
-      "id": "ext_token", "exchange_id": "PRODUCER_ID", "area": "response_headers",
-      "selector": {"dialect": "name_v1", "name": "X-Token"},
+      "id": "ext_token", "exchange_id": "PRODUCER_ID", "area": "response_body",
+      "selector": {"dialect": "json_path_subset_v1", "expression": "$.token"},
       "cardinality": "exactly_one", "allow_empty": false,
       "on_failure": "mark_error_and_continue"
     }},
@@ -96,6 +96,18 @@ workspace path or globally substituting IDs.
 
 ## Selectors, types and bindings
 
+**Two ways to find consumers, one way to apply.** For a known consumer, author
+its typed binding directly. For many uses of one extracted ID, prefer
+[the file-based binding plan](cli.md#bulk-bindings): one reviewed rule expands into
+explicit operations. Use `analyze`/`inspect` for other candidates. A match,
+even for a long UUID, does not prove identity:
+check producer order, session, field role and exact location. If `orderId`
+and `page` both contain `1`, only bind the order ID. Review included/excluded
+locations and bounded search coverage; do not claim all uses were found when
+coverage is partial. Validate the batch, apply within scope and verify the
+generated consumer references. Never find-and-replace across JMX/XML, HAR,
+or all matching request text; there is no wildcard at native runtime.
+
 - Body JSON: `area: response_body`, selector
   `{"dialect":"json_path_subset_v1","expression":"$.order.id"}`. Only scalar paths,
   canonical array indices and JSON bracket keys; no wildcard/filter/full JSONPath.
@@ -104,7 +116,7 @@ workspace path or globally substituting IDs.
   literal strings (up to 64 Unicode alphanumerics, spaces, `.`, `,`, `_`, `-`). Limit: 256
   characters, 64 steps, 10,000 visits. Conditions can be nested across arrays. Check one
   observed match of the intended scalar type. No scripts, regex, `${...}` or automatic
-  predicate discovery. Eligible ordinary native JMeter only; strict JMeter and C block.
+   predicate discovery. Eligible native JMeter only; LoadRunner blocks this dialect.
 - Random single scalar: `{"cardinality":"random_one","selector":{"dialect":"json_path_candidates_v1","expression":"$.items[*].id"}}`
   on a response-body extractor (no `occurrence`). Use an equality filter instead
   of `[*]` when only a subset is eligible. `match_count` counts candidate values;
@@ -120,11 +132,16 @@ workspace path or globally substituting IDs.
   need not update `_ALL`. If a stale/empty value would be harmful, clarify the
   required behavior instead of promising a reset or substituting a JSON array.
 - Body boundaries: selector `{"dialect":"boundary_v1","left":"<id>","right":"</id>"}`.
-  Match literal nonempty boundaries, left-to-right nearest non-overlapping pairs.
+  The recorded check uses nearest non-overlapping pairs. For JMeter, an eligible
+  string, `allow_empty: true` and explicit occurrence 1 use a native Boundary
+  Extractor. Other occurrences are not equivalent for nested delimiters.
 - Response headers: `name_v1`, ASCII token name 1–256 characters, case-insensitive.
   Values stay strings; numeric-looking text is not coerced. Use exactly-one or
-  `cardinality: occurrence` with explicit **one-based** `occurrence`. Native capture
+  `cardinality: occurrence` with explicit **one-based** `occurrence`. LoadRunner capture
   is bounded (1 MiB, 1000 fields, selected ASCII value 64 KiB); trim only edge SP/HTAB.
+  In JMeter, eligible literal header names with an explicit one-based occurrence
+  and `allow_empty: true` use a native Regular Expression Extractor. This does
+  not enable arbitrary user regex, enforce uniqueness or reject empty matches.
 - Recorded `response_cookies/name_v1` checks exist, but native cookie extraction
   remains unsupported. Use the native jar for ordinary sessions. Selecting a whole
   `Set-Cookie` header is not extracting a cookie value.
@@ -142,25 +159,27 @@ workspace path or globally substituting IDs.
 Choose initialization separately from visibility/reset. Session scope resets at
 `session_start`, iteration at `iteration_start`, request at `before_request`.
 Extracted variables initialize `after_response` at their own producer and use
-session/iteration scope. A producer attempt resets its outputs; unrelated responses
-do not. Initializers repeat on each declared event, not each binding read.
+session/iteration scope. These fields describe model intent. JMeter does not add
+reset processors; a skipped producer need not change its export.
 
 Use literal only for an intentional constant. Native external input is
 `{"kind":"external","key":"API_TOKEN","allow_empty":false}` with optional explicit
 string `initial_value` in scenario 1.5. Never infer an initial from captured secrets
-or read environment/secrets files during preparation. Missing values become markers
-at runtime, not fabricated valid inputs or a new automatic stop policy.
+or read environment/secrets files during preparation. In JMeter only an explicitly
+seeded constant string at session or iteration start can be represented as a
+Test Plan UDV named by `source.key`. Variables sharing that key use one UDV;
+consumers use `${API_TOKEN}` for key `API_TOKEN`, not an alias. An absent seed,
+disallowed empty value, non-string, `${` expression, backslash or other unsafe
+literal blocks. Do not invent a value or relax a declaration to get past a blocker.
 
-Supported generated sources are integer, string, uuid, utc_datetime and
+The model's generated sources are integer, string, uuid, utc_datetime and
 utc_date_range; consult the installed tool's matching contract for their required
 bounds/formats rather than guessing fields. These are event-driven runtime sources,
-not preparation-time random values or CSV datasets. Keep declared initial native
-strings and generated sources distinct. JMeter UDV literals need its documented
-encoding; do not paste `${...}` as an executable native function accidentally.
+not preparation-time random values or CSV datasets. Do not promise these as
+JMeter features or paste `${...}` functions into a literal.
 
-Keep marker-only status: `ERROR_<name>`, value-free diagnostics and continuation;
-no generated correlation assertion or forced native transaction result. Good
-independent outputs survive another failure. Recorded `validate` failures must be
+Do not force a native transaction result. Check JMeter's native default at the
+producer, not a simulator's assumed failure state. Recorded `validate` failures must be
 explained/fixed, not hidden by deleting declarations or switching `allow_empty`.
 Unavailable recorded evidence remains unverified, not a matched check.
 
@@ -198,3 +217,29 @@ the recorded exchanges in this declaration. The [JMX-07 transfer plan](jmeter-co
 selects prerequisite exchange IDs from this pinned layout; it is not a changeset
 and does not migrate the workspace. Do not remove modeled producers or bindings
 to force a replacement. A donor HTTP call is not a modeled extractor.
+
+### Named fragments within one recorded UC
+
+For **any** input HAR, add the optional `fragments` array to the ordinary
+`set_jmeter_layout` declaration. For the example above:
+
+```json
+"fragments": [
+  {"name":"TF_Auth","prerequisites":["LOGIN_ID"]},
+  {"name":"TF_UC1.3","steps":["fill","save"]}
+]
+```
+
+Prerequisite fragments list **exchange IDs**; business fragments list entire
+**major step IDs**, not exchange indices. Both lists partition the declared
+order exactly once. Up to 64 named fragments; each contains traffic. Multiple
+business TFs are allowed; assign any empty UI-only step alongside a nonempty
+step. Names are exact and distinct ignoring case. One `DebugTG` calls `MC_Auth`,
+then an aggregate business TC calls `MC_UC1.3` (and further business modules if
+declared). Each module targets its root `TF_…`; the thread and cookie jar are
+shared, auth is outside the business metric, and no HTTP is copied. This is
+neither multi-UC composition nor donor transfer; those commands cannot be used
+to rearrange a named layout.
+
+For a tagged recorder handoff see [the CLI recipe](cli.md#propose-named-fragments).
+Do not treat a step label, a timing gap, or an equal URL as a fragment assignment.

@@ -10,7 +10,13 @@ from har2load.domain import JSONValue
 from har2load.generation_types import NativeRequest
 from har2load.jmeter_arguments import NodeBudget
 from har2load.jmeter_environment_services import EnvironmentRejected
-from har2load.runtime_types import MAX_RUNTIME_FIELD_BYTES, RuntimePlan, RuntimeRequest, RuntimeSlot
+from har2load.runtime_types import (
+    MAX_RUNTIME_FIELD_BYTES,
+    MAX_RUNTIME_VALUE_BYTES,
+    RuntimePlan,
+    RuntimeRequest,
+    RuntimeSlot,
+)
 from har2load.runtime_types import RuntimeTemplate as T
 
 _FORM = (("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8"),)
@@ -20,11 +26,12 @@ _PATH = RuntimeSlot("b1", "v", "path")
 _VALUE = RuntimeSlot("b2", "v", "form")
 _TEXT = RuntimeSlot("b3", "v", "text")
 _JSON = RuntimeSlot("b4", "v", "json")
+_ENCODING_ERROR = "^JMETER_NATIVE_BINDING_ENCODING_UNSUPPORTED$"
 
 
 def _render(request: NativeRequest, url: T, body: T | None, mode: str,
             budget: NodeBudget | None = None) -> tuple[ET.Element, str]:
-    node = jmeter._sampler(ET.Element("hashTree"), request, "example", runtime_plan=True)
+    node = jmeter._sampler(ET.Element("hashTree"), request, "example")
     result = fields.render(node, request, RuntimeRequest(request.id, url, (), body), _NAMES, mode,
                            budget=budget)
     return ET.fromstring(jmeter._serialize(node)), result
@@ -47,45 +54,37 @@ def test_get_tables_use_only_typed_slots_and_keep_duplicate_order(mode: str) -> 
     # Native canonical '*%7E' is not the raw form codec's '%2A~'.
     query = "n%26=secret&n%26=*%7E&tail="
     req = NativeRequest("read", "g", "GET", _ORIGIN + "/api/old?" + query)
-    url = T(("/api/", _PATH, "?n%26=", _VALUE, "&n%26=*%7E&tail="))
+    url = T(("/api/old?n%26=", _VALUE, "&n%26=*%7E&tail="))
     node, result = _render(req, url, None, mode)
     assert result == "editable"
-    assert _prop(node, "HTTPSampler.path") == "/api/${H2L_field_path_Token}"
+    assert _prop(node, "HTTPSampler.path") == "/api/old"
     assert _prop(node, "HTTPSampler.postBodyRaw") == "false"
     assert _rows(node) == [("n&", "${Token}", "true"), ("n&", "*~", "true"), ("tail", "", "true")]
     assert b"secret" not in ET.tostring(node)
 
 
-@pytest.mark.parametrize(("mode", "result"), [
-    ("raw", "raw_requested"), ("auto", "editable"), ("editable", "editable"),
-])
-def test_post_keeps_query_in_path_and_does_not_double_encode_form(mode: str, result: str) -> None:
+@pytest.mark.parametrize("mode", ["auto", "editable"])
+def test_post_keeps_query_in_path_and_does_not_double_encode_form(mode: str) -> None:
     req = NativeRequest("write", "g", "POST", _ORIGIN + "/a?k=old", _FORM, b"key=old&key=a+b")
-    url = T(("/a?k=", _VALUE))
+    url = T(("/a?k=old",))
     body = T(("key=", _VALUE, "&key=a+b"))
     node, selected = _render(req, url, body, mode)
-    assert selected == result
-    assert _prop(node, "HTTPSampler.path") == "/a?k=${H2L_field_form_Token}"
-    if result == "editable":
-        assert _rows(node) == [("key", "${Token}", "true"), ("key", "a b", "true")]
-        assert _prop(node, "HTTPSampler.postBodyRaw") == "false"
-    else:
-        assert _rows(node) == [("", "key=${H2L_field_form_Token}&key=a+b", "false")]
-        assert _prop(node, "HTTPSampler.postBodyRaw") == "true"
+    assert selected == "editable"
+    assert _prop(node, "HTTPSampler.path") == "/a?k=old"
+    assert _rows(node) == [("key", "${Token}", "true"), ("key", "a b", "true")]
+    assert _prop(node, "HTTPSampler.postBodyRaw") == "false"
 
 
-@pytest.mark.parametrize(("mode", "result"), [
-    ("raw", "raw_requested"), ("auto", "raw_noncanonical"), ("editable", "editable"),
-])
-def test_noncanonical_raw_query_except_on_explicit_edit(mode: str, result: str) -> None:
+@pytest.mark.parametrize("mode", ["raw", "auto", "editable"])
+def test_noncanonical_bound_query_requires_native_parameter_encoding(mode: str) -> None:
     req = NativeRequest("r", "g", "GET", _ORIGIN + "/p?x=%20&x=old")
+    if mode != "editable":
+        with pytest.raises(EnvironmentRejected, match=_ENCODING_ERROR):
+            _render(req, T(("/p?x=%20&x=", _VALUE)), None, mode)
+        return
     node, selected = _render(req, T(("/p?x=%20&x=", _VALUE)), None, mode)
-    assert selected == result
-    if selected == "editable":
-        assert _rows(node) == [("x", " ", "true"), ("x", "${Token}", "true")]
-    else:
-        assert _prop(node, "HTTPSampler.path") == "/p?x=%20&x=${H2L_field_form_Token}"
-        assert not _rows(node)
+    assert selected == "editable"
+    assert _rows(node) == [("x", " ", "true"), ("x", "${Token}", "true")]
 
 
 def test_static_form_in_runtime_plan_gets_native_rows() -> None:
@@ -97,7 +96,6 @@ def test_static_form_in_runtime_plan_gets_native_rows() -> None:
 
 
 @pytest.mark.parametrize(("content_type", "body", "expected"), [
-    ("application/json", T(('{"item":', _JSON, "}")), '{"item":${H2L_field_json_Token}}'),
     ("text/plain", T(("one\r\n<&>", _TEXT, r"\n")), "one\r\n<&>${Token}\\n"),
     ("text/plain", T(("",)), ""),
 ])
@@ -139,13 +137,23 @@ def test_partial_text_binding_in_form_remains_raw_not_a_replaced_whole_value() -
     assert _rows(node) == [("", "x=first-${Token}", "false")]
 
 
-def test_output_bounds_include_substitution_expansion_and_preserve_node_on_rejection() -> None:
-    req = NativeRequest("r", "g", "POST", _ORIGIN + "/p", _FORM, b"x")
-    node = jmeter._sampler(ET.Element("hashTree"), req, "test", runtime_plan=True)
+def test_direct_json_measures_raw_scalar_plus_quotes_at_the_exact_field_limit() -> None:
+    req = NativeRequest("r", "g", "POST", _ORIGIN + "/p",
+                        (("Content-Type", "application/json"),), b"[]")
+    node = jmeter._sampler(ET.Element("hashTree"), req, "test")
+    # Three unknown scalars are within budget without a fictional JSON escape expansion.
+    prefix, suffix = '["', '",'
+    punctuation = len(prefix + suffix + ",,]")
+    padding = "a" * (MAX_RUNTIME_FIELD_BYTES - punctuation - 3 * (MAX_RUNTIME_VALUE_BYTES + 2))
+    rest = (_JSON, ",", _JSON, ",", _JSON, "]")
+    exact = RuntimeRequest("r", T(("/p",)), (), T((prefix + padding + suffix, *rest)))
+    assert fields.render(node, req, exact, _NAMES, "raw", direct_json={"v": "string"}) == (
+        "raw_requested")
+    assert _rows(node) == [("", f'["{padding}","${{Token}}","${{Token}}","${{Token}}"]', "false")]
     before = ET.tostring(node)
-    relative = RuntimeRequest("r", T(("/p",)), (), T((_JSON, _JSON, _JSON)))
+    over = RuntimeRequest("r", T(("/p",)), (), T((prefix + padding + "b" + suffix, *rest)))
     with pytest.raises(EnvironmentRejected, match="^JMETER_RUNTIME_VALUE_LIMIT$"):
-        fields.render(node, req, relative, _NAMES, "raw")
+        fields.render(node, req, over, _NAMES, "raw", direct_json={"v": "string"})
     assert ET.tostring(node) == before
     with pytest.raises(EnvironmentRejected, match="^JMETER_RUNTIME_VALUE_LIMIT$"):
         fields.template(T(("é" * (MAX_RUNTIME_FIELD_BYTES // 2 + 1),)), {})
@@ -162,7 +170,7 @@ def test_normalization_cannot_expand_a_get_past_the_field_budget() -> None:
 
 
 @pytest.mark.parametrize("method", ["GET", "POST"])
-def test_node_limit_keeps_full_raw_fields_and_charges_only_the_exact_delta(method: str) -> None:
+def test_node_limit_blocks_unencodable_raw_fallback_and_accepts_exact_table(method: str) -> None:
     get = method == "GET"
     source = "a=old&a=end"
     value = T(("a=", _VALUE, "&a=end"))
@@ -170,31 +178,30 @@ def test_node_limit_keeps_full_raw_fields_and_charges_only_the_exact_delta(metho
     req = NativeRequest("r", "g", method, _ORIGIN + ("/p?" + source if get else "/p?q=1"),
                         () if get else _FORM, None if get else source.encode())
     body = None if get else value
-    raw, _ = _render(req, relative, body, "raw")
     table, _ = _render(req, relative, body, "auto")
-    delta = sum(1 for _ in table.iter()) - sum(1 for _ in raw.iter())
+    # Headroom is relative to the raw HTTP Arguments rows (zero for GET, one for POST).
+    entries = table.findall(".//elementProp[@elementType='HTTPArgument']")
+    delta = sum(len(list(e.iter())) for e in entries) - (0 if get else len(list(entries[0].iter())))
     short = NodeBudget(delta - 1)
-    limited, result = _render(req, relative, body, "auto", short)
-    assert result == "raw_node_limit" and short.remaining == delta - 1
-    assert ET.tostring(limited) == ET.tostring(raw)
+    with pytest.raises(EnvironmentRejected, match="^JMETER_NATIVE_BINDING_ENCODING_UNSUPPORTED$"):
+        _render(req, relative, body, "auto", short)
+    assert short.remaining == delta - 1
     exact = NodeBudget(delta)
     complete, result = _render(req, relative, body, "auto", exact)
     assert result == "editable" and exact.remaining == 0
     assert ET.tostring(complete) == ET.tostring(table)
 
 
-@pytest.mark.parametrize(("encoding", "expected"), [
-    ("text", "Token"), ("json", "H2L_field_json_Token"), ("header", "H2L_field_header_Token"),
-    ("path", "H2L_field_path_Token"), ("form", "H2L_field_form_Token"),
-])
-def test_variable_lifecycle_keys(encoding: str, expected: str) -> None:
-    assert fields.variable("Token", encoding) == expected
+@pytest.mark.parametrize("encoding", ["json", "header", "path", "form"])
+def test_raw_reference_cannot_fabricate_derived_values(encoding: str) -> None:
+    with pytest.raises(EnvironmentRejected, match="^JMETER_NATIVE_BINDING_ENCODING_UNSUPPORTED$"):
+        fields.template(T((RuntimeSlot("binding", "v", encoding),)), _NAMES)
 
 
 @pytest.mark.parametrize(("name", "encoding", "code"), [
     ("x}secret", "text", "JMETER_ENVIRONMENT_PLAN_INVALID"),
     ("__time", "text", "JMETER_NATIVE_NAME_RESERVED"),
-    ("Token", "secret", "JMETER_ENVIRONMENT_PLAN_INVALID"),
+    ("Token", "secret", "JMETER_NATIVE_BINDING_ENCODING_UNSUPPORTED"),
 ])
 def test_reject_unsafe_reference_or_unknown_codec(name: str, encoding: str, code: str) -> None:
     with pytest.raises(EnvironmentRejected, match=f"^{code}$"):
@@ -203,9 +210,10 @@ def test_reject_unsafe_reference_or_unknown_codec(name: str, encoding: str, code
 
 def test_unknown_variable_and_absolute_url_do_not_publish() -> None:
     req = NativeRequest("r", "g", "GET", _ORIGIN + "/")
-    for url in (T((_ORIGIN + "/",)), T(("/", RuntimeSlot("b", "unknown", "path")))):
-        with pytest.raises(EnvironmentRejected, match="^JMETER_ENVIRONMENT_PLAN_INVALID$"):
-            _render(req, url, None, "auto")
+    with pytest.raises(EnvironmentRejected, match="^JMETER_ENVIRONMENT_PLAN_INVALID$"):
+        _render(req, T((_ORIGIN + "/",)), None, "auto")
+    with pytest.raises(EnvironmentRejected, match="^JMETER_NATIVE_BINDING_ENCODING_UNSUPPORTED$"):
+        _render(req, T(("/", RuntimeSlot("b", "unknown", "path"))), None, "auto")
 
 
 def _bounds(source: dict[str, JSONValue], value_type: str = "string",
@@ -216,8 +224,8 @@ def _bounds(source: dict[str, JSONValue], value_type: str = "string",
 
 
 @pytest.mark.parametrize("method", ["GET", "POST"])
-@pytest.mark.parametrize("mode", ["auto", "editable", "raw"])
-def test_eight_generated_uuids_fit_but_editable_initial_value_proves_no_bound(
+@pytest.mark.parametrize("mode", ["auto", "editable"])
+def test_short_literal_fits_but_editable_initial_value_proves_no_bound(
     method: str, mode: str,
 ) -> None:
     count = 8
@@ -228,31 +236,28 @@ def test_eight_generated_uuids_fit_but_editable_initial_value_proves_no_bound(
                    (("&" if i else "") + "v=", RuntimeSlot(str(i), "v", "form")))
     url = T(("/?", *pieces)) if method == "GET" else T(("/",))
     relative = RuntimeRequest("r", url, (), T(pieces) if method == "POST" else None)
-    sampler = jmeter._sampler(ET.Element("hashTree"), req, "test", runtime_plan=True)
-    uuid = _bounds({"kind": "generated", "generator": "uuid"})
-    assert fields.render(sampler, req, relative, _NAMES, mode, bounds=uuid) == (
-        "raw_requested" if mode == "raw" else "editable")
-    if mode != "raw":
-        assert _rows(sampler) == [("v", "${Token}", "true")] * count
+    sampler = jmeter._sampler(ET.Element("hashTree"), req, "test")
+    small = _bounds({"kind": "literal", "value": "visible"})
+    assert fields.render(sampler, req, relative, _NAMES, mode, bounds=small) == "editable"
+    assert _rows(sampler) == [("v", "${Token}", "true")] * count
     external = _bounds({"kind": "external", "key": "input", "initial_value": "x"})
-    with pytest.raises(EnvironmentRejected, match="^JMETER_RUNTIME_VALUE_LIMIT$"):
+    reason = _ENCODING_ERROR if method == "GET" else "^JMETER_RUNTIME_VALUE_LIMIT$"
+    before = ET.tostring(sampler)
+    with pytest.raises(EnvironmentRejected, match=reason):
         fields.render(sampler, req, relative, _NAMES, mode, bounds=external)
+    assert ET.tostring(sampler) == before
 
 
 @pytest.mark.parametrize(("source", "kind", "raw"), [
-    ({"kind": "generated", "generator": "integer", "minimum": -(2**63), "maximum": 0},
-     "integer", len(str(-(2**63)))),
-    ({"kind": "generated", "generator": "string", "alphabet": " \"/~", "length": 80}, "string", 80),
     ({"kind": "literal", "value": "🌍" * 10 + "\n"}, "string", 41),
     ({"kind": "external", "key": "input"}, "boolean", len("ERROR_Token")),
     ({"kind": "extracted"}, "null", len("ERROR_Token")),
     ({"kind": "literal", "value": "a"}, "string", len("ERROR_Token")),
 ])
-def test_proven_scalar_bounds_cover_markers_json_escapes_and_percent_expansion(
+def test_proven_scalar_bounds_cover_markers_direct_json_quotes_and_percent_expansion(
     source: dict[str, JSONValue], kind: str, raw: int,
 ) -> None:
     bounds = _bounds(source, kind)
     assert bounds.size(_TEXT) == raw
-    assert bounds.size(_JSON) == 6 * raw + 2
+    assert bounds.size(_JSON) == raw + 2
     assert bounds.size(_VALUE) == bounds.size(_PATH) == 3 * raw
-    assert fields.template(T((_JSON,) * 3), _NAMES, bounds=bounds) == "${H2L_field_json_Token}" * 3

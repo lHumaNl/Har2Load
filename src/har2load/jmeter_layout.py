@@ -10,6 +10,8 @@ LAYOUT_SCHEMA = "1.6"
 SET_LAYOUT = "set_jmeter_layout"
 MAX_NODES = 1024  # Steps and substeps combined, including empty UI actions.
 MAX_EXCHANGES = 10_000
+MAX_FRAGMENTS = 64
+_FRAGMENT_NAME = re.compile(r"TF_[A-Za-z][A-Za-z0-9_.-]{0,59}")
 _IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
 _UC_ID = re.compile(r"UC[0-9]+(?:\.[0-9]+)*")
 _MAX_UC_ID = 32
@@ -75,8 +77,52 @@ def _step(value: JSONValue, seen: set[str], remaining: int) -> list[str]:
     return ids
 
 
+def _fragment(value: JSONValue, names: set[str]) -> tuple[str, JSONValue]:
+    role = "prerequisites" if isinstance(value, dict) and "prerequisites" in value else "steps"
+    record = _record(value, {"name", role})
+    name = record["name"]
+    _require(valid_fragment_name(name), "Expected a bounded TF_ fragment name.")
+    key = cast(str, name).casefold()
+    _require(key not in names, "Fragment names must be distinct ignoring case.")
+    names.add(key)
+    return role, record[role]
+
+
+def valid_fragment_name(name: JSONValue) -> bool:
+    return isinstance(name, str) and _FRAGMENT_NAME.fullmatch(name) is not None
+
+
+def _consume(value: JSONValue, expected: list[str], start: int) -> int:
+    members = _references(value, len(expected) - start)
+    end = start + len(members)
+    _require(bool(members) and members == expected[start:end],
+             "Fragments must partition the declared members exactly in order.")
+    return end
+
+
+def _validate_fragments(layout: dict[str, JSONValue]) -> None:
+    prerequisites = cast(list[str], layout["prerequisites"])
+    steps = cast(list[dict[str, JSONValue]], layout["steps"])
+    step_ids = [cast(str, step["id"]) for step in steps]
+    names: set[str] = set()
+    prefix = business = 0
+    for entry in _array(layout["fragments"], MAX_FRAGMENTS):
+        role, members = _fragment(entry, names)
+        if role == "prerequisites":
+            prefix = _consume(members, prerequisites, prefix)
+        else:
+            _require(prefix == len(prerequisites), "Prerequisite fragments must precede business.")
+            end = _consume(members, step_ids, business)
+            _require(any(step["exchange_ids"] for step in steps[business:end]),
+                     "Group UI-only steps with a step containing an exchange.")
+            business = end
+    _require(prefix == len(prerequisites) and business == len(steps),
+             "Fragments must cover all prerequisites and business steps.")
+
+
 def _partition(value: JSONValue) -> list[str]:
-    layout = _record(value, _LAYOUT_KEYS)
+    named = isinstance(value, dict) and "fragments" in value
+    layout = _record(value, _LAYOUT_KEYS | {"fragments"} if named else _LAYOUT_KEYS)
     uc_id = layout["uc_id"]
     _require(isinstance(uc_id, str) and len(uc_id) <= _MAX_UC_ID
              and _UC_ID.fullmatch(uc_id) is not None, "Expected UC followed by dotted digits.")
@@ -89,6 +135,8 @@ def _partition(value: JSONValue) -> list[str]:
     _require(uc_id not in seen, "Layout node IDs must be distinct from the UC ID.")
     _require(len(ordered) > prefix_size, "At least one business step must contain an exchange.")
     _require(len(ordered) == len(set(ordered)), "Duplicate layout exchange assignment.")
+    if named:
+        _validate_fragments(layout)
     return ordered
 
 

@@ -161,6 +161,11 @@ def _code_failure(
     variable: dict[str, JSONValue], blocks: list[dict[str, JSONValue]],
 ) -> dict[str, JSONValue]:
     source = cast(dict[str, JSONValue], variable["source"])
+    if any(b.get("behavior_id") == source.get("behavior_id") and
+           b.get("failure_policy") == "author_managed" for b in blocks):
+        return {"on_failure": "target_specific", "jmeter": {"policy": "author_managed"},
+                "marker": None, "stale_value_reuse": "target_specific",
+                "runtime_implementation": "not_generated", "code_semantics": "unverified"}
     for block in blocks:
         if source.get("behavior_id") == block["behavior_id"]:
             return {"on_failure": block["failure_policy"],
@@ -229,7 +234,8 @@ def _extension_map(extensions: dict[str, JSONValue], diff: dict[str, JSONValue])
             }
             rows.append({**base, "kind": "code_block" if kind == "blocks" else "helper_definition"})
             if kind == "blocks":
-                rows.append({**base, "kind": "reset_outputs", "outputs": item["outputs"]})
+                if item["reset_outputs"]:
+                    rows.append({**base, "kind": "reset_outputs", "outputs": item["outputs"]})
                 rows.extend({**base, "kind": "helper_call", "helper_id": helper}
                             for helper in cast(list[str], item["helper_calls"]))
     for change in _objects(cast(dict[str, JSONValue], diff["blocks"])["changes"]):

@@ -4,12 +4,11 @@ import json
 import xml.etree.ElementTree as ET
 from dataclasses import replace
 
-from har2load import jmeter_runtime
-from har2load.application import Application
 from har2load.cli import main
+from har2load.generation_types import NativeGroup, NativeRequest, RequestPlan
 from har2load.jmeter import JMeterGenerator
 from tests.test_changes_application import write_change
-from tests.test_jmeter_runtime import plan, variable
+from tests.test_parameter_application import changes, declarations, setup
 
 
 def test_author_apply_inspect_generate_and_clear(tmp_path, capsys):
@@ -69,22 +68,9 @@ def test_author_apply_inspect_generate_and_clear(tmp_path, capsys):
     assert (restored / jmx).read_bytes() == (old / jmx).read_bytes()
 
 
-def test_host_lowering_only_changes_the_http_request_preprocessor():
-    candidate = replace(plan(), jmeter_layout={
-        "uc_id": "UC1", "name": "Search", "prerequisites": [],
-        "steps": [{"id": "find", "name": "FindRoom", "controller": "TC",
-                   "exchange_ids": ["r1"], "substeps": []}]})
-    build = JMeterGenerator(host_defaults=True).generate(candidate)
-    root = ET.fromstring(build.files["jmeter/scenario.jmx"])
-    init, request = root.iter("JSR223PreProcessor")
-    script = "stringProp[@name='script']"
-    assert init.findtext(script) == jmeter_runtime.SCRIPT
-    assert request.findtext(script) == jmeter_runtime.HOST_DEFAULTS_SCRIPT
-
-
 def test_unused_capture_label_does_not_block_declared_layout():
-    candidate = plan()
-    candidate = replace(candidate, groups=(replace(candidate.groups[0], name="Open ${tenant}"),))
+    request = NativeRequest("r1", "g", "GET", "https://example.invalid/", (), None, "none")
+    candidate = RequestPlan((request,), (NativeGroup("g", "Open ${tenant}", ("r1",)),))
     gen = JMeterGenerator()
     assert gen.generate(candidate).status == "blocked"
     layout = {"uc_id": "UC1", "name": "Search", "prerequisites": [],
@@ -95,27 +81,23 @@ def test_unused_capture_label_does_not_block_declared_layout():
     assert b"Open ${tenant}" not in build.files["jmeter/scenario.jmx"]
 
 
-def test_public_processor_label_uses_declaration_not_sorted_id_order(tmp_path):
-    ws, src = tmp_path / "ws", tmp_path / "record.har"
-    src.write_text(json.dumps({"log": {"entries": [{"request": {
-        "method": "GET", "url": "https://example.invalid/search"}, "response": {"status": 200}}]}}))
-    app = Application()
-    app.import_capture(src, ws)
-    eid = app.summary(ws)["data"]["entries"][0]["id"]
-    base = variable({"kind": "generated", "generator": "uuid"})
-    z = {"op": "upsert_variable", "variable": {**base, "id": "z", "name": "roomId"}}
-    a = {"op": "upsert_variable", "variable": {**base, "id": "a", "name": "deskId"}}
-    layout = {"uc_id": "UC1", "name": "Search", "prerequisites": [],
+def test_native_extractor_stays_on_prerequisite_before_business_consumer(tmp_path):
+    app, ws, first, last = setup(tmp_path)
+    layout = {"uc_id": "UC1", "name": "Search", "prerequisites": [first],
               "steps": [{"id": "find", "name": "FindRoom", "controller": "SC",
-                         "exchange_ids": [eid], "substeps": []}]}
-    app.changes_apply(ws, write_change(tmp_path, eid, [z, a]))
-    app.changes_apply(ws, write_change(tmp_path, eid, [{"op": "upgrade_jmeter_layout"},
-        {"op": "set_jmeter_layout", "layout": layout}, z], base=2, identifier="layout"))
-    app.changes_apply(ws, write_change(tmp_path, eid, [{"op": "remove_variable", "id": "z"}, z],
-                                       base=3, identifier="redeclare"))
-    for rev, names in ((3, "roomId,deskId"), (4, "deskId,roomId")):
-        dest = tmp_path / f"gen{rev}"
-        app.generate(ws, revision=rev, output=dest, targets=("jmeter",))
-        xml = ET.parse(dest / "jmeter/scenario.jmx")
-        assert next(xml.iter("JSR223PreProcessor")).get("testname") == (
-            names + " <<< JSR223 PreProcessor")
+                         "exchange_ids": [last], "substeps": []}]}
+    app.changes_apply(ws, changes(tmp_path, first, [*declarations(first, last),
+        {"op": "upgrade_jmeter_layout"}, {"op": "set_jmeter_layout", "layout": layout}]))
+    dest = tmp_path / "generated"
+    assert app.generate(ws, output=dest, targets=("jmeter",))["status"] == "ok"
+    xml = ET.parse(dest / "jmeter/scenario.jmx")
+    producer, consumer = xml.iter("HTTPSamplerProxy")
+    assert [s.findtext("*[@name='Har2Load.exchange_id']") for s in (producer, consumer)] == [
+        first, last]
+    post, = xml.iter("JSONPostProcessor")
+    branch = next(b[i + 1] for b in xml.iter("hashTree") for i, n in enumerate(b)
+                  if n is producer)
+    assert post in branch
+    assert post.findtext("*[@name='JSONPostProcessor.referenceNames']") == "order_id"
+    assert "${order_id}" in consumer.findtext(".//*[@name='Argument.value']")
+    assert not any(n.tag.startswith("JSR223") for n in xml.iter())

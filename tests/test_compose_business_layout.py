@@ -11,7 +11,6 @@ from har2load.application import Application
 from har2load.jmeter import ARTIFACT
 from tests.test_compose_application import hashes, invoke, make_bundle, repin
 from tests.test_parameter_application import changes, declarations, setup
-from tests.test_wrapper_application import setup as authored_setup
 
 POLICY = "business_layout_policy"
 DECLARED = "declared_uc_v1"
@@ -48,36 +47,26 @@ def test_017_and_018_ordinary_bundles_preserve_verified_output(
     tmp_path: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
     make_bundle(tmp_path, "static", query="?key=%41&key=two")
-    static, scalar = tmp_path / "editable", tmp_path / "scalar"
+    static, literal = tmp_path / "editable", make_bundle(tmp_path, "literal")
     Application().generate(tmp_path / "static-ws", output=static, targets=("jmeter",),
                            include_query=True, argument_mode="editable", host_layout="defaults")
-    app, ws, first, last = setup(tmp_path)
-    app.changes_apply(ws, changes(tmp_path, first, declarations(first, last)))
-    app.generate(ws, output=scalar, targets=("jmeter",), host_layout="defaults")
-    expected = invoke(capsys, static, scalar, "--check")["data"]["files"][ARTIFACT]
-    for bundle, version in ((static, OLD), (scalar, NEW)):
+    expected = invoke(capsys, static, literal, "--check")["data"]["files"][ARTIFACT]
+    for bundle, version in ((static, OLD), (literal, NEW)):
         manifest, report = metadata(bundle)
         mark_producer(report, version)
         repin(bundle, manifest, report)
     output = tmp_path / "composed"
-    assert invoke(capsys, static, scalar, "--output", output)["data"]["files"][ARTIFACT] == expected
+    result = invoke(capsys, static, literal, "--output", output)["data"]
+    assert result["files"][ARTIFACT] == expected
     sources = json.loads((output / "composition.json").read_bytes())["sources"]
     assert [s["producer_version"] for s in sources] == [OLD, NEW]
 
 
-@pytest.mark.parametrize("authored", [False, True])
 def test_explicit_declaration_is_never_an_ordinary_tree_hint(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], authored: bool,
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
     first = make_bundle(tmp_path, "ordinary")
-    if authored:
-        app, ws = authored_setup(tmp_path)
-        candidate = tmp_path / "authored"
-        app.generate(ws, output=candidate, targets=("jmeter",), host_layout="literal")
-        code = invoke(capsys, first, candidate, "--check", code=3)["diagnostics"][0]["code"]
-        assert code == "COMPOSE_PROFILE_UNSUPPORTED"
-    else:
-        candidate = make_bundle(tmp_path, "second")
+    candidate = make_bundle(tmp_path, "second")
     manifest, report = metadata(candidate)
     declare(manifest, report)
     repin(candidate, manifest, report)
@@ -152,7 +141,7 @@ def test_layout_metadata_in_wrong_envelope_is_not_ignored(
     assert error["code"] == "COMPOSE_BUNDLE_INVALID"
 
 
-def declared_bundle(root: Path, scalar: bool, *, pin_initial: bool = False) -> Path:
+def declared_bundle(root: Path, scalar: bool = False, *, pin_initial: bool = False) -> Path:
     app, ws, first, last = setup(root)
     if pin_initial:
         app.generate(ws, output=root / "initial", targets=("jmeter",), host_layout="defaults")
@@ -163,15 +152,14 @@ def declared_bundle(root: Path, scalar: bool, *, pin_initial: bool = False) -> P
         operations.extend(declarations(first, last))
     app.changes_apply(ws, changes(root, first, operations))
     out = root / "declared"
-    app.generate(ws, output=out, targets=("jmeter",), host_layout="defaults")
+    app.generate(ws, output=out, targets=("jmeter",), host_layout=None if scalar else "defaults")
     return out
 
 
-@pytest.mark.parametrize("scalar", [False, True])
 def test_genuine_declared_bundle_and_stripped_claims_cannot_compose(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], scalar: bool,
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    a, b = make_bundle(tmp_path, "ordinary"), declared_bundle(tmp_path, scalar)
+    a, b = make_bundle(tmp_path, "ordinary"), declared_bundle(tmp_path)
     manifest, report = metadata(b)
     assert manifest["targets"]["jmeter"][POLICY] == DECLARED
     assert len(ET.parse(b / ARTIFACT).findall(".//TestFragmentController")) == 1
@@ -187,7 +175,7 @@ def test_genuine_declared_bundle_and_stripped_claims_cannot_compose(
 
 
 def revised_bundle(root: Path, *, clear: bool, pin_initial: bool = False) -> Path:
-    _, previous = metadata(declared_bundle(root, False, pin_initial=pin_initial))
+    _, previous = metadata(declared_bundle(root, pin_initial=pin_initial))
     app, ws, output = Application(), root / "w", root / "revised"
     first = previous["scenario"]["ordered_exchange_ids"][0]
     revised = None if clear else {**previous["jmeter_layout"], "name": "Amended"}

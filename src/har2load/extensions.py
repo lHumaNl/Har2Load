@@ -4,8 +4,8 @@ Operations permit temporary dangling references; validate the complete batch. Pl
 describes declared scheduling only, and never inspects source semantics or resources.
 ParameterModel owns scalar types, initialization shapes and scope/reset validation;
 callers must validate parameters before checking these extension cross-references.
-Only explicit scalar_body_v1 opts into a wrapper contract; absent ABI stays opaque.
-Neither form establishes source validity, native readiness or permission to execute.
+Only scalar_body_v1 opts into wrappers. The local JMeter ABI declares inline source.
+Neither establishes source validity, native readiness or permission to execute.
 """
 
 import re
@@ -15,6 +15,7 @@ from typing import cast
 from unicodedata import category
 
 from har2load.domain import Capture, Diagnostic, Grouping, Har2LoadError, JSONValue
+from har2load.runtime_types import EXTENSION_ABI
 from har2load.values import SCALAR_TYPES, matches_type
 
 MAX_BLOCKS, MAX_HELPERS = 128, 64
@@ -25,7 +26,7 @@ MAX_PATH_LENGTH, MAX_PURPOSE_LENGTH = 256, 1024
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 _CHANGE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _TARGETS = {"jmeter": "groovy", "loadrunner": "c"}
-_RUNTIME_ABI = "scalar_body_v1"
+LOCAL_GROOVY_ABI = "jmeter_local_groovy_v1"
 _EFFECTS = ("network", "filesystem", "process", "environment", "shared_state", "unknown")
 _COMMON = {"id", "target", "language", "source", "depends_on", "dependencies",
            "side_effects", "purpose"}
@@ -114,9 +115,13 @@ def _block(record: Record) -> None:
     inputs, outputs = (_ids(record[key], MAX_VARIABLE_REFS) for key in ("inputs", "outputs"))
     _require(not set(inputs).intersection(outputs))
     _ids(record["helper_calls"], MAX_HELPERS)
-    _require(record["failure_policy"] == "mark_error_and_continue")
-    _require(record["failed_input_policy"] == "skip_and_mark_outputs")
-    _require(record["reset_outputs"] is True)
+    if record.get("runtime_abi") == LOCAL_GROOVY_ABI:
+        _require(record["failure_policy"] == record["failed_input_policy"] == "author_managed")
+        _require(record["reset_outputs"] is False)
+    else:
+        _require(record["failure_policy"] == "mark_error_and_continue")
+        _require(record["failed_input_policy"] == "skip_and_mark_outputs")
+        _require(record["reset_outputs"] is True)
 
 
 def _helper(record: Record) -> None:
@@ -138,7 +143,12 @@ def _helper(record: Record) -> None:
 def _record_shape(kind: str, value: JSONValue, stored: bool) -> Record:
     record = _object(value)
     optional = {"runtime_abi"} if "runtime_abi" in record else set()
-    _require(not optional or record["runtime_abi"] == _RUNTIME_ABI)
+    if optional and record["runtime_abi"] == LOCAL_GROOVY_ABI:
+        _require(kind == "block" and record.get("target") == "jmeter")
+        _require(all(record.get(key) == []
+                     for key in ("helper_calls", "dependencies", "depends_on")))
+    else:
+        _require(not optional or record["runtime_abi"] == EXTENSION_ABI)
     return _shape(record, _FIELDS[kind] | optional
                   | ({"source_digest", "change_id"} if stored else set()))
 
@@ -355,7 +365,8 @@ def _target_plan(target: str, blocks: list[Record], helpers: list[Record],
                       key=lambda block: (*_block_position(block, order), cast(str, block["id"])))
     selected_helpers = _indexed([helper for helper in helpers if helper["target"] == target])
     return {
-        "helper_placement": "setup_registry" if target == "jmeter" else "helper_definitions",
+        "helper_placement": ("helper_definitions" if target == "loadrunner" else
+                             "unsupported" if selected_helpers else "not_applicable"),
         "helpers": [_helper_plan(helper) for helper in _topological(selected_helpers)],
         "blocks": [_block_plan(block, grouping) for block in selected],
     }

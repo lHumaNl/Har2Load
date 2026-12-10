@@ -20,7 +20,7 @@ and inputs should be shared, and which debug entry points are wanted. Do not cho
 concurrency, load levels, shared authentication or cookie resets from numbering.
 
 Distinguish a complete UC from a generated step fragment: one scenario can have
-multiple TF groups, Module Controller calls and lifecycle processors. Preserve
+multiple TF groups, Module Controller calls and scoped configuration. Preserve
 their order and required setup; do not copy just the visibly interesting samplers.
 
 ## Compose independent UCs
@@ -47,10 +47,9 @@ a new directory. Use that directory as `GEN_DIR` and pin its new manifest for
 shared steps. A flag on `compose jmeter` changes the composed output, not source
 eligibility. Never edit the original manifest or JMX to change its layout.
 
-With the `0.21.0a4` CLI accept only
-producers `0.11.0a1` through `0.21.0a1` (the named alpha-1 releases), `0.20.0a2`, `0.20.0a3`, `0.20.0a4`, `0.20.0a5`, `0.20.0a6`, `0.21.0a2`, `0.21.0a3` and `0.21.0a4`, and profile `static_literals_v1`
-version 1 or `scalar_runtime_v1` version 5 without extensions. The 0.11.0a1 CLI
-cannot compose; 0.12.0a1 supports plain composition only. Never pass arbitrary, modified, standalone, authored/extension
+In `0.22.0a1` both explicit historical host layouts and composition are
+**static only** (`static_literals_v1`, version 1). Check the producer and layout
+with the CLI; never remove a correlation to qualify. Never pass arbitrary, modified, standalone, authored/extension
 or previously composed plans. Verification of manifests and digests checks integrity
 relative to the manifest, not who created it: a replacement manifest can match
 replacement files. Do not use composition as a safety check for untrusted bundles.
@@ -165,20 +164,13 @@ or unmapped group blocks the plan; there is no silent fallback or partial reuse.
 Report the specific blocked range if known. Do not coerce requests, rewrite
 variables or drop a block unnoticed. Revisit the decision before changing the plan.
 
-**Technical limits:** A shared block uses either all static or all scalar-runtime
-call sites. Compare complete ordered requests and group boundaries. For scalar
-inputs/outputs, exported names, external key names, slot order/encoding, relevant
-variable lifecycles, and extractor behavior must match. Caller-specific model IDs
-and external initial values may differ. A required request-specific producer
-outside the selected block is not mapped: leave the steps separate unless a
-larger contiguous range qualifies on its own evidence. There is no general
-variable-renaming or parameterization mechanism in the composer.
+Compare complete ordered static requests and group boundaries. If the range
+depends on runtime inputs or outputs, it is not eligible. Leave it separate.
+There is no general variable-renaming or parameterization mechanism in the composer.
 
 The first listed use supplies the shared fragment's visible transaction and
 sampler labels/comments. For attribution to a different caller use the plan's
-source pins and group IDs, not those representative labels. Do not edit internal
-`har2load.shared.*` User Parameters. They hold original per-caller processor data;
-the Debug Sampler and its results can expose these values (base64 is not redaction).
+source pins and group IDs, not those representative labels.
 
 ## Transfer one donor Test Fragment
 
@@ -316,19 +308,15 @@ For each source JMX, inspect structural data without loading it into a native ru
   multiple copied managers are not a proven isolated-session design.
 - Debug/main Thread Groups, Module Controllers and their full target node paths;
   moving or renaming a TF can invalidate those paths.
-- Runtime initialization/reset processors outside the TF and processors inside it.
-- Authored setup groups, helper registries, declared dependencies and namespace use.
-- Exported variables and internal state. Current generated runtime uses the shared
-  key `har2load.scalar_runtime_v1.state`; copying two scenarios into the same thread
-  can collide even when visible TF names differ. Request/variable IDs and encoded
-  processor configuration must also be considered.
+- All producers, exported names and their consumers, including references
+  outside the TF. For a manually supplied plan, identify unverified scripts and
+  external dependencies; do not execute them or infer they are portable.
 - Shared settings/listeners and target-specific limitations; preserve intentional
   enabled states and never assume that a Test Fragment executes by itself.
 
 Do not claim isolation merely because fragments have different names. Separate
-Thread Groups alone are not a complete proof either: TestPlan inputs and `props`
-registries can still be shared. Do not globally replace strings or patch base64
-runtime configuration blindly to hide collisions. If required remapping/isolation
+Thread Groups alone are not a complete proof either: Test Plan settings may
+still be shared. Do not globally replace strings to hide collisions. If required isolation
 cannot be justified with the current contract, mark assembly blocked/pending and
 deliver the separate artifacts plus the precise missing work.
 
@@ -348,7 +336,7 @@ instruction. Do not open JMeter or start its engine yourself as an implicit step
 Warn that editing/rebuilding JMeter's Cookie Manager GUI can lose host-only flags.
 
 After assembly, check XML/tree structure, resolved intended references, unique
-names/registries/state where required, initialization placement, inputs and cookie
+names and state where required, producer placement, inputs and cookie
 scope/reset choices. Flag unresolved behavior explicitly. A generic XML parse is
 not native JMeter validation; original source maps and fixture results no longer
 describe the modified bytes. New checks need their own artifact identity/evidence.

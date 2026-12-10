@@ -11,7 +11,8 @@ from har2load.domain import Har2LoadError
 from har2load.generation_types import TargetBuild
 
 
-def setup(tmp_path, *, initial="SYNTHETIC_INITIAL_VALUE", generated=None):
+def setup(tmp_path, *, initial="SYNTHETIC_INITIAL_VALUE", generated=None, input_only=False,
+          allow_empty=False):
     app = Application()
     capture = tmp_path / "synthetic.har"
     capture.write_text(json.dumps({"log": {"entries": [{"request": {
@@ -20,7 +21,7 @@ def setup(tmp_path, *, initial="SYNTHETIC_INITIAL_VALUE", generated=None):
     workspace = tmp_path / "workspace"
     app.import_capture(capture, workspace)
     exchange = app.store.load(workspace).scenario["ordered_exchange_ids"][0]
-    external = {"kind": "external", "key": "INPUT", "allow_empty": False}
+    external = {"kind": "external", "key": "INPUT", "allow_empty": allow_empty}
     if initial is not None:
         external["initial_value"] = initial
     operations = []
@@ -29,6 +30,8 @@ def setup(tmp_path, *, initial="SYNTHETIC_INITIAL_VALUE", generated=None):
         ("generated", "integer", generated or {"kind": "generated", "generator": "integer",
                                               "minimum": 7, "maximum": 7}),
     )):
+        if input_only and identifier != "input":
+            continue
         operations += [{"op": "upsert_variable", "variable": {
             "id": identifier, "name": identifier, "value_type": kind,
             "source": source, "scope": "iteration", "reset": "iteration_start",
@@ -67,7 +70,8 @@ def test_native_input_artifacts_and_generated_sources_are_offline_and_value_priv
     monkeypatch.setattr("uuid.uuid4", forbidden)
     output = tmp_path / "generated"
     result = app.generate(workspace, output=output)
-    assert result["status"] == "ok", result
+    assert result["data"]["generation_status"] == "partial", result
+    assert result["data"]["targets"]["jmeter"]["status"] == "blocked"
     assert initial not in json.dumps(result)
     assert digest_tree(workspace) == before
     report = json.loads((output / "report.json").read_bytes())
@@ -80,9 +84,7 @@ def test_native_input_artifacts_and_generated_sources_are_offline_and_value_priv
     assert manifest["native_validation"] == manifest["execution"] == "not_run"
     for name, digest in manifest["files"].items():
         assert hashlib.sha256((output / name).read_bytes()).hexdigest() == digest
-    root = ET.fromstring((output / "jmeter/scenario.jmx").read_bytes())
-    udvs = root.findall(".//elementProp[@name='TestPlan.user_defined_variables']")
-    assert any(initial in ET.tostring(node, encoding="unicode") for node in udvs)
+    assert not (output / "jmeter").exists()
     assert (output / "loadrunner/native_inputs.prm").is_file()
     tables = list((output / "loadrunner/data").glob("input_*.dat"))
     assert len(tables) == 1 and initial.encode() in tables[0].read_bytes()
@@ -97,19 +99,20 @@ def test_native_input_artifacts_and_generated_sources_are_offline_and_value_priv
 
 
 def test_unconfigured_input_remains_declared_without_fabricated_value_or_stop(tmp_path):
-    app, workspace = setup(tmp_path, initial=None)
+    app, workspace = setup(tmp_path, initial=None, input_only=True)
     output = tmp_path / "generated"
     result = app.generate(workspace, output=output)
-    assert result["status"] == "ok", result
+    assert result["data"]["generation_status"] == "partial", result
+    assert result["data"]["targets"]["jmeter"]["status"] == "blocked"
+    assert not (output / "jmeter").exists()
     report = json.loads((output / "report.json").read_bytes())
     variable = next(v for v in report["variables"] if v["id"] == "input")
     assert "initial_value" not in variable["declaration"]["source"]
     assert report["generation"]["missing_input_policy"] == "marker_and_continue"
     instruction = report["external_inputs"][0]["instructions"]
     assert "No explicit initial configuration is supplied" in instruction
-    assert "add a UDV entry" in instruction
     assert "regenerate" in instruction
-    assert "ERROR_<name>" in instruction
+    assert "JMeter generation requires an explicit supported seed" in instruction
     assert "future runtime configuration" not in instruction
     assert b"lr_abort" not in (output / "loadrunner/Action.c").read_bytes()
 
@@ -125,7 +128,7 @@ def test_out_of_profile_generated_integer_blocks_with_value_free_diagnostics(tmp
 
 @pytest.mark.parametrize("initial", ["", "雪", "a,b", 'a"b', "a\nb"])
 def test_native_table_limits_preserve_model_and_other_target(tmp_path, initial):
-    app, workspace = setup(tmp_path, initial=initial)
+    app, workspace = setup(tmp_path, initial=initial, input_only=True, allow_empty=True)
     before = digest_tree(workspace)
     output = tmp_path / "partial"
     result = app.generate(workspace, output=output)
@@ -133,6 +136,15 @@ def test_native_table_limits_preserve_model_and_other_target(tmp_path, initial):
     assert result["data"]["targets"]["jmeter"]["status"] == "generated"
     assert result["data"]["targets"]["loadrunner"]["status"] == "blocked"
     assert (output / "jmeter/scenario.jmx").is_file()
+    xml = ET.parse(output / "jmeter/scenario.jmx")
+    udv, = xml.findall(".//elementProp[@name='TestPlan.user_defined_variables']/"
+                       "collectionProp/elementProp")
+    name = udv.findtext("*[@name='Argument.name']")
+    assert name == "INPUT" and udv.findtext("*[@name='Argument.value']") == initial
+    sampler, = xml.iter("HTTPSamplerProxy")
+    arg = sampler.find(".//elementProp[@name='input']")
+    assert arg is not None and arg.findtext("*[@name='Argument.value']") == "${" + name + "}"
+    assert not any(n.tag.startswith("JSR223") for n in xml.iter())
     assert not (output / "loadrunner").exists()
     assert digest_tree(workspace) == before
     report = json.loads((output / "report.json").read_bytes())

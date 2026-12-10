@@ -51,7 +51,8 @@ def _request(area: str, *, post: bool = False) -> tuple[_Row, _Row, list[_Row]]:
 
 
 def _declarations(eid: str, location: _Row, runtime: bool) -> list[_Row]:
-    source = ({"kind": "external", "allow_empty": False, "key": "given"}
+    source = ({"kind": "external", "allow_empty": False, "key": "given",
+               "initial_value": _REPLACEMENT}
               if runtime else {"kind": "literal", "value": _REPLACEMENT})
     variable = {"id": "v", "name": "exported", "value_type": "string", "scope": "iteration",
                 "reset": "iteration_start", "initialize": {"event": "iteration_start"},
@@ -60,7 +61,8 @@ def _declarations(eid: str, location: _Row, runtime: bool) -> list[_Row]:
              {"id": "use", "variable_id": "v", "exchange_id": eid, "location": location}}]
 
 
-def _fixture(path: Path, area: str, runtime: bool, mode: str, *, post: bool = False
+def _fixture(path: Path, area: str, runtime: bool, mode: str, *, post: bool = False,
+             blocked: bool = False,
              ) -> tuple[Path, Path]:
     entry, location, selections = _request(area, post=post)
     app, workspace = _import(path, [_entry(), entry])
@@ -74,7 +76,13 @@ def _fixture(path: Path, area: str, runtime: bool, mode: str, *, post: bool = Fa
     bundle = path / "generated"
     result = app.generate(workspace, targets=("jmeter",), output=bundle, argument_mode=mode,
                           udv_config=config)
-    assert result["data"]["targets"]["jmeter"]["status"] == "generated"
+    if blocked:
+        assert result["data"]["targets"]["jmeter"]["status"] == "blocked"
+        assert not (bundle / ARTIFACT).exists()
+        assert {d["code"] for d in result["diagnostics"]} >= {
+            "JMETER_NATIVE_BINDING_ENCODING_UNSUPPORTED"}
+    else:
+        assert result["data"]["targets"]["jmeter"]["status"] == "generated"
     return workspace, bundle
 
 
@@ -131,8 +139,9 @@ def _damage(root: ET.Element, area: str, *, raw: bool, post: bool = False) -> No
             args[0].text = "first OLD last" if area == "request_text" else "same=one&same=two"
 
 
-@pytest.mark.parametrize("runtime", [False, True], ids=["folded", "runtime"])
-@pytest.mark.parametrize("area", _AREAS)
+@pytest.mark.parametrize("runtime,area", [(False, area) for area in _AREAS]
+                         + [(True, area) for area in ("request_text", "request_query",
+                                                       "request_form")])
 def test_bound_fields_match_the_pinned_declarations_after_hash_verification(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], runtime: bool, area: str,
 ) -> None:
@@ -150,7 +159,7 @@ def test_bound_fields_match_the_pinned_declarations_after_hash_verification(
 def test_raw_query_raw_form_and_post_query_are_verified_at_the_correct_location(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], area: str, mode: str, post: bool,
 ) -> None:
-    ws, bundle = _fixture(tmp_path, area, True, mode, post=post)
+    ws, bundle = _fixture(tmp_path, area, False, mode, post=post)
     _review(capsys, ws, bundle, 0)
     root = ET.parse(bundle / ARTIFACT).getroot()
     _damage(root, area, raw=mode == "raw", post=post)
@@ -159,13 +168,24 @@ def test_raw_query_raw_form_and_post_query_are_verified_at_the_correct_location(
 
 
 @pytest.mark.parametrize("version", ["0.20.0a4", "0.20.0a5"])
-def test_old_json_projection_is_explicitly_unsupported(
+def test_historical_dynamic_bundle_is_explicitly_unsupported(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], version: str,
 ) -> None:
-    ws, bundle = _fixture(tmp_path, "request_json", True, "auto")
+    ws, bundle = _fixture(tmp_path, "request_query", True, "auto")
     _repin(bundle, ET.parse(bundle / ARTIFACT).getroot(), version)
     error = _review(capsys, ws, bundle, 3)["diagnostics"][0]
-    assert error["code"] == "REVIEW_FIELD_POLICY_UNSUPPORTED"
+    assert error["code"] == "REVIEW_BUNDLE_INVALID"
+
+
+@pytest.mark.parametrize("area,mode,post", [
+    ("request_json", "auto", False), ("request_header", "auto", False),
+    ("request_path", "auto", False), ("request_query", "raw", False),
+    ("request_form", "raw", True), ("request_query", "editable", True),
+])
+def test_unencodable_input_is_blocked_instead_of_emitting_script_or_raw_reference(
+    tmp_path: Path, area: str, mode: str, post: bool,
+) -> None:
+    _fixture(tmp_path, area, True, mode, post=post, blocked=True)
 
 
 def test_native_json_extractor_uses_full_typed_plan_for_consumer_fields(
@@ -174,7 +194,7 @@ def test_native_json_extractor_uses_full_typed_plan_for_consumer_fields(
     app, ws, first, last = setup(tmp_path)
     app.changes_apply(ws, changes(tmp_path, first, declarations(first, last)))
     bundle = tmp_path / "generated"
-    app.generate(ws, output=bundle, targets=("jmeter",), json_extractor="native")
+    app.generate(ws, output=bundle, targets=("jmeter",))
     _review(capsys, ws, bundle, 0)
     root = ET.parse(bundle / ARTIFACT).getroot()
     sampler = list(root.iter("HTTPSamplerProxy"))[-1]
@@ -186,12 +206,14 @@ def test_native_json_extractor_uses_full_typed_plan_for_consumer_fields(
 def test_disabled_header_manager_is_not_an_active_bound_destination(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    ws, bundle = _fixture(tmp_path, "request_header", True, "auto")
+    ws, bundle = _fixture(tmp_path, "request_header", False, "auto")
 
     def forbidden(*args: object, **kwargs: object) -> None:
-        raise AssertionError("Review invoked the target generator.")
+        raise AssertionError("Read-only offline review attempted execution or publication.")
 
-    monkeypatch.setattr("har2load.jmeter.JMeterGenerator.generate", forbidden)
+    monkeypatch.setattr("subprocess.Popen", forbidden)
+    monkeypatch.setattr("socket.socket", forbidden)
+    monkeypatch.setattr("har2load.reporting.ReportPublisher.publish", forbidden)
     _review(capsys, ws, bundle, 0)
     root = ET.parse(bundle / ARTIFACT).getroot()
     list(root.iter("HeaderManager"))[-1].set("enabled", "false")

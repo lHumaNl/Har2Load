@@ -10,7 +10,6 @@ from itertools import takewhile
 from typing import cast
 from urllib.parse import urlsplit
 
-from har2load import jmeter_runtime
 from har2load.domain import JSONValue
 from har2load.generation_types import RequestPlan
 from har2load.runtime_types import RuntimePlan, RuntimeTemplate
@@ -117,30 +116,9 @@ def _names(runtime: RuntimePlan) -> Iterable[str]:
             yield cast(str, source["key"])
 
 
-def _scalar_fields(tree: ET.Element, runtime: RuntimePlan) -> None:
-    if runtime.blocks or runtime.helpers:
-        raise HostLayoutRejected("JMETER_HOST_DEFAULTS_AUTHORED_UNSUPPORTED")
-    by_id = {r.id: r.url for r in runtime.requests}
-    for sampler in tree.iter("HTTPSamplerProxy"):
-        identifier = sampler.findtext("stringProp[@name='TestPlan.comments']")
-        assert identifier is not None
-        scheme, authority = _fixed(by_id[identifier])
-        _property(sampler, DOMAIN, authority.original)
-        _property(sampler, "HTTPSampler.protocol", scheme)
-        _property(sampler, "HTTPSampler.port", authority.port)
-    # Only request preparation materializes an address. Never rewrite the
-    # iteration initializer under a Flow Control Action.
-    for branch in tree.iter("hashTree"):
-        for node, children in zip(branch[::2], branch[1::2], strict=True):
-            if node.tag == "HTTPSamplerProxy":
-                script = children.find("JSR223PreProcessor/stringProp[@name='script']")
-                assert script is not None
-                script.text = jmeter_runtime.HOST_DEFAULTS_SCRIPT
-
-
 def _rows(tree: ET.Element, model: RequestPlan) -> Iterable[tuple[ET.Element, str]]:
     if model.runtime is not None:
-        _scalar_fields(tree, model.runtime)
+        raise HostLayoutRejected("JMETER_NATIVE_FIELDS_REQUIRE_ORDINARY_LAYOUT")
     else:
         for request in model.requests:
             canonical_authority(urlsplit(request.url).netloc)  # Before _address lost empty ports.

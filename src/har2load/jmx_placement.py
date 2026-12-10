@@ -144,7 +144,6 @@ class _Target:
     top: ET.Element
     debug: ET.Element
     plan_name: str
-    offset: int  # In pairs; the optional iteration TestAction precedes all prerequisites.
     prerequisites: list[str]
 
 
@@ -158,17 +157,16 @@ def _debug(top: ET.Element, layout: _Row, plan_name: str) -> _Target:
     group, branch = _one(top, "ThreadGroup")
     _require(group.get("testname") == "DebugTG")
     nodes = branch[::2]
-    offset = int(bool(nodes) and nodes[0].tag == "TestAction")
     ids = cast(list[str], layout["prerequisites"])
     expected = [_HTTP] * len(ids) + [_MODULE, "DebugSampler"]
-    _require([node.tag for node in nodes[offset:]] == expected)
-    _require([_sampler_id(node) for node in nodes[offset:-2]] == ids)
+    _require([node.tag for node in nodes] == expected)
+    _require([_sampler_id(node) for node in nodes[:-2]] == ids)
     name = f"TF_{layout['uc_id']}-{layout['name']}"
     fragment, _ = _one(top, _TF)
     _require(fragment.get("testname") == name and _module_path(nodes[-2]) == (
         _SYNTHETIC_ROOT, plan_name, name))
     _require(sum(n.get("testname") == name for n in top[::2]) == 1)
-    return _Target(top, branch, plan_name, offset, ids)
+    return _Target(top, branch, plan_name, ids)
 
 
 def _plan_children(top: ET.Element) -> None:
@@ -238,7 +236,7 @@ def _insert(target: _Target, pair: _Pair, start: int, count: int) -> None:
     path = ET.SubElement(module, "collectionProp", name="ModuleController.node_path")
     for i, label in enumerate((_SYNTHETIC_ROOT, target.plan_name, name)):
         jmeter._property(path, str(i), label)
-    pos = 2 * (target.offset + start)
+    pos = 2 * start
     target.debug[pos:pos + 2 * count] = list(temporary)
     target.top.extend(deepcopy(pair))
 
@@ -251,6 +249,7 @@ def place(base_jmx: bytes, pair: _Pair, scenario: _Row, *, mode: str,
     target = _target(root, scenario, variables)
     start = _index(target.prerequisites, mode, exchange_ids, before_exchange_id)
     _insert(target, pair, start, len(exchange_ids))
+    _require(not any(n.tag.startswith("JSR223") for n in root.iter()))
     _require(sum(1 for _ in root.iter()) <= jmeter.MAX_DOCUMENT_NODES, _LIMIT)
     try:
         return jmeter._serialize(root)
