@@ -37,6 +37,7 @@ from har2load.runtime_types import (
     EXTENSION_RUNTIME_PROFILE,
     RUNTIME_PROFILE,
     RuntimePlan,
+    RuntimeSlot,
 )
 
 if TYPE_CHECKING:
@@ -102,8 +103,6 @@ def _native_extractors(plan: RequestPlan) -> tuple[Candidate, ...]:
 def _binding_maps(plan: RuntimePlan, maps: list[dict[str, JSONValue]]) -> None:
     mapped = {m["entity_id"] for m in maps if m["kind"] == "binding"}
     requests = {m["entity_id"]: m["locator"] for m in maps if m["kind"] == "request"}
-    from har2load.runtime_types import RuntimeSlot
-
     for request in plan.requests:
         for template in runtime.templates(request):
             for slot in template.parts:
@@ -164,6 +163,9 @@ class JMeterGenerator:
             if plan.jmeter_layout is not None and self.legacy_sampler_labels:
                 raise _Rejected("JMETER_LAYOUT_INVALID")
             native = aliases is not None
+            loops = (plan.jmeter_layout or {}).get("row_loops")
+            if loops and not native:
+                raise _Rejected("JMETER_ROW_LOOP_REQUIRES_NATIVE_LAYOUT")
             if plan.runtime and not native:
                 raise _Rejected("JMETER_NATIVE_FIELDS_REQUIRE_ORDINARY_LAYOUT")
             selection = _native_extractors(plan)
@@ -172,23 +174,71 @@ class JMeterGenerator:
                                        argument_mode="raw" if native else self.argument_mode)
             if aliases is not None:
                 self._ordinary(root, plan, mappings, aliases, selection)
+                rewritten = environment.rewrite_url_parameters(
+                    root, plan, aliases,
+                    review_custom_primary_alias=plan.review_custom_primary_alias)
+                if rewritten:
+                    metadata["embedded_origin_references"] = rewritten
+                if plan.runtime and any(c.input_name or "${" in c.expression for c in selection):
+                    metadata["extractor_chain_policy"] = "native_ordered_v1"
+                    cast(list[JSONValue], metadata["limitations"]).append(
+                        "Variable predicates require restricted live IDs. Native filters do not "
+                        "enforce uniqueness. Dependent pools were not sampled during preparation.")
                 counts = {c.component_type for c in selection}
-                if "RegexExtractor" in counts:
+                if any(c.component_type == "RegexExtractor" and not c.input_name
+                       for c in selection):
                     from har2load.jmeter_text_extractor import HEADER, LIMITATION, POLICIES
                     metadata["response_header_policy"] = POLICIES[HEADER]
                     cast(list[JSONValue], metadata["limitations"]).append(LIMITATION)
                 metadata["native_extractor_count"] = len(selection)
                 metadata["native_json_extractor_count"] = sum(
                     c.component_type == "JSONPostProcessor" for c in selection)
+                if "JMESPathExtractor" in counts:
+                    metadata["native_jmespath_extractor_count"] = sum(c.jmespath for c in selection)
+                    cast(list[JSONValue], metadata["sources"]).append(
+                        "https://raw.githubusercontent.com/apache/jmeter/rel/v5.6.2/src/components/"
+                        "src/main/java/org/apache/jmeter/extractor/json/jmespath/"
+                        "JMESPathExtractor.java")
+                    limits.append("Bounded JMESPath: live shapes, rank precision and ties "
+                                  "are not validated by the native extractor.")
+                if plan.runtime and any(
+                        isinstance(p, RuntimeSlot) and p.encoding == "inner_json"
+                        for r in plan.runtime.requests if r.body for p in r.body.parts):
+                    metadata["inner_json_policy"] = "native_inner_scalar_v1"
+                    limits.append("Dynamic strings inside encoded JSON must remain free of "
+                                  "double quotes, backslashes and controls. No live escaping.")
                 metadata["native_extractor_types"] = cast(JSONValue, sorted(counts))
                 metadata["random_one_extractor_count"] = sum(c.random_one for c in selection)
                 metadata["all_concat_extractor_count"] = sum(
                     c.selection_policy == "all_concat" for c in selection)
                 metadata["local_groovy_count"] = sum(
                     n.tag.startswith("JSR223") for n in root.iter())
+                if plan.runtime and any(b.get("json_string_outputs") for b in plan.runtime.blocks):
+                    metadata["local_json_string_policy"] = "author_escaped_contents_v1"
+                    cast(list[JSONValue], metadata["limitations"]).append(
+                        "The author supplies JSON string contents without outer quotes, "
+                        "including on failure. Escaping and live output size are not verified.")
+                if plan.runtime and any(
+                        isinstance(p, RuntimeSlot) and (p.encoding == "path" or n.method == "POST")
+                        for n, r in zip(plan.requests, plan.runtime.requests, strict=True)
+                        for p in r.url.parts):
+                    metadata["url_binding_policy"] = "native_urlencode_v1"
+                    if any(isinstance(p, RuntimeSlot) and p.unreserved
+                           for r in plan.runtime.requests for p in r.url.parts):
+                        metadata["url_binding_policy"] = "explicit_unreserved_v1"
+                        cast(list[JSONValue], metadata["limitations"]).append(
+                            "Bare URL references require unreserved ASCII tokens at runtime.")
+                    cast(list[JSONValue], metadata["limitations"]).append(
+                        "URL slots require decoded inputs. Live path IDs must be nonempty, "
+                        "printable, space-free and not dot segments; no runtime guard is added.")
                 if metadata["all_concat_extractor_count"]:
                     cast(list[JSONValue], metadata["limitations"]).append(
                         "The _ALL export can remain absent or stale on a skipped/failed producer.")
+                if loops:
+                    from har2load.jmeter_row_loops import install
+
+                    install(root, mappings, cast(list[dict[str, JSONValue]], loops), metadata,
+                            legacy=plan.review_indexed_loops, reserved=plan.jmeter_reserved_names)
                 if sum(1 for _ in root.iter()) > MAX_DOCUMENT_NODES:
                     raise _Rejected("JMETER_OUTPUT_LIMIT")
             elif self.host_defaults:
@@ -207,7 +257,8 @@ class JMeterGenerator:
     def _ordinary(self, root: ET.Element, plan: RequestPlan, maps: list[dict[str, JSONValue]],
                   aliases: dict[str, str], selection: tuple[Candidate, ...]) -> None:
         if plan.runtime is None:
-            environment.lower(root, plan, aliases, self.udv_groups, self.argument_mode, maps)
+            environment.lower(root, plan, aliases, self.udv_groups, self.argument_mode, maps,
+                              review_custom_primary_alias=plan.review_custom_primary_alias)
             if self.argument_mode != "raw":
                 _editable_tables(root, plan, maps, self.argument_mode, reserve=0)
             return
@@ -217,7 +268,8 @@ class JMeterGenerator:
         attach(root, plan.runtime, selection, maps)
         attach_local(root, plan.runtime, maps)
         _binding_maps(plan.runtime, maps)
-        environment.lower(root, plan, aliases, self.udv_groups, self.argument_mode, maps)
+        environment.lower(root, plan, aliases, self.udv_groups, self.argument_mode, maps,
+                          review_custom_primary_alias=plan.review_custom_primary_alias)
 
 
 def _metadata(runtime_plan: RuntimePlan | None = None,
@@ -400,7 +452,7 @@ def _document(plan: RequestPlan, *, legacy_sampler_labels: bool, include_query: 
     _arguments(test_plan, "TestPlan.user_defined_variables")
     mappings: list[dict[str, JSONValue]] = []
     if plan.runtime is not None:
-        sources.attach_inputs(test_plan, plan.runtime, mappings)
+        sources.attach_inputs(root, plan.runtime, mappings)
     _cookie_manager(children, plan.initial_cookies)
     debug_tree = placement.thread_group(children)
     requests = {request.id: request for request in plan.requests}
@@ -415,13 +467,14 @@ def _document(plan: RequestPlan, *, legacy_sampler_labels: bool, include_query: 
     _property(listener, "filename", "")
     if plan.jmeter_layout is not None:
         from har2load.jmeter_business import render
-        render(root, mappings, plan.jmeter_layout)
+        render(root, mappings, plan.jmeter_layout,
+               original_titles=plan.review_short_fragment_titles)
     if plan.runtime is None and argument_mode != "raw":
         # Reserve the same headroom for literal and defaults layouts. Otherwise
         # normalizing hosts during composition could change which rows are editable.
-        # Defaults: five fixed nodes; at most four alias nodes and one original
+        # Defaults and visible panel: eight fixed nodes; four alias nodes and one original
         # spelling marker per request (see jmeter_hosts.lower).
-        _editable_tables(root, plan, mappings, argument_mode, reserve=5 * (1 + len(requests)))
+        _editable_tables(root, plan, mappings, argument_mode, reserve=8 + 5 * len(requests))
     return root, mappings
 
 

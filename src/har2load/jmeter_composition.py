@@ -41,6 +41,7 @@ class SamplerPolicy:
     legacy: bool
     include_query: bool
     argument_mode: str
+    visible_hosts: bool | None = None
 
     def generate(self, plan: RequestPlan, defaults: bool) -> bytes | None:
         _require(type(self.legacy) is bool and type(self.include_query) is bool
@@ -139,7 +140,8 @@ def _cookie(node: ET.Element) -> NativeCookie:
 
 
 def _static_aliases(root: ET.Element) -> dict[str, str]:
-    entries = root.findall("./hashTree/TestPlan/elementProp/collectionProp/elementProp")
+    entries = root.findall("./hashTree/hashTree/Arguments[@testname='UDV Target']/"
+                           "collectionProp/elementProp")
     _require(0 < len(entries) <= jmeter.MAX_REQUESTS)
     result: dict[str, str] = {}
     for entry in entries:
@@ -196,7 +198,7 @@ def _steps(root: ET.Element, defaults: bool
            ) -> Iterator[tuple[NativeGroup, list[NativeRequest]]]:
     branch = root[0][1]
     aliases = _static_aliases(root) if defaults else None
-    for i, (step, subtree) in enumerate(_pairs(branch)[2 + int(defaults):-1], 1):
+    for i, (step, subtree) in enumerate(_pairs(branch)[2 + 2 * int(defaults):-1], 1):
         _require(step.tag == "TestFragmentController")
         gid, label = _prop(step, _COMMENTS), step.attrib["testname"].removeprefix(f"TF_{i}_")
         [(_, samplers)] = _pairs(subtree)
@@ -245,7 +247,20 @@ def _round_trip(root: ET.Element, plan: RequestPlan, defaults: bool, claims: _Cl
 
 
 def _verify(root: ET.Element, claims: _Claims) -> tuple[ET.Element, RequestPlan, bool]:
-    defaults = root[0][1][0].tag == "ConfigTestElement"
+    if claims.defaults and claims.policy and claims.policy.visible_hosts is not None:
+        _require((root[0][1][0].tag == "Arguments") == claims.policy.visible_hosts)
+    # Historical static inputs placed aliases in TestPlan. Normalize the read-only
+    # parsed copy for full structural comparison; never generate that layout.
+    if root[0][1][0].tag == "ConfigTestElement":
+        from har2load.jmeter_udv_groups import TARGET, prepend
+
+        old = root[0][0].find("elementProp[@name='TestPlan.user_defined_variables']/collectionProp")
+        if old is None or not len(old) or old.text and old.text.strip():
+            _reject()
+        prepend(root[0][1], {TARGET: {}})
+        root[0][1][0][0].extend(old)
+        old[:] = []
+    defaults = root[0][1][0].tag == "Arguments"
     _require(claims.defaults is None or defaults is claims.defaults)
     plan = _recover_plan(root, defaults)
     legacy = claims.policy.legacy if claims.policy else claims.legacy_labels

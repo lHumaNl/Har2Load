@@ -17,7 +17,8 @@ MAX_RUNTIME_FIELD_BYTES = 1024 * 1024
 class RuntimeSlot:
     binding_id: str
     variable_id: str
-    encoding: str  # text | header | path | form | json
+    encoding: str  # text | header | path | form | json | inner_json
+    unreserved: bool = False  # Explicit decoded, unreserved token contract for URL fields only.
 
 
 @dataclass(frozen=True)
@@ -52,7 +53,8 @@ def runtime_document(plan: RuntimePlan) -> dict[str, JSONValue]:
                 result.append(part)
             else:
                 result.append({"binding_id": part.binding_id, "variable_id": part.variable_id,
-                               "encoding": part.encoding})
+                               "encoding": part.encoding,
+                               **({"url_encoding": "unreserved_v1"} if part.unreserved else {})})
         return result
 
     return {"variables": [deepcopy(v) for v in plan.variables],

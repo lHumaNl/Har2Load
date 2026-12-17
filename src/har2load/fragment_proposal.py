@@ -96,17 +96,27 @@ def _recorded_layout(tagged: list[tuple[str, _Step]], business: str, uc_id: str 
             "steps": steps}
 
 
-def _groups(layout: _Row, owners: dict[str, _Step]) -> Iterator[_Row]:
+def _groups(layout: _Row, owners: dict[str, _Step], *, recorded: bool) -> Iterator[_Row]:
     for tf, ids in groupby(cast(list[str], layout["prerequisites"]), key=lambda e: owners[e].tf):
-        yield {"name": tf, "prerequisites": list(ids)}
+        members = list(ids)
+        fragment: _Row = {"name": tf, "prerequisites": cast(JSONValue, members)}
+        if recorded:
+            steps: list[JSONValue] = []
+            for marker, group in groupby(members, key=owners.__getitem__):
+                identifier = f"step{marker.number}"
+                steps.append({"id": identifier, "exchange_ids": list(group),
+                              "name": marker.label if _IDENTIFIER.fullmatch(marker.label)
+                              else identifier})
+            fragment["prerequisite_steps"] = steps
+        yield fragment
     by_step: list[tuple[str, str]] = []
     for step in cast(list[_Row], layout["steps"]):
         names = {owners[e].tf for e in cast(list[str], step["exchange_ids"])}
         _require(len(names) == 1, "Business step crosses a TF boundary or has no traffic. "
                  "Assign the layout explicitly; no step was split or guessed.")
         by_step.append((names.pop(), cast(str, step["id"])))
-    for tf, members in groupby(by_step, key=lambda p: p[0]):
-        yield {"name": tf, "steps": [s for _, s in members]}
+    for tf, related in groupby(by_step, key=lambda p: p[0]):
+        yield {"name": tf, "steps": [s for _, s in related]}
 
 
 def propose(app: Application, workspace: Path, revision: int, map_file: Path, map_sha256: str, *,
@@ -154,9 +164,13 @@ def propose(app: Application, workspace: Path, revision: int, map_file: Path, ma
     if existing is not None:
         _require(existing == layout, "Base layout differs from the pinned revision.")
     validate_layout(layout, grouping.ordered_exchange_ids)
-    fragments = list(_groups(layout, dict(tagged)))
-    _require("fragments" not in layout or layout["fragments"] == fragments,
-             "Existing named fragments differ. Review an explicit layout change.")
+    fragments = list(_groups(layout, dict(tagged), recorded=business_from is not None))
+    if "fragments" in layout:
+        declared = cast(list[_Row], layout["fragments"])
+        _require([{k: v for k, v in f.items() if k != "prerequisite_steps"}
+                  for f in declared] == fragments,
+                 "Existing named fragments differ. Review an explicit layout change.")
+        fragments = declared
     layout = {**layout, "fragments": cast(JSONValue, fragments)}
     ops: list[JSONValue] = []
     if snap.scenario["schema_version"] == "1.5":

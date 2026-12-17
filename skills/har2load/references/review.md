@@ -2,17 +2,24 @@
 
 Review without changing model/files, creating a workspace, applying changes,
 publishing reports/generation, running native tools or contacting endpoints.
-Use `summary`, `inspect`, `analyze`, `validate`, `changes history` and paginated
+Use `summary`, `inspect`, `inspect-json`, `audit bindings`, `analyze`, `validate`,
+`changes history` and paginated
 `report` **without `--output`**, pinned to the supplied revision (and report baseline).
 `changes validate` is read-only but **HEAD-only**: it has no `--revision` option.
 Use it only for a separately identified proposed changeset check against HEAD,
 recording the actual revision; never present it as historical-revision validation.
 `generate --check` is read-only but recomputes output: distinguish it from inspecting
 the actual delivered files, especially when initial-cookie options differ.
+Start with `review issues` at the pinned revision and `jmx structure` on the
+delivered JMX, both without file output in review-only mode. Check truncation
+and limitations. [Focused analysis](plans.md#focused-analysis) complements,
+but does not replace, validation and the delivery check.
 For an already delivered native-editable JMeter bundle, use `review exchanges`
 with that bundle and workspace. Compare its reported revision with the requested
-one; stop on mismatch. Supply both original HAR and selection directory only for
-an exact direct derivative. Follow the [pinned review pages](cli.md#explicit-selection-and-exchange-review);
+one; stop on mismatch. Supply original HAR and selection directory for a
+direct derivative; after conversion also pass `--before-http1` with the exact
+conversion input. For a supplied SAZ use [verify delivery](plans.md#verify-the-pair)
+without `--output`. Follow the [pinned review pages](cli.md#explicit-selection-and-exchange-review);
 a project's private path or a raw-to-selected index map is not public handoff data.
 Likewise, `compose jmeter --check` checks the ordered source directories and labels;
 use the supplied `--shared-steps FILE` only for an authorized shared-step check.
@@ -32,6 +39,23 @@ were the delivered result. Treat the author's explanation as a claim to check.
    alternatives and bounded coverage disclosed? Are equal values/temporal ordering
    incorrectly presented as proof of causality? Are cross-recording conflicts kept?
 3. **Correlation:** Does each binding have an appropriate source/type/lifecycle?
+   Check `audit bindings` on the pinned revision for recorded value and timing
+   evidence. Review differences, unverified values and timing separately.
+   For [all required inputs](model.md#preserve-run-inputs), compare Test Plan
+   UDV defaults and fixed request fields privately against the approved source.
+   Trace dynamic values to their live producers. Verify every request reference.
+   Flag unintended omissions, masking, placeholders and blank defaults, including
+   sensitive fields outside sign-in. Do not print values.
+   The embedded Test Plan variable table must be empty. Check visible Secrets
+   and Inputs panels, URLs in parameters, token encoding and client ID reuse.
+   Check extractor dependencies in actual XML order, variable scope, filters
+   and whether any later-response evidence is only partial. Require a reason
+   for each script that a sequence of simple extractors cannot address.
+   For `jmespath_v1`, inspect the native JMESPath component, variable scope,
+   actual projection and ranking, ties and draw count. For `inner_pointer`,
+   decode both layers of the recorded request; compare static content and
+   types, including quotes on failure markers. Do not equate capture-safe
+   strings with a guarantee that future names or addresses are safe.
    Are all necessary consumers covered without global substitutions? Are there
    unnecessary producer refreshes, hardcoded live values or stale fallback paths?
 4. **Failures:** Are missing/unavailable/empty/null distinct in recorded checks?
@@ -125,7 +149,7 @@ A required item with missing evidence is not a pass. No numerical score.
 
 | Item | What to compare in the actual artifacts |
 |---|---|
-| Metric boundary | For auth, bootstrap and background requests, record separately “retained?” and “measured?”. Trace the approved first business action and reachable controller ancestry in the delivered JMX. |
+| Metric boundary | Verify direct DebugTG module calls and a main TC inside every named TF. Check auth SCs and `TC_Auth` separately from business. For auth, bootstrap and background, record retention and which TC measures them. Trace the first business action and reachable ancestry. |
 | Selection semantics | Compare the business rule to the actual selector/consumer. Consider one changed condition (row order, current selection or empty eligible set); distinguish a structural argument from a tested outcome. |
 | Correlation coverage | Start from the required live fields, not just declared extractors. Trace each producer → selector → every intended consumer. List matching literals, missing or unreachable producers and deliberate exclusions; an extractor match alone is insufficient. |
 | Artifact identity | Give the exact deliverable JMX path/digest, workspace revision and input HAR digest; match the SAZ source digest to that HAR, verify its archive digest and requested comments. Bind any run evidence to this JMX, never to a sibling plan. |

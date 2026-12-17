@@ -118,6 +118,9 @@ def _block(record: Record) -> None:
     if record.get("runtime_abi") == LOCAL_GROOVY_ABI:
         _require(record["failure_policy"] == record["failed_input_policy"] == "author_managed")
         _require(record["reset_outputs"] is False)
+        if "json_string_outputs" in record:
+            encoded = _ids(record["json_string_outputs"], MAX_VARIABLE_REFS)
+            _require(bool(encoded) and set(encoded).issubset(outputs))
     else:
         _require(record["failure_policy"] == "mark_error_and_continue")
         _require(record["failed_input_policy"] == "skip_and_mark_outputs")
@@ -145,6 +148,8 @@ def _record_shape(kind: str, value: JSONValue, stored: bool) -> Record:
     optional = {"runtime_abi"} if "runtime_abi" in record else set()
     if optional and record["runtime_abi"] == LOCAL_GROOVY_ABI:
         _require(kind == "block" and record.get("target") == "jmeter")
+        if "json_string_outputs" in record:
+            optional.add("json_string_outputs")
         _require(all(record.get(key) == []
                      for key in ("helper_calls", "dependencies", "depends_on")))
     else:
@@ -247,11 +252,13 @@ def _behavior(variable: Record) -> str | None:
 
 
 def _outputs(block: Record, variables: Index) -> None:
+    encoded = set(cast(list[str], block.get("json_string_outputs", [])))
     for identifier in cast(list[str], block["outputs"]):
         _require(identifier in variables)
         variable = variables[identifier]
         _require(_behavior(variable) == block["behavior_id"])
         _require(variable["initialize"] == block["placement"])
+        _require(identifier not in encoded or variable["value_type"] == "string")
 
 
 def _counterpart_outputs(blocks: Index, variables: Index) -> None:
@@ -350,7 +357,7 @@ def _helper_plan(helper: Record) -> Record:
 def _block_plan(block: Record, grouping: Grouping) -> Record:
     result = {key: deepcopy(block[key]) for key in (
         "id", "behavior_id", "placement", "order", "depends_on", "inputs", "outputs",
-        "helper_calls", "runtime_abi",
+        "helper_calls", "runtime_abi", "json_string_outputs",
     ) if key in block}
     exchange = _object(block["placement"])["exchange_id"]
     result["group_id"] = next((group.id for group in grouping.groups

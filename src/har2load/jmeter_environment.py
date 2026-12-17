@@ -31,7 +31,7 @@ from har2load.runtime_types import RuntimeRequest, RuntimeSlot
 POLICY = "service_environment_v1"
 LIMITATION = ("Environment service references are structural. Explicit default ports in captured "
               "Host headers are blocked because HttpClient4 removes them.")
-__all__ = ["LIMITATION", "POLICY", "EnvironmentRejected", "lower"]
+__all__ = ["LIMITATION", "POLICY", "EnvironmentRejected", "lower", "rewrite_url_parameters"]
 _INVALID = "JMETER_ENVIRONMENT_PLAN_INVALID"
 _HEADER = "JMETER_ENVIRONMENT_HEADER_UNSUPPORTED"
 _HOST = "JMETER_ENVIRONMENT_HOST_UNSUPPORTED"
@@ -54,14 +54,62 @@ def _address(node: ET.Element, service: Service, *, inherit: bool, defaults: boo
         _set(node, "HTTPSampler." + prop, value)
 
 
+def _primary_groups(groups: dict[str, list[str]] | None, primary: Service,
+                    ) -> dict[str, list[str]] | None:
+    renames = primary.group_renames()
+    if not renames or not isinstance(groups, dict):
+        return groups
+    # Keep invalid shapes and duplicate assignments visible to the panel validator.
+    return {label: [renames.get(name, name) if isinstance(name, str) else name for name in names]
+            if isinstance(names, list) else names for label, names in groups.items()}
+
+
 def _settings(root: ET.Element, known: dict[Origin, Service], agents: dict[str, str],
               groups: dict[str, list[str]] | None) -> None:
     target = {k: v for service in known.values() for k, v in service.variables().items()}
     base = {_ENCODING: "UTF-8", **{name: value for value, name in agents.items()}}
     branch = root[0][1]
-    jmeter_hosts._defaults(branch)
-    _address(branch[0], next(iter(known.values())), inherit=False, defaults=True)
-    jmeter_udv_groups.attach(branch, target, base, groups)
+    primary = next(iter(known.values()))
+    jmeter_udv_groups.attach(branch, target, base, _primary_groups(groups, primary))
+    defaults = jmeter_hosts._defaults(branch)
+    _address(defaults, primary, inherit=False, defaults=True)
+
+
+def rewrite_url_parameters(root: ET.Element, plan: RequestPlan, aliases: dict[str, str], *,
+                           review_custom_primary_alias: bool = False) -> int:
+    """Keep the original URL suffix. Only editable, unbound, whole absolute URLs qualify."""
+    known = services((_request_origin(r, None) for r in plan.requests), aliases, set(),
+                     review_custom_primary_alias=review_custom_primary_alias)
+    requests = {r.id: r for r in plan.requests}
+    rewritten = 0
+    for node in root.iter("HTTPSamplerProxy"):
+        request = requests[node.findtext("*[@name='Har2Load.exchange_id']", "")]
+        folded = ({idx for idx, _ in request.label_query_bindings} if request.method == "GET"
+                  else set(request.bound_form_positions))
+        rows = node.findall(".//elementProp[@elementType='HTTPArgument']")
+        for index, row in enumerate(rows):
+            if (index in folded or row.findtext("*[@name='HTTPArgument.always_encode']") != "true"):
+                continue
+            prop = row.find("*[@name='Argument.value']")
+            if prop is None or not prop.text:
+                continue
+            match = re.fullmatch(r"(https?)://([^/?#\s]+)([/?#]\S*)?", prop.text, re.I)
+            if not match:
+                continue
+            try:
+                origin = Origin.parse(match[1], match[2])
+            except EnvironmentRejected:
+                continue
+            if service := known.get(origin):
+                # Redirect and issuer comparisons may require exact spelling, not just
+                # equivalent origins. Do not normalize case, IPv6 or zero-padded ports.
+                if match[1] != origin.scheme or match[2] not in (
+                        origin.host, origin.host + ":" + origin.port):
+                    continue
+                prop.text = (ref(service.protocol) + "://" + service.authority_ref(match[2])
+                             + (match[3] or ""))
+                rewritten += 1
+    return rewritten
 
 
 def _request_origin(request: NativeRequest, dynamic: RuntimeRequest | None) -> Origin:
@@ -192,7 +240,7 @@ def _validate_header_layout(plan: RequestPlan, origins: dict[str, Origin]) -> No
 
 
 def _layout(root: ET.Element, plan: RequestPlan, aliases: dict[str, str],
-            groups: dict[str, list[str]] | None) -> _Layout:
+            groups: dict[str, list[str]] | None, *, review_custom_primary_alias: bool) -> _Layout:
     dynamic = {r.id: r for r in plan.runtime.requests} if plan.runtime else {}
     origins = {r.id: _request_origin(r, dynamic.get(r.id)) for r in plan.requests}
     _validate_header_layout(plan, origins)
@@ -200,7 +248,8 @@ def _layout(root: ET.Element, plan: RequestPlan, aliases: dict[str, str],
     reserved.update(plan.jmeter_reserved_names)
     names = (jmeter_native_runtime.binding_names(plan.runtime, plan.jmeter_reserved_names)
              if plan.runtime else {})
-    known = services(origins.values(), aliases, reserved)
+    known = services(origins.values(), aliases, reserved,
+                     review_custom_primary_alias=review_custom_primary_alias)
     settings = _HeaderSettings(known, reserved)
     # Assign userAgent ordinals in capture order, before visiting authored sampler geometry.
     headers = {r.id: _headers(r, dynamic.get(r.id), settings) for r in plan.requests}
@@ -212,8 +261,10 @@ def _layout(root: ET.Element, plan: RequestPlan, aliases: dict[str, str],
 
 def lower(root: ET.Element, plan: RequestPlan, aliases: dict[str, str],
           groups: dict[str, list[str]] | None, mode: str,
-          mappings: list[dict[str, JSONValue]]) -> frozenset[str]:
-    layout = _layout(root, plan, aliases, groups)
+          mappings: list[dict[str, JSONValue]], *,
+          review_custom_primary_alias: bool = False) -> frozenset[str]:
+    layout = _layout(root, plan, aliases, groups,
+                     review_custom_primary_alias=review_custom_primary_alias)
     for branch in root.iter("hashTree"):
         for sampler, tree in zip(branch[::2], branch[1::2], strict=True):
             if sampler.tag == "HTTPSamplerProxy":

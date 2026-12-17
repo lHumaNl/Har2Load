@@ -331,9 +331,9 @@ class ReportBuilder:
         has_code = bool(extensions["blocks"] or extensions["helpers"])
         provenance = _provenance(snapshot)
         diff = _diff(snapshot.scenario, baseline)
-        failed = any(item["status"] not in ("matched", "unavailable", "limit_exceeded")
+        failed = any(item["status"] not in ("matched", "unavailable", "limit_exceeded", "partial")
                      for item in _objects(checks))
-        unverified = any(item["status"] in ("unavailable", "limit_exceeded")
+        unverified = any(item["status"] in ("unavailable", "limit_exceeded", "partial")
                          for item in _objects(checks))
         document: dict[str, JSONValue] = {
             "report_schema_version": "1.1", "producer_version": __version__,

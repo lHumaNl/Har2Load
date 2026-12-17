@@ -12,6 +12,7 @@ from har2load.binding_locations import BindingLocations, SourceViews, _form, _pa
 from har2load.domain import Har2LoadError, JSONValue
 from har2load.generation_types import NativeRequest
 from har2load.jmeter_native_fields import _META
+from har2load.jmeter_native_runtime import path_token
 from har2load.materialization import MAX_FIELDS, MAX_HEADERS, _query_pairs, _Request
 from har2load.parameters import MAX_BINDINGS, MAX_LOCATION_LENGTH
 from har2load.runtime_types import MAX_RUNTIME_FIELD_BYTES, MAX_RUNTIME_VALUE_BYTES
@@ -90,16 +91,23 @@ def _headers(state: _Scan, raw: _Row) -> None:
             state.add("request_header", "unsupported_header", index=index)
 
 
-def _path(state: _Scan, raw: _Row) -> None:
-    path = urlsplit(_url(raw)).path
+def _path(state: _Scan, request: _Request) -> None:
+    path = urlsplit(_url(request.request)).path
     if path.count("/") > MAX_FIELDS:
         raise _Limit
+    status = state.field(path_token(state.literal))
+    try:
+        relative = request.url().split("://", 1)[1].partition("/")[2]
+        upper = 1 + len(relative) + 3 * MAX_RUNTIME_VALUE_BYTES
+    except Har2LoadError:
+        upper = MAX_RUNTIME_FIELD_BYTES + len(path) + 1
     for index, part in enumerate(path.split("/")[1:]):
         state.visit()
         if _BAD_ESCAPE.search(part):
             raise ValueError
-        if state.literal in unquote(part, errors="strict"):
-            state.add("request_path", "unsupported_path", index=index)
+        exact = status if upper - len(part) <= MAX_RUNTIME_FIELD_BYTES else _NATIVE
+        if reason := state.strings(unquote(part, errors="strict"), exact):
+            state.add("request_path", reason, index=index)
 
 
 def _url(raw: _Row) -> str:
@@ -177,7 +185,24 @@ def _query(state: _Scan, request: _Request) -> None:
         source = _query_pairs(rows)
     else:
         source = urlsplit(_url(raw)).query
-    _parameters(state, source, "request_query", _get_prefix(request, source))
+    if source and raw.get("method") == "POST":
+        _post_query(state, request, source)
+    else:
+        _parameters(state, source, "request_query", _get_prefix(request, source))
+
+
+def _post_query(state: _Scan, request: _Request, source: str) -> None:
+    # A POST keeps the query in Path even when its body uses Parameters.
+    if source.count("&") >= MAX_FIELDS:
+        raise _Limit
+    path_size = len(urlsplit(request.url()).path)
+    upper = path_size + 1 + len(source) + 3 * MAX_RUNTIME_VALUE_BYTES
+    fields = [piece for piece in source.split("&") if piece]
+    for index, (piece, (key, value)) in enumerate(zip(fields, _form(source), strict=True)):
+        state.visit()
+        ok = bool(key) and upper - len(piece.partition("=")[2]) <= MAX_RUNTIME_FIELD_BYTES
+        if reason := state.strings(value, state.field(ok)):
+            state.add("request_query", reason, index=index)
 
 
 def _get_prefix(request: _Request, source: str) -> int | None:
@@ -404,7 +429,7 @@ def scan_exchange(views: SourceViews, exchange_id: str, literal: str, value_type
         return [({"area": "request"}, "unscanned_invalid")]
     try:
         state.section("request_header", lambda: _headers(state, request.request))
-        state.section("request_path", lambda: _path(state, request.request))
+        state.section("request_path", lambda: _path(state, request))
         state.section("request_query", lambda: _query(state, request))
         state.section("request_body", lambda: _body(state, request))
     except _Limit:

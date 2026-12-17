@@ -34,7 +34,7 @@ def _entries():
         _entry("form?keep=query", media="application/x-www-form-urlencoded",
                text=f"f=keep&f={COLOR}&f={ORDER}"),
         _entry("text", media="text/plain", text=TEXT),
-        _entry(f"archive/{ORDER}", headers=[("X-Shade", COLOR)]),
+        _entry(f"archive/prefix-{ORDER}", headers=[("X-Shade", COLOR)]),
     ]
 
 
@@ -103,7 +103,7 @@ def test_pinned_partial_change_only_rewrites_explicit_consumers(tmp_path, capsys
     rows = preview["rows"]
     assert {(s["location"]["area"], s["reason"]) for s in rows
             if s["exchange_id"] == archive} == {
-                ("request_path", "unsupported_path"), ("request_header", "unsupported_header")}
+                ("request_path", "partial_value"), ("request_header", "unsupported_header")}
     assert all(s["exchange_id"] not in (before, producer) for s in rows)
     page = cli(*bulk, "--offset", 1, "--limit", 2, "--preview-pin", pin,
                "--check", private=True)["data"]
@@ -138,7 +138,7 @@ def test_pinned_partial_change_only_rewrites_explicit_consumers(tmp_path, capsys
     assert _args(samplers[before]) == [("id", ORDER)]
     assert _args(samplers[producer]) == [("id", ORDER), ("shade", COLOR)]
     assert _args(samplers[second]) == [("shade", COLOR), ("handoff", ORDER_REF)]
-    assert samplers[archive].findtext("*[@name='HTTPSampler.path']") == f"/archive/{ORDER}"
+    assert samplers[archive].findtext("*[@name='HTTPSampler.path']") == f"/archive/prefix-{ORDER}"
     branches = {n.findtext("*[@name='Har2Load.exchange_id']"): parent[i + 1]
                 for parent in root.iter("hashTree") for i, n in enumerate(parent)
                 if n.tag == "HTTPSamplerProxy"}

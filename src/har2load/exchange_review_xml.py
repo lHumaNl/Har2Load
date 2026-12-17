@@ -124,7 +124,9 @@ def _representation(identifier: str, sampler: _Sampler, mapping: _Row) -> str:
     _require(mapping.get("entity_id") == loc.get("request_exchange_id") == identifier)
     _require(loc.get("element_type") == _SAMPLER
              and loc.get("component_path") == list(sampler.path))
-    _require(_prop(sampler.element, EXCHANGE_PROPERTY) == identifier)
+    template = (_text(_obj(loc["row_loop"])["template_exchange_id"])
+                if "row_loop" in loc else identifier)
+    _require(_prop(sampler.element, EXCHANGE_PROPERTY) == template)
     representation = _text(mapping.get("argument_representation"))
     _require(representation in _ARGUMENTS)
     return representation

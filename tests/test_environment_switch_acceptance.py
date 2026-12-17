@@ -219,8 +219,11 @@ def test_runtime_bindings_and_authored_source_survive_switch(tmp_path, capsys, a
     assert "visor" in variable(address(side)[1]).lower()
 
     assert udvs(tree)["INPUT"] == BOUND
-    assert [prop(r, "Argument.name") for r in tree.findall(
+    assert not tree.findall(
         ".//TestPlan/elementProp[@name='TestPlan.user_defined_variables']/collectionProp/elementProp"
+    )
+    assert [prop(r, "Argument.name") for r in tree.findall(
+        ".//Arguments[@testname='UDV Inputs']/collectionProp/elementProp"
     )] == ["INPUT"]
     sampler, branch = sampler_children(tree)[-1]
     assert static_headers(branch)["X-Bound"] == "recorded"

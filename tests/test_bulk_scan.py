@@ -67,7 +67,7 @@ def test_request_only_no_names_hosts_or_fragments() -> None:
                                  {"name": "X-Token", "value": "Bearer needle"},
                                  {"name": "Host", "value": "needle.invalid"}]}
     assert _scan(request) == [_at("header", "unsupported_header", index=1),
-                              _at("path", "unsupported_path", index=1),
+                              _at("path", index=1),
                               _at("query", "partial_value", index=0)]
 
 
@@ -82,11 +82,17 @@ def test_decoded_ordered_parameter_values_only(area: str) -> None:
 
 def test_layouts_do_not_mix_post_query_and_body_or_get_with_body() -> None:
     raw: _Row = {"url": _HOST + "/?q=needle", **_body(_FORM, "q=needle")}
-    assert _scan(raw) == [_at("query", "unsupported_layout", index=0), _at("form", index=0)]
+    assert _scan(raw) == [_at("query", index=0), _at("form", index=0)]
     assert _scan({"method": "GET", **raw}) == [_at("query", "unsupported_layout", index=0),
                                               _at("form", "unsupported_layout", index=0)]
     assert _scan({"method": "GET", **_body("text/plain", "needle")}) == [
         _at("text", "unsupported_layout", start=0, end=6)]
+
+
+def test_unsafe_path_does_not_hide_eligible_indexed_post_query() -> None:
+    raw: _Row = {"url": _HOST + "/a%20b?id=a+b&&keep=x&id=a%20b", "bodySize": 0}
+    assert _scan(raw, "a b") == [
+        _at("path", "unsupported_layout", index=0), _at("query", index=0), _at("query", index=2)]
 
 
 def test_selected_query_and_body_views_only() -> None:
@@ -155,7 +161,7 @@ def test_get_slot_budget_uses_surviving_query_and_relative_path(monkeypatch: pyt
 
 def test_decode_once_and_keep_path_plus_distinct_from_query_plus() -> None:
     request: _Row = {"method": "GET", "url": _HOST + "/a+b/x%2520y?q=a+b&q=a%2Bb"}
-    assert _scan(request, "a+b") == [_at("path", "unsupported_path", index=0),
+    assert _scan(request, "a+b") == [_at("path", index=0),
                                      _at("query", index=1)]
     assert _scan(request, "a b") == [_at("query", index=0)]
     assert _scan(request, "x y") == []

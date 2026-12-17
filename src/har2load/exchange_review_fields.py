@@ -85,7 +85,8 @@ def verify_fields(capture: Capture, grouping: Grouping, scenario: _Row, report: 
     _check(not any(_objects(extensions.get("blocks", []))))
     _check(not any(_objects(extensions.get("helpers", []))))
     _check(not any(n.tag.startswith("JSR223") or n.tag in (
-        "JSONPostProcessor", "RegexExtractor", "BoundaryExtractor") for n in root.iter()))
+        "JSONPostProcessor", "RegexExtractor", "BoundaryExtractor", "JMESPathExtractor",
+        "LoopController", "CounterConfig") for n in root.iter()))
     locations = _locations(scenario)
     mode = _mode(report, locations)
     pairs = {_prop(node, EXCHANGE_PROPERTY): (node, branch)

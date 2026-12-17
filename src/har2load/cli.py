@@ -73,26 +73,65 @@ def parser() -> argparse.ArgumentParser:
     tf_dest = tf.add_mutually_exclusive_group(required=True)
     tf_dest.add_argument("--check", action="store_true", help="Preview fragment counts; no writes")
     tf_dest.add_argument("--output", type=Path, help="New proposed changeset file; does not apply")
+    inventory = commands.add_parser("inventory", help="Private pre-import route and step inventory")
+    inventory.add_argument("source", type=Path)
+    inventory.add_argument("--output", type=Path, required=True, help="New private JSON file")
+    inventory.add_argument("--draft", type=Path, help="New editable selection draft")
     select = commands.add_parser("select", help="Derive an explicit private load copy")
-    har = select.add_subparsers(dest="format", required=True).add_parser(
-        "har", help="Select source entries by pinned zero-based ranges")
-    har.add_argument("source", type=Path)
-    har.add_argument("--plan", type=Path, required=True)
-    selection = har.add_mutually_exclusive_group(required=True)
-    selection.add_argument("--check", action="store_true", help="Render and hash without writes")
-    selection.add_argument("--output", type=Path, help="New directory for selected.har and map")
+    formats = select.add_subparsers(dest="format", required=True)
+    for name, description, destination_help in (
+        ("har", "Select source entries by pinned zero-based ranges", "New selection directory"),
+        ("plan", "Compile compact JSON selection decisions", "New select har plan file"),
+    ):
+        har = formats.add_parser(name, help=description)
+        har.add_argument("source", type=Path)
+        har.add_argument("--plan", type=Path, required=True)
+        selection = har.add_mutually_exclusive_group(required=True)
+        selection.add_argument("--check", action="store_true", help="Render without writes")
+        selection.add_argument("--output", type=Path, help=destination_help)
+    author = commands.add_parser("author", help="Compile a resumable JSON plan, never apply it")
+    author_actions = author.add_subparsers(dest="action", required=True)
+    for verb in ("init", "check", "prepare"):
+        action = author_actions.add_parser(verb)
+        action.add_argument("--workspace", type=Path, required=True)
+        if verb == "init":
+            action.add_argument("--revision", type=int, required=True)
+        else:
+            action.add_argument("plan", type=Path)
+        if verb == "check":
+            action.add_argument("--report", type=Path, help="New private preview JSON file")
+        else:
+            action.add_argument("--output", type=Path, required=True,
+                                help="New draft file" if verb == "init" else "New directory")
+        if verb == "prepare":
+            action.add_argument("--plan-sha256", required=True, help="Digest from author check")
     review = commands.add_parser("review", help="Review generated offline evidence")
-    exch = review.add_subparsers(dest="view", required=True).add_parser(
-        "exchanges", help="Reconcile a pinned generated JMeter bundle against its workspace")
+    reviews = review.add_subparsers(dest="view", required=True)
+    exch = reviews.add_parser("exchanges", help="Reconcile a generated bundle with its workspace")
+    issues = reviews.add_parser("issues", help="Only evidence gaps, mismatches and problem indices")
+    _private_view(issues)
+    for key in ("bundle", "source", "selection", "before-http1"):
+        issues.add_argument("--" + key, type=Path)
     exch.add_argument("--workspace", type=Path, required=True)
     exch.add_argument("--bundle", type=Path, required=True)
     exch.add_argument("--source", type=Path, help="Original HAR for a directly selected capture")
     exch.add_argument("--selection", type=Path, help="Matching selection output directory")
-    exch.add_argument("--offset", type=int, default=0)
-    exch.add_argument("--limit", type=int, default=10, help="Maximum rows per page (1..20)")
+    _paging(exch, 10, "Maximum rows per page (1..20)")
+    exch.add_argument("--before-http1", type=Path, help="Verified input to final HTTP/1 conversion")
     exch.add_argument("--review-pin", help="Identity of bundle and optional map for continuation")
+    verify = commands.add_parser("verify", help="Check offline delivery integrity")
+    delivery = verify.add_subparsers(dest="action", required=True).add_parser("delivery")
+    for key in ("workspace", "bundle", "saz", "source", "selection", "before-http1", "output"):
+        delivery.add_argument("--" + key, type=Path, required=key in ("workspace", "bundle", "saz"))
+    delivery.add_argument("--revision", type=int, required=True)
+    delivery.add_argument("--capture-review", action="store_true")
+    delivery.add_argument("--reconstruct-forms", action="store_true")
     jmx = commands.add_parser("jmx", help="Inspect a local donor or transfer one approved fragment")
     views = jmx.add_subparsers(dest="action", required=True)
+    structure = views.add_parser("structure", help="Inspect tree, counters, UDV and variable use")
+    structure.add_argument("donor", type=Path)
+    structure.add_argument("--donor-sha256")
+    structure.add_argument("--output", type=Path, help="New private structure report")
     tree = views.add_parser("tree", help="Page through the private component hierarchy")
     tree.add_argument("donor", type=Path)
     tree.add_argument("--offset", type=int, default=0)
@@ -148,12 +187,35 @@ def parser() -> argparse.ArgumentParser:
     importing.add_argument("--step-gap-seconds", type=float, default=5.0)
     summary = commands.add_parser("summary", help="Page through entry metadata (no URLs or bodies)")
     summary.add_argument("--workspace", required=True, type=Path)
-    summary.add_argument("--offset", type=int, default=0)
-    summary.add_argument("--limit", type=int, default=20, help="1 to 100 entries")
+    _paging(summary, 20, "1 to 100 entries")
     summary.add_argument("--revision", type=int, help="Read an immutable historical revision")
+    array = commands.add_parser("inspect-array", help="Profile response rows and later matches")
+    _private_view(array)
+    array.add_argument("--index", type=int, required=True, help="Zero-based final HAR index")
+    array.add_argument("--pointer", default="", help="RFC 6901 array pointer in response JSON")
+    suggest = commands.add_parser("suggest", help="Propose decisions without applying them")
+    loops = suggest.add_subparsers(dest="action", required=True).add_parser(
+        "loops", help="Find recorded list-to-request patterns suitable for layout.row_loops")
+    _private_view(loops)
+    loops.add_argument("--index", type=int, help="Limit search to one response index")
+    loops.add_argument("--pointer", help="With --index: inspect only this array pointer")
+    shape = commands.add_parser("inspect-json", help="Inspect JSON structure without scalar values")
+    _exchange(shape, required=True)
+    shape.add_argument("--side", required=True, choices=("request", "response"))
+    shape.add_argument("--pointer", default="", help="RFC 6901 location in the decoded JSON body")
+    shape.add_argument("--decode-string", action="store_true",
+                       help="Parse the selected string once as nested JSON")
+    shape.add_argument("--inner-pointer", default="", help="Pointer within the decoded string")
+    audit = commands.add_parser("audit", help="Read-only evidence checks")
+    bindings_audit = audit.add_subparsers(dest="action", required=True).add_parser(
+        "bindings", help="Compare declared consumers with recorded producers and timing")
+    for view in (shape, bindings_audit):
+        view.add_argument("--workspace", type=Path, required=True)
+        view.add_argument("--revision", type=int, required=True)
+        _paging(view, 20, "Rows per page (1..50)")
     inspect = commands.add_parser("inspect", help="Read an explicit, unredacted bounded fragment")
     inspect.add_argument("--workspace", required=True, type=Path)
-    inspect.add_argument("--exchange", help="Stable exchange ID from summary")
+    _exchange(inspect)
     inspect.add_argument("--section", default="entry", choices=[
         "entry", "request", "response", "request-body", "response-body", "groups", "diagnostics",
         "scenario", "history", "conflicts",
@@ -161,11 +223,10 @@ def parser() -> argparse.ArgumentParser:
         "validation-diagnostics", "analysis", "candidates", "analysis-diagnostics",
         "target-extensions", "code-blocks", "helpers", "extension-plan",
         "materialized-requests", "generation-diagnostics", "runtime-plan", "host-plan",
-        "correlation-rules", "redirects", "jmeter-layout",
+        "correlation-rules", "redirects", "jmeter-layout", "field-map",
     ])
     inspect.add_argument("--pointer", default="", help="RFC 6901 pointer relative to selected JSON")
-    inspect.add_argument("--offset", type=int, default=0, help="Character offset, not byte offset")
-    inspect.add_argument("--limit", type=int, default=4096, help="1 to 4096 characters")
+    _paging(inspect, 4096, "1 to 4096 characters")
     inspect.add_argument("--revision", type=int, help="Read an immutable historical revision")
     changes = commands.add_parser(
         "changes", help="Validate/apply a typed changeset or inspect history"
@@ -184,8 +245,7 @@ def parser() -> argparse.ArgumentParser:
         "validate", help="Check model contracts and recorded extractions"
     )
     validate.add_argument("--workspace", required=True, type=Path)
-    validate.add_argument("--offset", type=int, default=0)
-    validate.add_argument("--limit", type=int, default=20)
+    _paging(validate, 20, "1 to 100 checks")
     validate.add_argument("--revision", type=int)
     analyze = commands.add_parser(
         "analyze", help="Discover bounded candidates without applying edits"
@@ -250,6 +310,43 @@ def parser() -> argparse.ArgumentParser:
     return root
 
 
+def _private_view(view: argparse.ArgumentParser) -> None:
+    view.add_argument("--workspace", type=Path, required=True)
+    view.add_argument("--revision", type=int, required=True)
+    view.add_argument("--output", type=Path, help="New complete private JSON file")
+
+
+def _paging(view: argparse.ArgumentParser, default: int, description: str) -> None:
+    view.set_defaults(page_size=default)
+    view.add_argument("--output", type=Path, help="Full private JSON, new file; no paging")
+    view.add_argument("--offset", type=int)
+    view.add_argument("--limit", type=int, help=description)
+
+
+def _exchange(view: argparse.ArgumentParser, *, required: bool = False) -> None:
+    source = view.add_mutually_exclusive_group(required=required)
+    source.add_argument("--exchange", help="Stable exchange ID from summary")
+    source.add_argument("--index", type=int, help="Zero-based imported HAR index; pin --revision")
+
+
+def _view_args(app: Application, args: argparse.Namespace) -> None:
+    if not hasattr(args, "page_size"):
+        return
+    if args.output is not None and (args.offset is not None or args.limit is not None):
+        raise Har2LoadError("VIEW_ARGUMENT_CONFLICT", "Use --output without --offset or --limit.")
+    if args.offset is None:
+        args.offset = 0
+    if args.limit is None:
+        args.limit = args.page_size
+    if getattr(args, "index", None) is not None:
+        if args.revision is None or args.index < 0:
+            raise Har2LoadError("VIEW_ARGUMENT_CONFLICT", "Use --index with --revision.")
+        _, capture, _ = app._load(args.workspace, args.revision)
+        if args.index >= len(capture.exchanges):
+            raise Har2LoadError("EXCHANGE_NOT_FOUND", "Index outside this capture.", 3)
+        args.exchange = capture.exchanges[args.index].id
+
+
 def main(argv: list[str] | None = None) -> int:
     operation = "cli"
     exit_code = 0
@@ -260,6 +357,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.verbose:
             logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
         app = Application()
+        _view_args(app, args)
         if operation == "bulk" and args.action in ("check", "prepare"):
             from har2load.bulk_files import run_file_plan
 
@@ -283,18 +381,63 @@ def main(argv: list[str] | None = None) -> int:
                              uc_id=args.uc_id, name=args.name, source=args.source,
                              selection=args.selection, before_http1=args.before_http1,
                              output=args.output)
+        elif operation == "inventory":
+            from har2load.har_inventory import inventory
+
+            result = inventory(args.source, args.output, draft=args.draft)
+        elif operation == "select" and args.format == "plan":
+            from har2load.har_inventory import prepare_selection
+
+            operation = "select.plan"
+            result = prepare_selection(args.source, args.plan, args.output)
+        elif operation == "author":
+            from har2load.author_plan import compile_plan, init_plan
+
+            operation = f"author.{args.action}"
+            if args.action == "init":
+                result = init_plan(app, args.workspace, args.revision, args.output)
+            elif args.action == "check":
+                result = compile_plan(app, args.workspace, args.plan, report=args.report)
+            else:
+                result = compile_plan(app, args.workspace, args.plan, output=args.output,
+                                      pin=args.plan_sha256)
+            if result["status"] == "error":
+                exit_code = 3
+        elif operation == "verify":
+            from har2load.delivery_verify import verify_delivery
+
+            operation = "verify.delivery"
+            result = verify_delivery(app, args.workspace, args.bundle, args.saz,
+                revision=args.revision, source=args.source, selection=args.selection,
+                before_http1=args.before_http1, capture_review=args.capture_review,
+                reconstruct_forms=args.reconstruct_forms, output=args.output)
+            if result["status"] == "error":
+                exit_code = 3
         elif operation == "select":
             from har2load.har_selection import select_har
 
             operation = "select.har"
             result = select_har(args.source, args.plan, args.output)
+        elif operation == "review" and args.view == "issues":
+            from har2load.review_issues import review_issues
+
+            operation = "review.issues"
+            result = review_issues(app, args.workspace, args.revision, bundle=args.bundle,
+                                   source=args.source, selection=args.selection,
+                                   before_http1=args.before_http1, output=args.output)
         elif operation == "review":
             from har2load.exchange_review import review_exchanges
 
             operation = "review.exchanges"
             result = review_exchanges(app, args.workspace, args.bundle, source=args.source,
                                       selection=args.selection, offset=args.offset,
-                                      limit=args.limit, review_pin=args.review_pin)
+                                      limit=args.limit, review_pin=args.review_pin,
+                                      output=args.output, before_http1=args.before_http1)
+        elif operation == "jmx" and args.action == "structure":
+            from har2load.jmx_structure import structure
+
+            operation = "jmx.structure"
+            result = structure(args.donor, output=args.output, donor_sha256=args.donor_sha256)
         elif operation == "jmx":
             from har2load.jmx_transfer import dependencies, node_view, transfer_fragment, tree_view
 
@@ -330,9 +473,36 @@ def main(argv: list[str] | None = None) -> int:
         elif operation == "import":
             result = app.import_capture(args.source, args.workspace, args.step_gap_seconds)
         elif operation == "summary":
-            result = app.summary(args.workspace, args.offset, args.limit, args.revision)
+            result = app.summary(args.workspace, args.offset, args.limit, args.revision,
+                                 output=args.output)
+        elif operation == "inspect-array":
+            from har2load.array_profile import profile_array
+
+            result = profile_array(app, args.workspace, args.revision, args.index,
+                                   args.pointer, output=args.output)
+        elif operation == "suggest":
+            from har2load.loop_suggestions import suggest_loops
+
+            operation = "suggest.loops"
+            result = suggest_loops(app, args.workspace, args.revision, index=args.index,
+                                   pointer=args.pointer, output=args.output)
+        elif operation == "inspect-json":
+            from har2load.json_shape import inspect_json
+
+            result = inspect_json(app, args.workspace, args.revision, args.exchange,
+                                  side=args.side, pointer=args.pointer,
+                                  decode_string=args.decode_string,
+                                  inner_pointer=args.inner_pointer,
+                                  offset=args.offset, limit=args.limit, output=args.output)
+        elif operation == "audit":
+            from har2load.binding_audit import audit_bindings
+
+            operation = "audit.bindings"
+            result = audit_bindings(app, args.workspace, args.revision,
+                                    offset=args.offset, limit=args.limit, output=args.output)
         elif operation == "validate":
-            result = app.validate(args.workspace, args.offset, args.limit, args.revision)
+            result = app.validate(args.workspace, args.offset, args.limit, args.revision,
+                                  output=args.output)
             if result["status"] == "error":
                 exit_code = 3
         elif operation == "analyze":
@@ -379,6 +549,7 @@ def main(argv: list[str] | None = None) -> int:
                 pointer=args.pointer, offset=args.offset, limit=args.limit,
                 revision=args.revision,
                 correlation_rules=args.correlation_rules, rules_sha256=args.rules_sha256,
+                output=args.output,
             )
     except Har2LoadError as error:
         result = error_response(operation, error)

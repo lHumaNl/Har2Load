@@ -10,12 +10,12 @@ from copy import deepcopy
 from datetime import date
 from typing import cast
 
+from har2load import extractor_chain
 from har2load.change_diagnostics import ParameterFieldError, model_record, public_record_id
 from har2load.domain import Capture, Grouping, Har2LoadError, JSONValue
 from har2load.extraction import (
     ALL_CONCAT,
     ExtractionResult,
-    ExtractorChecker,
     validate_cardinality,
     validate_selector,
 )
@@ -197,12 +197,12 @@ def _extractor(record: dict[str, JSONValue]) -> None:
         raise ParameterFieldError("/selector", "Invalid selector for this area.") from None
 
 
-def _pointer(value: JSONValue) -> None:
+def _pointer(value: JSONValue, field: str) -> None:
     valid = (isinstance(value, str) and len(value) <= MAX_LOCATION_LENGTH
              and matches_type(value, "string") and (not value or value.startswith("/"))
              and re.search(r"~(?![01])", value) is None)
     if not valid:
-        raise ParameterFieldError("/location/pointer", "Expected a bounded RFC 6901 JSON pointer.")
+        raise ParameterFieldError(f"/location/{field}", "Expected a bounded RFC 6901 JSON pointer.")
 
 
 def _location(value: JSONValue) -> None:
@@ -211,8 +211,10 @@ def _location(value: JSONValue) -> None:
     location = value
     area = location.get("area")
     if area == "request_json":
-        _shape(location, {"area", "pointer"})
-        _pointer(location["pointer"])
+        _shape(location, {"area", "pointer"} | ({"inner_pointer"} & location.keys()))
+        _pointer(location["pointer"], "pointer")
+        if "inner_pointer" in location:
+            _pointer(location["inner_pointer"], "inner_pointer")
     elif area in ("request_query", "request_header", "request_form", "request_path"):
         _shape(location, {"area", "index"})
         index = location["index"]
@@ -235,6 +237,9 @@ def _binding(record: dict[str, JSONValue]) -> None:
     except Har2LoadError:
         raise ParameterFieldError("/exchange_id", "Expected a bounded exchange ID.") from None
     _location(record["location"])
+    if "url_encoding" in record:
+        _require(record["url_encoding"] == "unreserved_v1" and
+                 _object(record["location"])["area"] in ("request_path", "request_query"))
 
 
 def _record(kind: str, value: JSONValue, *, stored: bool = False) -> dict[str, JSONValue]:
@@ -242,6 +247,8 @@ def _record(kind: str, value: JSONValue, *, stored: bool = False) -> dict[str, J
     keys = _FIELDS[kind].copy()
     if kind == "extractor" and record.get("cardinality") == "occurrence":
         keys.add("occurrence")
+    if kind == "binding" and "url_encoding" in record:
+        keys.add("url_encoding")
     if stored:
         keys.add("change_id")
     _shape(record, keys)
@@ -311,6 +318,9 @@ def _binding_references(binding: dict[str, JSONValue], variables: dict[str, dict
     _field(variable_id in variables, "/variable_id", "Referenced variable does not exist.")
     _field(exchange_id in order, "/exchange_id", "Binding references an unknown exchange.")
     variable = variables[variable_id]
+    if "url_encoding" in binding:
+        _require(_object(variable["source"])["kind"] == "extracted"
+                 and variable["value_type"] == "string")
     initializer = _object(variable["initialize"])
     _field(_position(initializer, order) <= 2 * order[exchange_id], "/variable_id",
            "Referenced variable is not initialized before this request.")
@@ -361,6 +371,11 @@ def _validate_references(records: dict[str, list[dict[str, JSONValue]]], capture
     for index, binding in enumerate(records["bindings"]):
         with model_record("binding", index, binding, exchanges):
             _binding_references(binding, variables, order)
+            variable = variables[cast(str, binding["variable_id"])]
+            ext = extractors.get(cast(str, _object(variable["source"]).get("extractor_id")))
+            if ext and _object(ext["selector"]).get("document") is True:
+                _field(False, "/variable_id", "JSON documents are intermediate inputs only.")
+    extractor_chain.ordered(extractors, variables.values(), order)
 
 
 def _apply(
@@ -452,21 +467,31 @@ class ParameterModel:
         _validate_references(records, capture, grouping)
 
     @staticmethod
-    def checks(parameters: dict[str, JSONValue], capture: Capture) -> list[JSONValue]:
+    def checks(parameters: dict[str, JSONValue], capture: Capture,
+               ordered_ids: list[str] | None = None) -> list[JSONValue]:
         extractors = _indexed(_records(parameters, "extractors"))
         exchanges = {item.id: item for item in capture.exchanges}
         consumers: dict[str, list[dict[str, JSONValue]]] = {key: [] for key in extractors}
         checks: list[JSONValue] = []
-        for variable in _records(parameters, "variables"):
+        variables = _records(parameters, "variables")
+        parents: dict[str, str] = {}
+        for variable in variables:
             source = _object(variable["source"])
             if source["kind"] == "extracted":
                 identifier = cast(str, source["extractor_id"])
                 _require(identifier in extractors)
                 consumers[identifier].append(variable)
-        for identifier, extractor in extractors.items():
+                parents[cast(str, variable["id"])] = identifier
+        order = {key: i for i, key in enumerate(ordered_ids or exchanges)}
+        evidence = extractor_chain.Evidence(parents, extractors, order)
+        results: dict[str, ExtractionResult] = {}
+        for identifier in extractor_chain.ordered(extractors, variables, order):
+            extractor = extractors[identifier]
             exchange_id = cast(str, extractor["exchange_id"])
             _require(exchange_id in exchanges)
-            result = ExtractorChecker.check(extractor, exchanges[exchange_id])
+            results[identifier] = evidence.check(extractor, exchanges[exchange_id], results)
+        for identifier, extractor in extractors.items():
+            result = results[identifier]
             if consumers[identifier]:
                 checks.extend(_check(variable, extractor, result)
                               for variable in consumers[identifier])

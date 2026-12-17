@@ -4,14 +4,16 @@ import re
 import xml.etree.ElementTree as ET
 from itertools import groupby
 from typing import cast
+from urllib.parse import unquote, urlsplit
 
 from har2load import jmeter
 from har2load import jmeter_arguments as arguments
 from har2load.domain import JSONValue
 from har2load.generation_types import NativeRequest
 from har2load.jmeter_environment_services import EnvironmentRejected, ref
-from har2load.jmeter_native_runtime import ENCODING_UNSUPPORTED, field_name
+from har2load.jmeter_native_runtime import ENCODING_UNSUPPORTED, field_name, path_token
 from har2load.jmeter_runtime import RuntimeRejected
+from har2load.runtime_sources import initial_values
 from har2load.runtime_types import (
     MAX_RUNTIME_FIELD_BYTES,
     MAX_RUNTIME_VALUE_BYTES,
@@ -63,9 +65,15 @@ def _normalized(value: RuntimeTemplate) -> tuple[_Part, ...]:
     # Validate adjacent literal pieces together; no compiler token may straddle them.
     parts: list[_Part] = []
     mixed = any(isinstance(p, RuntimeSlot) for p in value.parts)
+    nested = any(isinstance(p, RuntimeSlot) and p.encoding == "inner_json" for p in value.parts)
     for literals, group in groupby(value.parts, lambda p: isinstance(p, str)):
         if literals:
-            parts.append(_literal("".join(cast(str, p) for p in group), mixed=mixed))
+            literal = _literal("".join(cast(str, p) for p in group), mixed=mixed and not nested)
+            if nested:
+                # Preserve the recorded slashes when FunctionParser compiles mixed properties.
+                # A single backslash before a quote is already literal.
+                literal = _META.sub(lambda m: m[0].replace("\\", "\\\\"), literal)
+            parts.append(literal)
         else:
             parts.extend(group)
     return tuple(parts)
@@ -93,16 +101,28 @@ class FieldBounds:
 
     def __init__(self, plan: RuntimePlan | None = None) -> None:
         self._limits: dict[str, int] = {}
-        for declaration in plan.variables if plan is not None else ():
+        self.unsafe_path_ids: set[str] = set()
+        if plan is None:
+            return
+        supplied = initial_values(plan)
+        for declaration in plan.variables:
             identifier, name = declaration.get("id"), declaration.get("name")
             if not isinstance(identifier, str) or not isinstance(name, str) or not name.isascii():
                 raise EnvironmentRejected(_INVALID)
             self._limits[identifier] = max(len("ERROR_" + name), _scalar_size(declaration))
+            source = declaration.get("source")
+            if isinstance(source, dict):
+                initial = (supplied.get(cast(str, source["key"])) if source["kind"] == "external"
+                           else source.get("value"))
+                if isinstance(initial, str) and not path_token(initial):
+                    self.unsafe_path_ids.add(identifier)
 
     def size(self, part: _Part) -> int:
         if isinstance(part, str):
             return len(part.encode("utf-8"))
         raw = self._limits.get(part.variable_id, MAX_RUNTIME_VALUE_BYTES)
+        if part.encoding == "inner_json":
+            return raw + 4
         if part.encoding == "json":
             # Native substitution does not JSON-escape. Strings use surrounding literal
             # quotes; for numbers the extractor's failure default includes those quotes.
@@ -124,9 +144,12 @@ def template(value: RuntimeTemplate, names: dict[str, str], *,
     def field(part: _Part) -> str:
         if isinstance(part, str):
             return part
-        if part.encoding == "json" and direct_json and part.variable_id in direct_json:
+        if (part.encoding in ("json", "inner_json") and direct_json
+                and part.variable_id in direct_json):
             expression = _reference(part, names, "text")
-            return f'"{expression}"' if direct_json[part.variable_id] == "string" else expression
+            quote = r'\"' if part.encoding == "inner_json" else '"'
+            return (quote + expression + quote if direct_json[part.variable_id] == "string"
+                    else expression)
         return _reference(part, names, part.encoding)
 
     return "".join(map(field, parts))
@@ -240,16 +263,59 @@ def _replace(sampler: ET.Element, prepared: ET.Element, path: str) -> None:
     sampler.extend(prepared)
 
 
-def _literal_path(url: RuntimeTemplate, *, omit_query: bool) -> str:
-    parts = []
-    for part in url.parts:
-        if isinstance(part, RuntimeSlot):
-            raise UnsupportedBinding(part)
-        prefix, sep, _ = part.partition("?")
-        parts.append(prefix if omit_query else part)
-        if omit_query and sep:
-            break
-    path = template(RuntimeTemplate(tuple(parts)), {})
+def _encoded_slot(slot: RuntimeSlot, names: dict[str, str], before: str, after: str,
+                  query: bool, method: str) -> str:
+    if query:
+        # A query value is not a body argument. Leave unbound query bytes intact.
+        field = before.rsplit("&", 1)[-1]
+        if (method != "POST" or slot.encoding != "form" or not field.endswith("=")
+                or field.count("=") != 1 or len(field) == 1 or after and not after.startswith("&")):
+            raise UnsupportedBinding(slot)
+    elif (slot.encoding != "path" or not before.endswith("/")
+          or after and not after.startswith(("/", "?"))):
+        raise UnsupportedBinding(slot)
+    if slot.variable_id not in names:
+        raise UnsupportedBinding(slot)
+    reference = _reference(slot, names, "text")
+    return reference if slot.unreserved else "${__urlencode(" + reference + ")}"
+
+
+def _sampler_path(request: NativeRequest, url: RuntimeTemplate, names: dict[str, str],
+                  bounds: FieldBounds, *, omit_query: bool) -> str:
+    parts = _normalized(url)
+    emitted: list[str] = []
+    query = False
+    before = ""
+    size = index = 0
+    segments = urlsplit(request.url).path.split("/")
+    for i, part in enumerate(parts):
+        if isinstance(part, str):
+            prefix, sep, suffix = part.partition("?") if not query else (part, "", "")
+            if not query:
+                index += prefix.count("/")
+            if omit_query and sep:
+                emitted.append(prefix)
+                size += bounds.size(prefix)
+                break
+            query = query or bool(sep)
+            before = suffix if sep else prefix
+            emitted.append(part)
+        else:
+            after = parts[i + 1] if i + 1 < len(parts) else ""
+            if not isinstance(after, str):
+                raise UnsupportedBinding(part)
+            if not query:
+                try:
+                    token = unquote(segments[index], errors="strict")
+                except (IndexError, UnicodeError):
+                    raise UnsupportedBinding(part) from None
+                if not path_token(token) or part.variable_id in bounds.unsafe_path_ids:
+                    raise UnsupportedBinding(part)
+            emitted.append(_encoded_slot(part, names, before, after, query, request.method))
+        size += bounds.size(part)
+    if size > MAX_RUNTIME_FIELD_BYTES:
+        raise EnvironmentRejected(_LIMIT)
+    path = "".join(emitted)
     if not path.startswith("/"):
         raise EnvironmentRejected(_INVALID)
     return path
@@ -268,7 +334,8 @@ def render(sampler: ET.Element, request: NativeRequest, relative: RuntimeRequest
     jmeter._body(prepared, None if relative.body is None else b"")
     representation = _representation(prepared, request, relative, names, mode, budget, bounds)
     editable = representation == "editable"
-    path = _literal_path(relative.url, omit_query=editable and request.method == "GET")
+    path = _sampler_path(request, relative.url, names, bounds,
+                         omit_query=editable and request.method == "GET")
     if not editable and relative.body is not None:
         body = template(relative.body, names, bounds=bounds, direct_json=direct_json)
         arguments._required(prepared, ".//stringProp[@name='Argument.value']").text = body

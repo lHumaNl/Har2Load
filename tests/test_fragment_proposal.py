@@ -54,12 +54,14 @@ def test_pinned_tf_proposal_is_reviewable_before_apply(tmp_path, capsys):
     assert app.generate(ws, targets=("jmeter",), output=bundle)["status"] == "ok"
     root = ET.parse(bundle / "jmeter/scenario.jmx")
     assert [n.get("testname") for n in root.iter("TestFragmentController")] == [
-        "TF_Auth", "TF_UC1.1"]
+        "TF_Auth", "TF_UC1.1-Catalog"]
     assert [n.get("testname") for n in root.iter("ModuleController")] == ["MC_Auth", "MC_UC1.1"]
     assert len(list(root.iter("CookieManager"))) == len(list(root.iter("ThreadGroup"))) == 1
     review = review_exchanges(app, ws, bundle, source=None, selection=None, offset=0,
                               limit=2, review_pin=None)
-    assert [r["layout"]["fragment"] for r in review["data"]["rows"]] == ["TF_Auth", "TF_UC1.1"]
+    assert [r["layout"]["fragment"] for r in review["data"]["rows"]] == [
+        "TF_Auth", "TF_UC1.1-Catalog"]
+    assert review["data"]["rows"][1]["layout"]["declared_fragment"] == "TF_UC1.1"
     # A consistently rehashed handoff must not attribute the same JMX to a different layout.
     report_file = bundle / "report.json"
     report = json.loads(report_file.read_bytes())
@@ -137,6 +139,8 @@ def test_recorded_steps_shortcut_joins_selected_and_converted_har_exactly(tmp_pa
     app.changes_validate(ws, out)
     app.changes_apply(ws, out)
     layout = app.store.load(ws).scenario["jmeter_layout"]
-    assert layout["fragments"] == [{"name": "TF_Auth", "prerequisites": layout["prerequisites"]},
-                                   {"name": "TF_UC1.1", "steps": ["step2"]}]
+    assert layout["fragments"] == [
+        {"name": "TF_Auth", "prerequisites": layout["prerequisites"], "prerequisite_steps": [
+            {"id": "step1", "name": "Login", "exchange_ids": layout["prerequisites"]}]},
+        {"name": "TF_UC1.1", "steps": ["step2"]}]
     assert layout["steps"][0]["controller"] == "SC"

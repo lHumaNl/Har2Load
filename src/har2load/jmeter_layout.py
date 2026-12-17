@@ -61,31 +61,42 @@ def _node(value: JSONValue, fields: set[str], seen: set[str]) -> dict[str, JSONV
     return record
 
 
+def _children(value: JSONValue, ids: list[str], seen: set[str], *, optional: bool = False) -> None:
+    """An explicit subdivision covers its parent, including any UI-only actions."""
+    children = _array(value, MAX_NODES - len(seen))
+    if optional and not children:
+        return
+    offset = 0
+    for substep in children:
+        child = _node(substep, _SUBSTEP_KEYS, seen)
+        child_ids = _references(child["exchange_ids"], len(ids) - offset)
+        _require(ids[offset:offset + len(child_ids)] == child_ids,
+                 "Child steps must partition the parent exchanges in order.")
+        offset += len(child_ids)
+    _require(offset == len(ids), "Child steps must cover the entire parent.")
+
+
 def _step(value: JSONValue, seen: set[str], remaining: int) -> list[str]:
     step = _node(value, _STEP_KEYS, seen)
     _require(step["controller"] in ("TC", "SC"), "Unsupported step controller.")
     ids = _references(step["exchange_ids"], remaining)
-    substeps = _array(step["substeps"], MAX_NODES)
-    offset = 0
-    for substep in substeps:
-        child = _node(substep, _SUBSTEP_KEYS, seen)
-        child_ids = _references(child["exchange_ids"], len(ids) - offset)
-        _require(ids[offset:offset + len(child_ids)] == child_ids,
-                 "Substeps must partition the parent exchanges in order.")
-        offset += len(child_ids)
-    _require(not substeps or offset == len(ids), "Substeps must cover the entire parent step.")
+    _children(step["substeps"], ids, seen, optional=True)
     return ids
 
 
-def _fragment(value: JSONValue, names: set[str]) -> tuple[str, JSONValue]:
-    role = "prerequisites" if isinstance(value, dict) and "prerequisites" in value else "steps"
-    record = _record(value, {"name", role})
+def _fragment(value: JSONValue, names: set[str]) -> dict[str, JSONValue]:
+    keys = {"name", "steps"}
+    if isinstance(value, dict) and "prerequisites" in value:
+        keys = {"name", "prerequisites"}
+        if "prerequisite_steps" in value:
+            keys.add("prerequisite_steps")
+    record = _record(value, keys)
     name = record["name"]
     _require(valid_fragment_name(name), "Expected a bounded TF_ fragment name.")
     key = cast(str, name).casefold()
     _require(key not in names, "Fragment names must be distinct ignoring case.")
     names.add(key)
-    return role, record[role]
+    return record
 
 
 def valid_fragment_name(name: JSONValue) -> bool:
@@ -100,19 +111,21 @@ def _consume(value: JSONValue, expected: list[str], start: int) -> int:
     return end
 
 
-def _validate_fragments(layout: dict[str, JSONValue]) -> None:
+def _validate_fragments(layout: dict[str, JSONValue], seen: set[str]) -> None:
     prerequisites = cast(list[str], layout["prerequisites"])
     steps = cast(list[dict[str, JSONValue]], layout["steps"])
     step_ids = [cast(str, step["id"]) for step in steps]
     names: set[str] = set()
     prefix = business = 0
     for entry in _array(layout["fragments"], MAX_FRAGMENTS):
-        role, members = _fragment(entry, names)
-        if role == "prerequisites":
-            prefix = _consume(members, prerequisites, prefix)
+        spec = _fragment(entry, names)
+        if "prerequisites" in spec:
+            prefix = _consume(spec["prerequisites"], prerequisites, prefix)
+            if "prerequisite_steps" in spec:
+                _children(spec["prerequisite_steps"], cast(list[str], spec["prerequisites"]), seen)
         else:
             _require(prefix == len(prerequisites), "Prerequisite fragments must precede business.")
-            end = _consume(members, step_ids, business)
+            end = _consume(spec["steps"], step_ids, business)
             _require(any(step["exchange_ids"] for step in steps[business:end]),
                      "Group UI-only steps with a step containing an exchange.")
             business = end
@@ -122,7 +135,9 @@ def _validate_fragments(layout: dict[str, JSONValue]) -> None:
 
 def _partition(value: JSONValue) -> list[str]:
     named = isinstance(value, dict) and "fragments" in value
-    layout = _record(value, _LAYOUT_KEYS | {"fragments"} if named else _LAYOUT_KEYS)
+    keys = _LAYOUT_KEYS | {"fragments"} if named else _LAYOUT_KEYS
+    loops = isinstance(value, dict) and "row_loops" in value
+    layout = _record(value, keys | {"row_loops"} if loops else keys)
     uc_id = layout["uc_id"]
     _require(isinstance(uc_id, str) and len(uc_id) <= _MAX_UC_ID
              and _UC_ID.fullmatch(uc_id) is not None, "Expected UC followed by dotted digits.")
@@ -132,11 +147,15 @@ def _partition(value: JSONValue) -> list[str]:
     prefix_size = len(ordered)
     for step in _array(layout["steps"], MAX_NODES):
         ordered.extend(_step(step, seen, MAX_EXCHANGES - len(ordered)))
-    _require(uc_id not in seen, "Layout node IDs must be distinct from the UC ID.")
     _require(len(ordered) > prefix_size, "At least one business step must contain an exchange.")
     _require(len(ordered) == len(set(ordered)), "Duplicate layout exchange assignment.")
     if named:
-        _validate_fragments(layout)
+        _validate_fragments(layout, seen)
+    if loops:
+        from har2load.row_loop_model import validate
+
+        validate(layout["row_loops"], ordered)
+    _require(uc_id not in seen, "Layout node IDs must be distinct from the UC ID.")
     return ordered
 
 

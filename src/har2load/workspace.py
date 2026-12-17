@@ -102,6 +102,19 @@ class CommitResult:
     replayed: bool
 
 
+def revision_event(parent: str | None, model: dict[str, JSONValue], change: dict[str, JSONValue],
+                   created_at: str) -> dict[str, JSONValue]:
+    return {"schema_version": "1.0", "revision": model["revision"], "parent_sha256": parent,
+            "scenario": model, "change": change, "change_sha256": _hash(canonical_bytes(change)),
+            "created_at": created_at}
+
+
+def history_budget(current: int, payload: bytes) -> int:
+    if len(payload) > MAX_METADATA_BYTES or current + len(payload) > MAX_HISTORY_BYTES:
+        raise Har2LoadError("HISTORY_LIMIT", "Revision exceeds the history size limit.", 3)
+    return current + len(payload)
+
+
 def read_limited(path: Path, limit: int, *, private: bool = False) -> bytes:
     """Bound allocation and reject devices/FIFOs; never expose path-bearing OSErrors."""
     try:
@@ -242,7 +255,8 @@ class WorkspaceStore:
                     "0.14.0a1", "0.15.0a1", "0.16.0a1", "0.17.0a1", "0.18.0a1",
                     "0.19.0a1", "0.20.0a1", "0.20.0a2", "0.20.0a3", "0.20.0a4",
                     "0.20.0a5", "0.20.0a6", "0.21.0a1", "0.21.0a2", "0.21.0a3", "0.21.0a4",
-                    "0.22.0a1", "0.22.0a2", "0.23.0a1", __version__
+                    "0.22.0a1", "0.22.0a2", "0.23.0a1", "0.23.0a2", "0.24.0a1", "0.24.0a2",
+                    "0.25.0a1", "0.26.0a1", "0.26.0a2", "0.27.0a1", "0.28.0a1", __version__
                 )
             )
             or manifest.get("redaction") != "off"
@@ -422,14 +436,9 @@ class WorkspaceStore:
                 revision = current.scenario_revision + 1
                 if type(model.get("revision")) is not int or model["revision"] != revision:
                     raise _invalid()
-                event: dict[str, JSONValue] = {
-                    "schema_version": "1.0", "revision": revision,
-                    "parent_sha256": current.head_sha256, "scenario": model, "change": change,
-                    "change_sha256": _hash(canonical_bytes(change)),
-                    "created_at": datetime.now(UTC).isoformat(timespec="microseconds").replace(
-                        "+00:00", "Z"
-                    ),
-                }
+                created = datetime.now(UTC).isoformat(timespec="microseconds").replace(
+                    "+00:00", "Z")
+                event = revision_event(current.head_sha256, model, change, created)
                 self._publish(path, current, event)
                 return CommitResult(self.load(path), revision, False)
         except OSError as error:
@@ -438,17 +447,18 @@ class WorkspaceStore:
                 "Commit outcome may be uncertain; inspect history and retry the same change ID.", 5,
             ) from error
 
-    def _publish(
-        self, path: Path, current: WorkspaceSnapshot, event: dict[str, JSONValue],
-    ) -> None:
-        payload = canonical_bytes(event)
-        history_size = sum(
+    def history_size(self, path: Path, current: WorkspaceSnapshot) -> int:
+        return sum(
             self._object_path(path, cast(int, item["revision"]),
                               cast(str, item["object_sha256"])).stat().st_size
             for item in current.history
         )
-        if len(payload) > MAX_METADATA_BYTES or history_size + len(payload) > MAX_HISTORY_BYTES:
-            raise Har2LoadError("HISTORY_LIMIT", "Revision exceeds the history size limit.", 3)
+
+    def _publish(
+        self, path: Path, current: WorkspaceSnapshot, event: dict[str, JSONValue],
+    ) -> None:
+        payload = canonical_bytes(event)
+        history_budget(self.history_size(path, current), payload)
         digest = _hash(payload)
         revision = cast(int, event["revision"])
         target = self._object_path(path, revision, digest)

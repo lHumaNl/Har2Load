@@ -3,7 +3,7 @@
 Contents: [Discovery](#locate-the-executable) · [Recipes](#exact-command-recipes) ·
 [Responses](#read-responses-accurately) · [Recovery](#writes-failures-and-resuming)
 
-Baseline: Har2Load **0.23.0a2**, new workspace schema 2.1, default scenario schema 1.5;
+Baseline: Har2Load **0.29.0a1**, new workspace schema 2.1, default scenario schema 1.5;
 `upgrade_jmeter_layout` explicitly enables 1.6.
 Existing 0.11.0a1/0.12.0a1 workspaces need no migration. The 0.11.0a1 CLI
 cannot compose; 0.12.0a1 can compose but has no `--shared-steps FILE`.
@@ -102,6 +102,11 @@ call syntax; never use `eval` or derive commands from captured content.
 
 ## Exact command recipes
 
+Start with [editable plans and complete private files](plans.md) for ordinary
+authoring. Keep the lower-level commands for individual checks and exceptions.
+For array profiles, loop discovery, the generated component tree or an
+issue-only report, see [focused analysis](plans.md#focused-analysis).
+
 ```sh
 "$H2L" --version
 "$H2L" --help
@@ -137,6 +142,25 @@ set "WS=C:\private work\booking"
 ".venv\Scripts\har2load.exe" generate --workspace "%WS%" --revision 1 --target jmeter --check
 ".venv\Scripts\har2load.exe" inspect --workspace "%WS%" --revision 1 --section conflicts
 ```
+
+### Inspect JSON and audit bindings
+
+```text
+har2load inspect-json --workspace WS --revision 2 --exchange ID --side response
+har2load inspect-json --workspace WS --revision 2 --exchange ID --side request --pointer /items/0
+har2load inspect-json --workspace WS --revision 2 --exchange ID --side response --pointer /settings --decode-string
+har2load inspect-json --workspace WS --revision 2 --exchange ID --side request --pointer /value --decode-string --inner-pointer /0
+har2load audit bindings --workspace WS --revision 2
+```
+
+Read only the selected structure, not the whole raw capture. JSON object keys
+may still be sensitive. `--decode-string` explicitly parses a JSON string once
+(use `--inner-pointer /0` to inspect the first row of a decoded array);
+it does not create an extractor or binding. Use an explicit [inner binding](model.md#encoded-json-request-fields)
+for an existing scalar in the decoded request. Check all pages
+(`--offset`, `--limit`, same revision). After parameterization compare binding
+equality and timing separately. A difference may be intentional; a match is
+not proof of causality or native execution. Also check for omitted consumers.
 
 ### Bulk bindings
 
@@ -217,9 +241,9 @@ Do not use a 1-based report without first reconciling its digest and numbering.
    - **Converted selection:** if HTTP/1.x conversion is needed, convert the selected
      HAR to a new file, verify hashes/order/comments across that extra step and
      import the converted HAR into a new workspace. Recheck header indices.
-     Review with `har2load review exchanges --workspace WS --bundle BUNDLE`
-     **without** `--source` and `--selection`: the map does not authenticate
-     converted bytes. Keep the two provenance steps in the handoff.
+     Use the same review command as for direct selection and add
+     `--before-http1 NEW_SELECTION/selected.har` to reproduce the conversion.
+     Keep both provenance steps in the handoff. A map by itself is insufficient.
 4. In either route export the mandatory JMX delivery SAZ from the exact imported
    bytes, not a precursor. Omit **both** optional review arguments also when
    original provenance is unavailable (`source_index:null`).
@@ -295,10 +319,23 @@ In this version normal generation (no layout flag) creates enabled, plan-scoped
 `UDV Target` and `UDV Base` elements, not a switcher. Target contains the
 captured service settings; Base contains encoding and each distinct captured
 literal User-Agent (`userAgent`, `userAgent2`, …). No header is invented.
-Check the `Test Plan` root and the plan-scoped HTTP Cache Manager (`clearEachIteration`
+The Test Plan's embedded table must be empty. `UDV Secrets` and `UDV Inputs`
+are reserved visible panels for populated inputs. Check HTTP Cache Manager (`clearEachIteration`
 enabled). In ordinary plans edit the native request fields, not a Groovy
 request builder: GET parameters in Parameters, POST query in Path, body in
 Body Data or form rows. A static field may retain its raw representation.
+For whole `request_path` IDs and POST `request_query` values with a known
+unreserved alphabet, add `"url_encoding":"unreserved_v1"` to the **binding**
+(not its location). The direct `${name}` requires a matched extracted string
+and nonempty `[A-Za-z0-9._~-]+` at both ends, including future values.
+Otherwise retain `${__urlencode(${name})}` in Path. Editable GET and form
+tables own encoding. Whole absolute URLs in unbound table values use service
+references when the original origin spelling can be reproduced exactly.
+Supply decoded values, not already percent-encoded exports. Path IDs must be
+nonempty, printable, space-free and not `.` or `..`; verify that contract
+for all producers. No pooled path selection or arbitrary header substitution.
+For explicitly justified local outputs targeting JSON strings see the
+[escaped-content contract](target-code.md#json-string-outputs).
 An unsupported dynamic encoding blocks; it is not repaired with a script.
 No extractor-mode flag is needed. Verify native extractor and consumer locations
 in `report.json` against the JMX. Native JSON results are text; if the scenario
@@ -311,7 +348,11 @@ static-only composition request, generate static inputs explicitly with the lega
 `--host-layout defaults` or `--host-layout literal` instead. Explicit historical
 host layouts are not available for runtime generation.
 A service is scheme, hostname and effective port. Start with captured endpoints;
-the most frequent service is primary (ties: first in capture). Check HTTP Request
+the most frequent service is primary (ties: first in capture). Always keep
+`mainHost`, `mainPort`, `mainPortSuffix` and `mainProtocol` (shared `protocol`
+for a single scheme). A custom primary alias is normalized; existing group
+members follow the rename. Use service-specific aliases only for secondary
+origins. Check HTTP Request
 Defaults against the primary protocol/domain/port and UTF-8 encoding variables,
 primary sampler inheritance and secondary service references in the generated JMX.
 Check transported `Host` against the request scheme, and addresses in other
@@ -441,9 +482,9 @@ har2load layout fragments tf-map.json --map-sha256 MAP_SHA --workspace WS --revi
 ```
 
 `--business-from` proposes a Simple Controller for each **retained, traffic-
-bearing** business recording step (an ASCII identifier label, otherwise
+bearing** prerequisite or business recording step (an ASCII identifier label, otherwise
 `stepN`); steps with no retained exchanges are not inferred as measured
-actions. The outer UC transaction remains. If the scenario needs another
+actions. Each named TF owns its main TC. If the scenario needs another
 step tree, use `--layout BASE_LAYOUT.json` instead, or omit both options to
 reuse the pinned revision's already declared layout. No automatic split of a
 major step across TFs. If a UI-only step needs placement, make an explicit

@@ -107,7 +107,17 @@ def test_header_uses_physical_line_names_and_counts_empty_duplicates() -> None:
                 "true", "$1$", "token", "2", "ERROR_token"]
     # Check the emitted expression structurally against LF/CRLF and a final unterminated line.
     block = "HTTP/1.1 200 OK\r\nX-Id: \t\r\nOther: X-Id: not a field\nx-iD:  a,\tb \t"
-    assert re.findall(prop(node, "RegexExtractor.regex"), block) == ["", "a,\tb"]
+    pattern = prop(node, "RegexExtractor.regex")
+    assert pattern.startswith("(?im)^X-Id:")
+    assert re.findall(pattern, block) == ["", "a,\tb"]
+
+
+def test_body_boundary_preserves_printable_unicode_in_xml() -> None:
+    selector = {**_BOUNDARY, "left": "<café>「", "right": "」</café>"}
+    tree, chosen = _attached(_text_model(selector))
+    node, = ET.fromstring(ET.tostring(tree)).iter(chosen.component_type)
+    assert prop(node, "BoundaryExtractor.lboundary") == selector["left"]
+    assert prop(node, "BoundaryExtractor.rboundary") == selector["right"]
 
 
 @pytest.mark.parametrize("selector", [_HEADER, _BOUNDARY])
@@ -161,6 +171,9 @@ def test_direct_json_substitution_budget_counts_only_native_text_and_quotes(kind
     (_HEADER, {"selector": {"dialect": "name_v1", "name": "X.*"}}),
     (_BOUNDARY, {"selector": {**_BOUNDARY, "left": "${input}"}}),
     (_BOUNDARY, {"selector": {**_BOUNDARY, "right": "\x00"}}),
+    (_BOUNDARY, {"selector": {**_BOUNDARY, "right": "「${input}」"}}),
+    (_BOUNDARY, {"selector": {**_BOUNDARY, "left": "café\\n"}}),
+    (_BOUNDARY, {"selector": {**_BOUNDARY, "left": "café\u202e"}}),
 ])
 def test_unsupported_text_declarations_never_substitute_first_or_skip_empty(
     selector: dict[str, str], changes: dict[str, JSONValue],

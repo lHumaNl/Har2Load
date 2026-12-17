@@ -201,7 +201,15 @@ def _text_overlaps(destinations: list[_Destination]) -> None:
 
 
 def _json_overlaps(destinations: list[_Destination]) -> None:
-    by_pointer = {cast(str, d.location["pointer"]): d for d in destinations}
+    # Bulk sites never descend into strings. Existing inner bindings occupy
+    # their entire outer scalar for this scan, not one another's fields.
+    by_pointer: dict[str, _Destination] = {}
+    for dest in destinations:
+        pointer = cast(str, dest.location["pointer"])
+        other = by_pointer.setdefault(pointer, dest)
+        if other is not dest and ("inner_pointer" not in other.location
+                                  or "inner_pointer" not in dest.location):
+            _collide(other, dest)
     for pointer, dest in by_pointer.items():
         # RFC 6901 escapes embedded slashes; only literal '/' separates ancestors.
         for i, char in enumerate(pointer):

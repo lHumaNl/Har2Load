@@ -222,12 +222,12 @@ class SourceViews:
         self._bodies[key] = result
         return result
 
-    def media(self, entity_id: str) -> str:
-        body = self.body(entity_id, "request")
+    def media(self, entity_id: str, side: str = "request") -> str:
+        body = self.body(entity_id, side)
         mime = body.mime_type
         if not mime:
-            request = _object(_object(self.exchange(entity_id).raw).get("request"))
-            candidates = [value for name, value in _pairs(request.get("headers", []))
+            section = _object(_object(self.exchange(entity_id).raw).get(side))
+            candidates = [value for name, value in _pairs(section.get("headers", []))
                           if name.lower() == "content-type"]
             mime = candidates[0] if candidates else ""
         signature = mime_signature(mime)
@@ -258,6 +258,73 @@ class SourceViews:
         return replace(self.capture, exchanges=tuple(derived))
 
 
+def _request_body(views: SourceViews, entity: str) -> tuple[str, str]:
+    body = views.body(entity, "request")
+    if body.view_status != "available" or body.text is None:
+        raise _bad()
+    _bounded(body.text)
+    return body.text, views.media(entity)
+
+
+def _resolve(document: JSONValue, pointer: JSONValue, field: str) -> JSONValue:
+    if not isinstance(pointer, str):
+        raise _bad(location=f"/location/{field}")
+    try:
+        return resolve_pointer(document, pointer)
+    except Har2LoadError:
+        raise _bad(message="JSON pointer does not exist in the selected request body.",
+                   location=f"/location/{field}") from None
+
+
+def _json_overlap(left: dict[str, JSONValue], right: dict[str, JSONValue]) -> bool:
+    field = "pointer"
+    if left["pointer"] == right["pointer"] and "inner_pointer" in left and "inner_pointer" in right:
+        field = "inner_pointer"
+    first, second = left[field], right[field]
+    if not isinstance(first, str) or not isinstance(second, str):
+        raise _bad(location=f"/location/{field}")
+    # Embedded slashes in RFC 6901 keys are escaped, never path boundaries.
+    return first == second or first.startswith(second + "/") or second.startswith(first + "/")
+
+
+class JsonTargets:
+    """Keep one strict tree per explicitly addressed document in this request only."""
+
+    def __init__(self, views: SourceViews, entity: str) -> None:
+        self.views, self.entity = views, entity
+        self.documents: dict[str | None, JSONValue] = {}
+
+    def _root(self) -> JSONValue:
+        # None denotes the body; "" addresses a JSON string at the root of that body.
+        if None not in self.documents:
+            text, media = _request_body(self.views, self.entity)
+            if media != "application/json" and not media.endswith("+json"):
+                raise _bad("BINDING_CAPABILITY_UNSUPPORTED")
+            try:
+                self.documents[None] = parse_json_text(text)
+            except Har2LoadError:
+                raise _bad(message="Request body is not a supported JSON document.") from None
+        return self.documents[None]
+
+    def resolve(self, location: dict[str, JSONValue]) -> JSONValue:
+        pointer = cast(str, location["pointer"])
+        outer = _resolve(self._root(), pointer, "pointer")
+        if "inner_pointer" not in location:
+            return outer
+        if not isinstance(outer, str):
+            raise _bad(message="Expected a JSON string at the outer pointer.",
+                       location="/location/pointer")
+        if pointer not in self.documents:
+            try:
+                self.documents[pointer] = parse_json_text(outer)
+            except Har2LoadError as error:
+                code = ("BINDING_VIEW_LIMIT" if error.code == "JSON_LIMIT_EXCEEDED"
+                        else "BINDING_TARGET_INVALID")
+                raise _bad(code, message="Selected string is not a supported JSON document.",
+                           location="/location/inner_pointer") from None
+        return _resolve(self.documents[pointer], location["inner_pointer"], "inner_pointer")
+
+
 class BindingLocations:
     """Validate locations on the selected source representation, without mutation."""
 
@@ -267,30 +334,41 @@ class BindingLocations:
         variables = {item["id"]: item for item in _objects(parameters.get("variables", []))}
         bindings = _objects(parameters.get("bindings", []))
         views = SourceViews(capture, selections)
-        json_cache: dict[str, JSONValue] = {}
+        by_exchange: dict[str, list[int]] = {}
         for index, binding in enumerate(bindings):
-            with model_record("binding", index, binding, views.exchanges, field="/location"):
-                self._validate_target(binding, variables.get(binding.get("variable_id")),
-                                      views, json_cache)
+            by_exchange.setdefault(cast(str, binding["exchange_id"]), []).append(index)
+        for entity, indices in by_exchange.items():
+            self._check_overlaps([bindings[index] for index in indices])
+            targets = JsonTargets(views, entity)
+            for index in indices:
+                binding = bindings[index]
+                with model_record("binding", index, binding, views.exchanges, field="/location"):
+                    variable = variables.get(binding.get("variable_id"))
+                    self._validate_target(binding, variable, targets)
+
+    def _check_overlaps(self, bindings: list[dict[str, JSONValue]]) -> None:
         for index, left in enumerate(bindings):
             for right in bindings[index + 1:]:
-                if left["exchange_id"] == right["exchange_id"] and self._overlap(
-                    _object(left["location"]), _object(right["location"])
-                ):
+                if self._overlap(_object(left["location"]), _object(right["location"])):
                     raise Har2LoadError("BINDING_OVERLAP", "Final binding destinations overlap.", 3,
                                         entity_id=cast(str, left["exchange_id"]),
                                         location="/parameters/bindings")
 
     def _validate_target(self, binding: dict[str, JSONValue], variable: dict[str, JSONValue] | None,
-                         views: SourceViews, json_cache: dict[str, JSONValue]) -> None:
+                         targets: JsonTargets) -> None:
         if variable is None:
             raise _bad(message="Referenced variable does not exist.", location="/variable_id")
-        value = self._target(binding, views, json_cache)
         location = _object(binding["location"])
+        value = self._target(location, targets)
         value_type = cast(str, variable["value_type"])
+        if "url_encoding" in binding and (
+                not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9._~-]+", value)
+                or location["area"] == "request_path" and value in (".", "..")):
+            raise _bad(message="Recorded URL field is not an unreserved token.")
         if location["area"] == "request_json":
             if not matches_type(value, value_type):
-                raise _bad("BINDING_TYPE_MISMATCH", location="/location/pointer",
+                field = "inner_pointer" if "inner_pointer" in location else "pointer"
+                raise _bad("BINDING_TYPE_MISMATCH", location=f"/location/{field}",
                            message="JSON destination does not match the declared scalar type.")
         elif value_type == "null":
             raise _bad("BINDING_TYPE_MISMATCH", message="Destination does not accept a null value.")
@@ -310,13 +388,13 @@ class BindingLocations:
             raise _bad() from None
         return url
 
-    def _target(
-        self, binding: dict[str, JSONValue], views: SourceViews, json_cache: dict[str, JSONValue],
-    ) -> JSONValue:
-        entity = cast(str, binding["exchange_id"])
+    def _target(self, location: dict[str, JSONValue], targets: JsonTargets) -> JSONValue:
+        views, entity, area = targets.views, targets.entity, location["area"]
+        if area == "request_json":
+            return targets.resolve(location)
+        if area in ("request_form", "request_text"):
+            return self._body_target(location, *_request_body(views, entity))
         request = _object(_object(views.exchange(entity).raw).get("request"))
-        location = _object(binding["location"])
-        area = location["area"]
         if area == "request_header":
             pairs = _pairs(request.get("headers"))
             index = self._index(location, len(pairs))
@@ -326,11 +404,15 @@ class BindingLocations:
                                or choice.get("header_index") != index):
                     raise _bad("BINDING_SHADOWED_DESTINATION")
             return pairs[index][1]
-        if area == "request_path":
+        return self._url_target(views, entity, request, location)
+
+    def _url_target(self, views: SourceViews, entity: str, request: dict[str, JSONValue],
+                    location: dict[str, JSONValue]) -> str:
+        if location["area"] == "request_path":
             path = urlsplit(self._url(request)).path
             parts = path.split("/")[1:] if path.startswith("/") else path.split("/") if path else []
             return parts[self._index(location, len(parts))]
-        if area == "request_query":
+        if location["area"] == "request_query":
             choice = views.selection(entity, "/request/queryString")
             pairs = (
                 _pairs(request.get("queryString"))
@@ -338,31 +420,19 @@ class BindingLocations:
                 else _form(urlsplit(self._url(request)).query)
             )
             return pairs[self._index(location, len(pairs))][1]
-        body = views.body(entity, "request")
-        if body.view_status != "available" or body.text is None:
-            raise _bad()
-        _bounded(body.text)
-        media = views.media(entity)
-        if area == "request_json" and (media == "application/json" or media.endswith("+json")):
-            if entity not in json_cache:
-                try:
-                    json_cache[entity] = parse_json_text(body.text)
-                except Har2LoadError:
-                    raise _bad(message="Request body is not a supported JSON document.") from None
-            try:
-                return resolve_pointer(json_cache[entity], cast(str, location["pointer"]))
-            except Har2LoadError:
-                raise _bad(message="JSON pointer does not exist in the selected request body.",
-                           location="/location/pointer") from None
+        raise _bad("BINDING_CAPABILITY_UNSUPPORTED")
+
+    def _body_target(self, location: dict[str, JSONValue], text: str, media: str) -> str:
+        area = location["area"]
         if area == "request_form" and media == "application/x-www-form-urlencoded":
-            pairs = _form(body.text)
+            pairs = _form(text)
             return pairs[self._index(location, len(pairs))][1]
         if area == "request_text" and media.startswith("text/"):
             start, end = location.get("start"), location.get("end")
             if (type(start) is not int or type(end) is not int
-                    or not 0 <= start <= end <= len(body.text)):
+                    or not 0 <= start <= end <= len(text)):
                 raise _bad()
-            return body.text[start:end]
+            return text[start:end]
         raise _bad("BINDING_CAPABILITY_UNSUPPORTED")
 
     @staticmethod
@@ -379,10 +449,7 @@ class BindingLocations:
             body_areas = {"request_text", "request_json", "request_form"}
             return left["area"] in body_areas and right["area"] in body_areas
         if left["area"] == "request_json":
-            left_parts = cast(str, left["pointer"]).split("/")[1:]
-            right_parts = cast(str, right["pointer"]).split("/")[1:]
-            return (left_parts[:len(right_parts)] == right_parts
-                    or right_parts[:len(left_parts)] == left_parts)
+            return _json_overlap(left, right)
         if left["area"] == "request_text":
             a, b = cast(int, left["start"]), cast(int, left["end"])
             c, d = cast(int, right["start"]), cast(int, right["end"])

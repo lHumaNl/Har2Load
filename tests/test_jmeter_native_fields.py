@@ -75,6 +75,27 @@ def test_post_keeps_query_in_path_and_does_not_double_encode_form(mode: str) -> 
     assert _prop(node, "HTTPSampler.postBodyRaw") == "false"
 
 
+@pytest.mark.parametrize("mode", ["auto", "editable", "raw"])
+def test_native_post_url_and_path_slots_are_not_body_arguments(mode: str) -> None:
+    req = NativeRequest("r", "g", "POST", _ORIGIN + "/api/id?a=1&a=old&b=%2F",
+                        (("Content-Type", "text/plain"),), b"ok")
+    node, _ = _render(req, T(("/api/", _PATH, "?a=1&a=", _VALUE, "&b=%2F")), T(("ok",)), mode)
+    encoded = "${__urlencode(${Token})}"
+    assert _prop(node, "HTTPSampler.path") == f"/api/{encoded}?a=1&a={encoded}&b=%2F"
+    assert _rows(node) == [("", "ok", "false")]
+
+
+@pytest.mark.parametrize("url", [
+    T(("/pre", _PATH)), T(("/a/", _PATH, "suffix")), T(("/a?x=", _PATH)),
+    T(("/a?x=prefix", _VALUE)), T(("/a?x=", _VALUE, "tail")),
+    T(("/", _VALUE)), T(("/a?x=", _TEXT)),
+])
+def test_reject_misplaced_url_slots(url: T) -> None:
+    req = NativeRequest("r", "g", "POST", _ORIGIN + "/a/b?x=1", _FORM, b"")
+    with pytest.raises(EnvironmentRejected, match=_ENCODING_ERROR):
+        _render(req, url, T(("",)), "auto")
+
+
 @pytest.mark.parametrize("mode", ["raw", "auto", "editable"])
 def test_noncanonical_bound_query_requires_native_parameter_encoding(mode: str) -> None:
     req = NativeRequest("r", "g", "GET", _ORIGIN + "/p?x=%20&x=old")

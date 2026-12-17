@@ -85,7 +85,7 @@ def _property(node: ET.Element, name: str, value: str) -> None:
     ET.SubElement(node, "stringProp", name=name).text = value
 
 
-def _defaults(branch: ET.Element) -> None:
+def _defaults(branch: ET.Element) -> ET.Element:
     node = ET.Element("ConfigTestElement", guiclass="HttpDefaultsGui",
                       testclass="ConfigTestElement", testname="HTTP Request Defaults",
                       enabled="true")
@@ -96,16 +96,10 @@ def _defaults(branch: ET.Element) -> None:
                               enabled="true")
     ET.SubElement(arguments, "collectionProp", name="Arguments.arguments")
     _property(node, DOMAIN, "${mainHost}")
-    branch[0:0] = [node, ET.Element("hashTree")]
-
-
-def _entries(plan: ET.Element, aliases: dict[str, str]) -> None:
-    collection = plan.find(_UDV)
-    assert collection is not None
-    for host, alias in aliases.items():
-        entry = ET.SubElement(collection, "elementProp", name=alias, elementType="Argument")
-        for key, value in (("name", alias), ("value", host), ("metadata", "=")):
-            _property(entry, "Argument." + key, value)
+    # Keep all plan-scoped panels ahead of defaults, then the original component pairs.
+    index = next((i for i in range(0, len(branch), 2) if branch[i].tag != "Arguments"), len(branch))
+    branch[index:index] = [node, ET.Element("hashTree")]
+    return node
 
 
 def _names(runtime: RuntimePlan) -> Iterable[str]:
@@ -135,16 +129,15 @@ def _rows(tree: ET.Element, model: RequestPlan) -> Iterable[tuple[ET.Element, st
 def lower(plan: ET.Element, branch: ET.Element,
           inputs: Iterable[tuple[ET.Element, RequestPlan]]) -> None:
     """Apply one policy before sharing so each caller counts, in effective order."""
+    from har2load import jmeter_udv_groups as udv
+
     rows: list[tuple[ET.Element, str]] = []
-    reserved: set[str] = set()
     for tree, model in inputs:
         rows.extend(_rows(tree, model))
-        if model.runtime is not None:
-            reserved.update(_names(model.runtime))
     aliases = host_variables(host for _, host in rows)
-    if not reserved.isdisjoint(aliases.values()):
+    if plan.find(_UDV + "/elementProp") is not None or branch.find("Arguments") is not None:
         raise HostLayoutRejected("JMETER_HOST_DEFAULTS_NAME_COLLISION")
-    _entries(plan, aliases)
+    udv.prepend(branch, {udv.TARGET: {alias: host for host, alias in aliases.items()}})
     _defaults(branch)
     for domain, host in rows:
         alias = aliases[host]

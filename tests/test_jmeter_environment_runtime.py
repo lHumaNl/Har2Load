@@ -62,7 +62,19 @@ def test_post_query_needing_url_encoding_never_leaks_into_body(mode: str) -> Non
     builder = jmeter.JMeterGenerator(environment_aliases={}, argument_mode=mode)
     result = builder.generate(replace(original, requests=(req,),
                                       runtime=replace(model, requests=(dynamic,))))
-    assert_blocked(result)
+    if mode == "raw":
+        # A query encoder must not enable an unencoded dynamic form body.
+        assert_blocked(result)
+        return
+    assert result.status == "generated", result.diagnostics
+    root = ET.fromstring(result.files[jmeter.ARTIFACT])
+    sampler, = root.iter("HTTPSamplerProxy")
+    assert sampler.findtext("*[@name='HTTPSampler.path']") == (
+        "/submit?trace=${__urlencode(${token})}")
+    assert [(row.findtext("*[@name='Argument.name']"), row.findtext("*[@name='Argument.value']"))
+            for row in sampler.findall(".//elementProp[@elementType='HTTPArgument']")] == [
+        ("item", "${token}"), ("item", "second"),
+    ]
 
 
 @pytest.mark.parametrize("name", ["mainHost", "mainPortSuffix", "encoding", "protocol", "__time"])

@@ -137,8 +137,8 @@ def test_native_table_limits_preserve_model_and_other_target(tmp_path, initial):
     assert result["data"]["targets"]["loadrunner"]["status"] == "blocked"
     assert (output / "jmeter/scenario.jmx").is_file()
     xml = ET.parse(output / "jmeter/scenario.jmx")
-    udv, = xml.findall(".//elementProp[@name='TestPlan.user_defined_variables']/"
-                       "collectionProp/elementProp")
+    assert not xml.findall(".//TestPlan/elementProp/collectionProp/elementProp")
+    udv, = xml.findall(".//Arguments[@testname='UDV Secrets']/collectionProp/elementProp")
     name = udv.findtext("*[@name='Argument.name']")
     assert name == "INPUT" and udv.findtext("*[@name='Argument.value']") == initial
     sampler, = xml.iter("HTTPSamplerProxy")

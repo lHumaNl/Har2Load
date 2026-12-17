@@ -66,7 +66,7 @@ extraction, complete verified VuGen projects,
 runnable bundle export/handoff/redaction,
 per-workspace native validation, and replay. Both JMeter and LoadRunner
 remain required for the first complete release. Alpha workspaces are not a stable
-interchange format. Version `0.23.0a2` writes workspace schema `2.1` with scenario
+interchange format. Version `0.29.0a1` writes workspace schema `2.1` with scenario
 schema `1.5` by default; declaring a [JMeter business layout](#declared-jmeter-business-layout)
 requires an explicit upgrade to scenario `1.6`. Existing `0.2.0a1` workspaces/scenario `1.1` remain readable and support
 their previous edits; parameters require an explicit `upgrade_parameters` change.
@@ -161,6 +161,123 @@ and load/replay need separate explicit authorization. Redaction remains off.
 
 ## Manual CLI usage
 
+### Resume work from editable JSON
+
+Use the [selection and author plan recipes](skills/har2load/references/plans.md)
+when several decisions must survive a handoff. Plans are optional. `inventory`
+creates a route index and an **undecided** draft. Edit `rules`, then `select
+plan` compiles the standard `select har` input. Use zero-based original indices
+for selection and **imported** indices for authoring.
+
+```sh
+har2load inventory annotated.har --output inventory.json --draft choices.json
+# Edit choices.json. Review exclusions, redirects and cookie producers.
+har2load select plan annotated.har --plan choices.json --output plan.json
+# Select, check HTTP compatibility and import as described below.
+har2load author init --workspace ws --revision 1 --output author.json
+# Fill evidence, rationale, author and explicit changes in author.json.
+har2load author check author.json --workspace ws --report preview.json
+har2load author prepare author.json --workspace ws --plan-sha256 CHECK_DIGEST --output proposal
+```
+
+`CHECK_DIGEST` is `data.plan_sha256`, not the preview hash. Check the proposed
+model, recorded matches, timing and `jmeter_preview` separately. A valid
+changeset need not be generatable. The compiler accepts HAR-order scenario
+1.5/1.6, up to 1 MiB of JSON, 1–32 evidence rows, 1,024 setup operations,
+256 variables and 1,024 expanded bindings. It simulates ordered batches,
+including history limits, without changing the workspace. Review
+`proposal/manifest.json`, then `changes validate` and `changes apply` **one
+file at a time** in order. Application is not atomic across batches. Resume
+from the manifest, exact files and history, or start a fresh draft on a
+different HEAD. Never edit generated proposals or transplant their pins.
+
+Use `--revision N --output NEW.json` instead of paging `summary`, `inspect`,
+`inspect-json`, `validate` or `audit bindings`. Both inspection commands
+also accept `--index N` instead of `--exchange ID`. The `field-map` section
+sketches selected JSON with local typed equality aliases, not proven
+correlations. Export does not remove analyzer limits. Full views are limited
+to 32 MiB; they and the plans may contain credentials. Keep them private.
+
+`har2load verify delivery --workspace ws --revision N --bundle generated --saz review.saz`
+checks the actual native-editable JMeter files and deterministic SAZ re-export
+against the same capture. Supply matching SAZ flags and provenance options.
+Inspect warnings even on success. `--output NEW.json` includes all review
+and audit rows. This is not a replay or a GUI test.
+
+### Inspect arrays, repeated requests and the generated tree
+
+These commands replace routine JSON and XML filtering. Omit `--output` to
+inspect a summary without writing files. Use the actual pinned revision
+and zero-based final HAR indices. Output files contain private evidence.
+
+```sh
+har2load inspect-array --workspace ws --revision 2 --index 5 --pointer /content --output array.json
+har2load suggest loops --workspace ws --revision 2 --output proposals.json
+har2load jmx structure generated/jmeter/scenario.jmx --output structure.json
+har2load review issues --workspace ws --revision 4 --bundle generated --output issues.json
+```
+
+- `inspect-array` distinguishes missing keys from nulls, counts distinct
+  scalar values and identifies later JSON, form and query matches. Join
+  `scalar_groups` to `matches` by local `group_id`. Presence on every
+  recorded row is not a live contract. Check ambiguity and partial coverage.
+- `suggest loops` searches simple response paths and adjacent JSON POST
+  sequences before authoring their bindings. Use `--index N` and optionally
+  `--pointer /items` to narrow the search. Review `candidates[].proposal`
+  before copying into `layout.row_loops`. Multiple hypotheses may overlap.
+  Search is bounded (1,000 exchanges, 2,048 arrays, 128 candidates, 16 MiB
+  of repeated evidence checks and a work budget). Skips and limits are
+  reported. Absence of a proposal does not rule out a loop.
+- `jmx structure` reads a bounded local JMX (8 MiB), without any workspace.
+  It lists physical nodes, module routes, extractor placement, UDV keys,
+  counters and possible variable links. Optionally pin `--donor-sha256`.
+  This is lexical analysis, not a runtime or scope check.
+- `review issues` works before generation too. Supply `--bundle` for
+  generation diagnostics and add the delivery provenance options for
+  original indices. The first 32 findings appear on stdout without file
+  output. Timing, equality, unresolved representations, capture gaps and
+  contradictory body metadata are separate findings. External input uses
+  are not failed extractions. Inspect the counts even on exit 0.
+
+See [focused analysis](skills/har2load/references/plans.md#focused-analysis)
+for the workflow and limits.
+
+### Repeat one or more JSON POSTs per response row
+
+When a list drives repeated requests, prefer an explicit
+[`layout.row_loops` declaration](skills/har2load/references/plans.md#one-request-per-returned-row)
+over numbered scalar declarations. The compact author plan uses the producer
+index and an inclusive interval immediately after it. Keep every exchange
+in the layout, workspace and SAZ. `author check` validates the complete
+recorded row-to-request correspondence; native lowering also requires
+identical URLs, headers and sampler settings across iterations of each
+request slot, all inside one controller scope.
+
+For required columns, JSON Extractors use Match No. `-1`, not concatenation.
+A Loop Controller reads `${room_matchNr}`. Its first child is a native
+Counter, starting at 1 with increment 1, independent per user and reset on
+each Thread Group iteration. With `"counter":"photoCount"` the sampler
+reads `${__V(room_${photoCount})}`. The default name is the loop name
+plus `Count`. It does not reset on arbitrary re-entry within one Thread
+Group iteration. Historical 0.28 bundles retain their original index lookup
+when verified. If a column is optional, independent wildcard results can have
+different lengths. Instead, a native JSON JMESPath Extractor produces one
+complete request object per row, omitting the optional key when absent.
+The controller then counts these objects. No generated script is involved.
+
+For 2–8 ordered requests per iteration supply `requests` instead of the
+outer `fields` and `constants`. Each template has its own fields and
+constants. The same row counter is used for A1, B1, then A2, B2, etc.
+This JMeter-only layout supports at least two rows and up to 1,000 recorded
+requests per loop, simple dot paths, 1–8 string IDs per template (one
+optional at most), and boolean constants. It
+preserves JSON meaning, not object formatting. It is not a general collection
+binding. Do not mix other consumers or response processing into a folded
+request. `verify delivery` reports physical samplers and logical exchanges
+separately. Each logical locator records the template, one-based row and slot.
+The recorded size is not a live limit. Live response shape, optional field
+semantics, skipped producers and JMeter execution still require validation.
+
 ### Select a load copy and trace the generated samplers
 
 `select har` is a pre-import operation, not a heuristic filter. For a commented
@@ -193,7 +310,10 @@ later kept requests, but neither proves a broken session or the cause of an HTTP
 
 `review exchanges` reads the **bundle revision**, verifies file hashes and joins the
 source map and XML by `Har2Load.exchange_id`, even when sampler names repeat. Without
-both `--source` and `--selection`, only the imported index is known. Continue with
+verified provenance, only the imported index is known. After a selection and
+conversion, add `--before-http1 selection/selected.har` to the example above:
+both transformations are reproduced before reusing original entry indices.
+Use `--output NEW.json` for the whole review or continue with
 the returned `--offset`, `--limit` and `--review-pin`. The private rows explain
 structure, not actual traffic. Request maps identify the sampler; bound fields
 are compared with the pinned model's expected literal or reference. Recorded
@@ -407,6 +527,34 @@ har2load inspect --workspace workspaces/demo --exchange EXCHANGE_ID --pointer /r
 har2load inspect --workspace workspaces/demo --exchange EXCHANGE_ID --section response-body --offset 0 --limit 4096
 ```
 
+For JSON structure and binding evidence, avoid reconstructing `inspect` fragments:
+
+```sh
+har2load inspect-json --workspace workspaces/demo --revision 2 --exchange EXCHANGE_ID --side response
+har2load inspect-json --workspace workspaces/demo --revision 2 --exchange EXCHANGE_ID --side request --pointer /items/0
+har2load inspect-json --workspace workspaces/demo --revision 2 --exchange EXCHANGE_ID --side response --pointer /settings --decode-string
+har2load audit bindings --workspace workspaces/demo --revision 2 --limit 50
+```
+
+`inspect-json` selects a JSON body or subtree, not a pointer into the HAR envelope.
+It lists immediate child keys/indices, types and container sizes without leaf
+values. Keys may themselves contain sensitive data. Use `--decode-string` to
+parse a selected JSON string once: `inner_pointer` is relative to that decoded
+document. Repeat with `--inner-pointer /0` to inspect its first array item.
+Reading does not create bindings. To edit a scalar inside that string, declare
+`location: {"area":"request_json","pointer":"/settings","inner_pointer":"/0/id"}`
+on the request binding. The first pointer selects the string; the second
+addresses exactly one decoded document. Sibling bindings are independent.
+Never bind their containing string at the same time. Neither bulk matching
+nor ordinary JSON pointers implicitly descend into strings.
+`audit bindings` checks all declared destinations against recorded extractions,
+including decoded query/form and individual path segments. Its overall counts
+(`equal`, `different`, `unverified`) and timing counts are independent of page
+size. External, authored and pooled values cannot be inferred. Deliberate
+transformations can differ. Equality and ordering do not prove causality,
+completeness or native execution. Both commands are read-only; paginate
+with row offsets and the same revision, default 20 and maximum 50 per page.
+
 - The destination must **not exist**; its parent must exist. Existing directories,
   even empty ones, are never overwritten. Captures are limited to 64 MiB.
 - Summary uses scenario order and deliberately omits URLs, headers, comments and
@@ -579,9 +727,9 @@ Check timing separately: a request later in HAR order may start before its
 producer finishes, or timestamps may be missing. Neither a lexical match nor
 ordered timestamps establish that the consumer needs this ID.
 
-JSON scalars and native GET query/POST URL-encoded parameter values match as
+JSON scalars, path IDs, GET/POST query and POST URL-encoded form values match as
 whole values. In supported `text/*` bodies the command can bind repeated
-literal substrings separately. URL path segments, request headers and partial
+literal substrings separately. Request headers, unsafe path IDs and partial
 structured values are not automatically replaced. An empty literal never inserts
 text. For `aa` in `aaa`, overlapping candidate ranges conflict; exclude one
 before accepting. Review unsupported matches
@@ -805,18 +953,28 @@ The layout controls where the requests appear, not how variables are
 initialized. No extra sample or processor schedules scalar lifecycle events.
 
 **Named fragments from a single HAR.** To place recorded login under `TF_Auth`
-and business steps under `TF_UC1.3`, add this field to the layout above:
+and business steps under `TF_UC1.3-CreateBooking`, add this field to the layout above:
 
 ```json
 "fragments": [
-  {"name":"TF_Auth","prerequisites":["EX1"]},
+  {"name":"TF_Auth","prerequisites":["EX1"],"prerequisite_steps":[
+    {"id":"login","name":"SignIn","exchange_ids":["EX1"]}]},
   {"name":"TF_UC1.3","steps":["fill","save"]}
 ]
 ```
 
-In the debug thread `MC_Auth` runs first, outside the business transaction;
-the business TC then runs `MC_UC1.3`. Both have the same cookie jar. Multiple
-business modules run serially inside that TC. No donor JMX or XML edits are
+The debug thread calls `MC_Auth`, then `MC_UC1.3` directly, with one cookie
+jar. `TF_Auth` contains `TC_Auth` and its own Simple Controllers; authentication
+does not contribute to the business transaction. Every named fragment contains
+its own main TC, even when called from another thread group. A single business
+fragment declared as `TF_<uc_id>` inherits the full UC transaction title:
+`MC_UC1.3` targets `TF_UC1.3-CreateBooking` containing `TC_UC1.3-CreateBooking`.
+The original declaration is stable; review rows show the displayed `fragment`
+and, if different, `declared_fragment`. Custom names are not expanded. Multiple business fragments have
+separate metrics named after their fragments. The optional `prerequisite_steps`
+partition their fragment's exchanges in order and share the global step ID
+namespace. `layout fragments --business-from` proposes them from retained
+recording steps. No donor JMX or XML edits are
 needed. Fragment membership must partition the existing exchanges/steps once
 in order; if omitted, the previous geometry is unchanged.
 
@@ -897,8 +1055,21 @@ For example, a GET `/items?page=1` with a binding on `page` has Path `/items`
 and a Parameters row `page` = `${pageNumber}`. A POST keeps its URL query in
 Path; its form fields appear in Parameters or its text/JSON in Body Data.
 Editable dynamic rows use JMeter's native form encoding (`*` literal, `~` as `%7E`);
-`raw` does not provide a missing encoder for a runtime value. Dynamic path
-segments or raw query slots that require encoding block instead. A JSON binding
+`raw` does not provide a missing encoder for a runtime GET query or form body.
+Whole path IDs and POST URL query values by default use the native expression
+`${__urlencode(${orderId})}` in `HTTPSampler.path`, in all three modes.
+Pass **decoded** inputs, not percent-encoded strings. Only the bound value is
+encoded; unbound spelling, repeated query keys and the body stay separate.
+Path IDs must be printable and nonempty, never `.` or `..`, with no spaces:
+form encoding turns spaces into `+`, not `%20`. Do not use pooled selection
+for path IDs. Captured evidence is checked, not live values. Do not use this
+contract for signed URLs that require a specific percent-escape spelling.
+For a known unreserved token add `"url_encoding":"unreserved_v1"` to its
+binding (alongside `location`). This emits a readable `${name}` in Path
+instead of wrapping it. Only matched, non-pooled extracted strings and
+recorded destinations consisting of `[A-Za-z0-9._~-]+` qualify. The same
+alphabet must hold at runtime. Editable GET and form tables still encode once.
+A JSON binding
 replaces **only the selected value token**: neighboring Cyrillic, existing `\u` escapes,
 whitespace, key order and number spelling stay as recorded in the selected body.
 If a literal and a reference in the same sampler property cannot be combined
@@ -919,10 +1090,10 @@ Existing output files are not changed; regenerate to a new directory.
 
 **JSON Extractor for editable plans.** Ordinary JMeter generation emits one
 JSON Extractor directly under the producing sampler for each eligible JSON scalar:
-**Main sample only**, the actual variable name and JSONPath, match `1` for
+**Main sample only** by default, the actual variable name and JSONPath, match `1` for
 `exactly_one` (`0` for `random_one`, `-1` for `all_concat`), and a literal
 default (e.g. `ERROR_itemId` for a string). The consumer uses `"${itemId}"` for a
-JSON string, `${itemId}` for a number. For an unquoted numeric destination only,
+JSON string, `${itemId}` for a number. For an unquoted numeric destination,
 the default includes JSON quotes so a miss still produces valid JSON. No duplicate
 response buffer, formatter, test-plan seed, producer reset or iteration reset for
 these exports. An absent/skipped producer does not write a default. See the generated JMX and
@@ -930,10 +1101,52 @@ the pinned source maps, not sampler labels.
 
 Choose by the business rule, not by an incidental array index. Example authored
 response-body selector: `{"dialect":"json_path_filter_v1","expression":"$.store.book[?(@.category == 'fiction')].id"}`.
-Only bounded field/string equality is supported (including nested filters); no
+In this dialect only bounded field/string equality is supported (including nested filters); no
 scripts, interpolation or regex. Confirm the rule and exactly one matching scalar
 on the capture; if several match, do not silently take the first as a business rule.
 LoadRunner reports a blocker for this filter dialect rather than interpreting it differently.
+
+**Ordered native chains (JMeter).** Use multiple simple extractors rather than
+a script. `json_chain_v1` can read an exported object, array or serialized JSON
+string by `variable_id`. For example, after exporting a settings string,
+`{"dialect":"json_chain_v1","variable_id":"var_settings","path":"$[0].id"}`
+reads the ID using JMeter Variable scope. Dependencies are ordered before use.
+For a coordinated draw, select an entire row with `document: true`, then
+extract columns from that one variable. `take` precedes filtering. `where`
+supports boolean conditions and one earlier restricted ID (e.g. exclude the
+current ID). Documents are intermediate only, not request bindings.
+See the [selector examples and limits](skills/har2load/references/model.md#native-extractor-chains).
+No offline random draw: `pool_dependent` denotes a derived choice. Missing
+alternatives in the same response block generation. A later captured response
+confirming only a subset is `partial` (unverified) with `CAPTURED_CHAIN_PARTIAL`.
+These checks do not prove live uniqueness or escaping.
+
+**JSON JMESPath Extractor (opt-in).** Use `jmespath_v1` on a response or an
+earlier string variable for operations such as selecting a unique maximum:
+
+```json
+{"dialect":"jmespath_v1","path":"$.rooms",
+ "where":[{"field":"available","op":"==","value":true}],
+ "max_by":"seats","field":"id"}
+```
+
+This generates ``max_by(rooms[?available == `true`], &seats).id``. Selectors
+are structured, not arbitrary JMESPath strings. The CLI checks this subset
+offline without third-party dependencies. Use `document: true` and `project`
+to rename fields for a subsequent extractor, not to inject a whole object.
+See [supported options](skills/har2load/references/model.md#json-jmespath-extractor).
+
+**Encoded request JSON.** `inner_pointer` targets an existing scalar token;
+the generator preserves unbound text, including escaped keys and whitespace.
+For example, the editable body `{"settings":"[{\"id\":\"${itemId}\",\"enabled\":${flag}}]"}`
+keeps the outer string, inner string and boolean distinct. Static literals
+are escaped at preparation. For dynamic JMeter bindings use extracted strings,
+integers, numbers or booleans. A non-string failure marker includes escaped
+quotes; do not share that export with an ordinary JSON or raw field. Live
+strings must not contain `"`, backslash or U+0000–001F. Unsafe recorded
+exports block generation; no runtime escaper, type guard or serializer is
+generated. If this contract is not justified, do not use direct substitution.
+Neither runtime inner bindings nor `jmespath_v1` are LoadRunner features.
 
 **One random eligible scalar.** When the scenario permits *any one* item, author
 the following fields on the producer's response-body extractor, keeping the usual
@@ -1007,9 +1220,13 @@ unsupported requirement. There is no automatic script alternative.
 Boundary Extractor for occurrence **1**; eligible `response_headers/name_v1`
 declarations use a Regular Expression Extractor on response headers for the
 specified one-based occurrence. The header pattern is generated from a bounded
-literal name, not supplied by the user. Both use the main sample, can return
+literal name with case-insensitive matching, not supplied by the user.
+Unicode literal boundaries are supported. Both use the main sample, can return
 an empty match and do not enforce live uniqueness. Do not change `allow_empty`
 or a required occurrence just to make a declaration eligible.
+For redirects, follow the header extractor with `query_token_v1` on its
+variable for a unique unencoded token such as `state` or `client_id`.
+Do not treat percent-encoded values as plain tokens.
 
 **Redirects:** `har2load inspect --workspace WS --section redirects` looks for
 later requests matching an HTTP 301/302/303/307/308 target (`Location` and/or
@@ -1023,6 +1240,10 @@ therefore remains three separate recorded requests in that order.
 UDV elements at Test Plan scope: `UDV Target` for service endpoints and
 `UDV Base` for `encoding` and the recorded `userAgent`. Distinct literal
 User-Agent values have distinct variables; a missing header stays missing.
+The embedded Test Plan table is always empty. Sensitive inputs use a visible
+`UDV Secrets` element, other runtime constants `UDV Inputs`. These names are
+reserved. A sensitive alias places the whole shared key in Secrets. This is
+organization, not encryption. Preserve confirmed input values in private plans.
 No environment is selected or switched. To use a different stand later, copy
 the Target element in JMeter, edit its values and disable the original.
 
@@ -1037,18 +1258,25 @@ Optionally pass `--udv-config FILE` on **both** commands. For example:
 {"schema_version":"1.0","aliases":{"https://service.example:8443":"visor"},"groups":{"Browser":["userAgent"],"Monitoring":["visorHost","visorPort","visorPortSuffix"]}}
 ```
 
-`aliases` names existing services, not replacement endpoints; `groups` moves
+`aliases` names existing secondary services, not replacement endpoints; `groups` moves
 listed generated variables to named UDV elements. Both fields are optional.
 Unlisted variables keep their default group. Do not assign a variable twice.
 Identity includes
 scheme, hostname **and effective port**; the most frequent service is primary,
-ties use the first request. HTTP Request Defaults use protocol, main host,
+ties use the first request. The primary always uses `mainHost`, `mainPort`,
+`mainPortSuffix` and `mainProtocol` (shared `protocol` for a single scheme).
+An old custom primary alias is normalized, including its group assignments.
+Ambiguous assignments are rejected. Historical review uses the producer's
+original naming policy. HTTP Request Defaults use protocol, main host,
 main port and encoding UDV (initial encoding UTF-8). Change port and header
 port suffix together when switching environments: e.g. `443` and `""` on the
 original HTTPS stand, `8443` and `":8443"` on another. An originally explicit
 default port must remain explicit. A URL in a transported header refers to
 the service in **that value**, not necessarily to the sampler's destination.
-Opaque data, nested query values and `Origin: null` are not blanket replacements.
+Whole absolute URLs in unbound editable GET parameters and POST form values
+(such as `redirect_uri` and `iss`) reference the matching service, preserving
+the suffix and exact initial spelling. Unknown services, alternate spelling,
+raw fields, binding-owned fields and opaque data are not blanket replacements.
 The capture, authored source and LoadRunner target are not retargeted.
 `Host` is checked against the actual sampler origin. An explicit default port
 in **that header** is refused: [JMeter 5.5 HttpClient4 strips it](https://github.com/apache/jmeter/blob/rel/v5.5/src/protocol/http/src/main/java/org/apache/jmeter/protocol/http/sampler/HTTPHC4Impl.java#L1411-L1422).
@@ -1147,7 +1375,7 @@ uniqueness across the whole recording.
 
 ### Compose independent JMeter use cases
 
-Use the `0.23.0a2` CLI with 2–16 **trusted local static output directories** from `generate --output`,
+Use the `0.29.0a1` CLI with 2–16 **trusted local static output directories** from `generate --output`,
 each containing a generated JMeter plan, its report and completion manifest. For a common
 plan, generate these source bundles specifically with `--host-layout defaults` or `literal`;
 the composer does not combine independently editable Target/Base panels. For example,
@@ -1371,7 +1599,7 @@ reject the final changeset. An absent declaration can share another variable's i
 Redaction is off: explicit secrets are preserved in private native artifacts.
 
 **JMeter:** only an explicitly seeded constant string initialized at session or
-iteration start is eligible as an external input. One native Test Plan UDV
+iteration start is eligible as an external input. One visible UDV entry
 is named by `source.key`, even when multiple declarations share that key.
 For example, with key `API_TOKEN` a supported visible field uses `${API_TOKEN}`,
 not the model variable's name; local scripts read `vars.get('API_TOKEN')`.
@@ -1795,6 +2023,19 @@ example](skills/har2load/references/target-code.md#example-classify-a-catalog-re
 Older JMeter ABIs and helpers are not converted. Existing bundles
 remain unchanged; use a new revision and output directory for an approved edit.
 
+An ordinary script output is **not** JSON-safe by default. Only for a local
+JMeter block, `json_string_outputs` can explicitly list a nonempty, unique
+subset of its string output IDs. For these variables the author supplies
+**already escaped JSON string contents without outer quotes** on every branch,
+including failure, within 65,536 UTF-8 bytes after escaping. The generated
+body wraps the reference once: `{"label":"${displaySize}"}`. Do not supply
+an entire JSON token, object, array or an unescaped arbitrary string.
+If the string itself holds serialized JSON, first serialize the document,
+then escape the resulting text for its outer string. Other local blocks see
+the escaped contents. Use a distinct raw export for other request fields:
+mixing encodings blocks JMeter. No transformation is generated and no live
+output is verified. Recorded binding audit remains `unverified` for code.
+
 One implementation may be saved while the other is still missing. Storage and
 reports remain available; `validate` exits 3 and marks **only the missing target's
 extension contract** blocked. Valid contracts do not establish native capability
@@ -2051,7 +2292,7 @@ include the development wheels only if needed. In the disconnected environment:
 ```sh
 python -m venv .venv
 # Activate the environment, then:
-python -m pip install --no-index --find-links wheelhouse har2load==0.23.0a2
+python -m pip install --no-index --find-links wheelhouse har2load==0.29.0a1
 # Optional development installation:
 python -m pip install --no-index --find-links wheelhouse -r requirements-dev.txt
 python -m pip install --no-index --no-build-isolation --no-deps -e .

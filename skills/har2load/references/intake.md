@@ -81,12 +81,14 @@ the agent chooses from the step's purpose, eligible rows and consumer shape; a
 specific row in a HAR proves neither “always this row” nor “always random.” Ask
 only when the choice is material and the evidence cannot resolve it.
 
-| Intent | JMeter design | Har2Load 0.23.0a2 |
+| Intent | JMeter design | Har2Load 0.29.0a1 |
 |---|---|---|
 | Exactly one named item | Confirm a unique response match, e.g. `$.items[?(@.kind == 'chosen')].id`, match `1`. | Supported for eligible single scalar exports. |
 | Any one eligible item | Use e.g. `$.items[*].id` if all qualify, otherwise filter first; match `0` draws one. Draw once at the producer and reuse downstream. | `cardinality: random_one` + `json_path_candidates_v1` for eligible direct scalar JSON exports. |
 | All IDs in one comma-separated text field | Match `-1` with Compute concatenation var; reference the `_ALL` export. Keep the random extractor separate if needed. | `all_concat` supports this string, not a JSON array. |
-| Several distinct items or array of objects | Match `-1` retrieves **all matches**, not a random subset. Select the required number of distinct rows; serialize only if needed. | No native collection binding or automatic array builder. |
+| One request or a fixed sequence per row | Match `-1`, no concatenation. Drive a Loop Controller with `${name_matchNr}`. Use one per-user Counter starting at 1. | [Row loops](plans.md#one-request-per-returned-row) support 1–8 ordered JSON POST templates per row. |
+| Related fields or two distinct IDs | Draw one row and project its fields, or exclude the first ID from a second eligible draw. | [Native extractor chains](model.md#native-extractor-chains); no general collection binding or automatic array builder. |
+| Highest/lowest numeric score, or rename object fields | Filter before ranking. Reject a tied winner in the recording. | [JSON JMESPath Extractor](model.md#json-jmespath-extractor). |
 
 Never lower an unsupported choice to match `1`, a fixed index, or a generated
 random integer. Surface the capability gap; get agreement before changing the

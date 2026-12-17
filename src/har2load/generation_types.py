@@ -24,6 +24,7 @@ class NativeRequest:
     label_query_bindings: tuple[tuple[int, str], ...] = ()
     # Materialized positions (not HAR indices); these literals belong to a binding.
     bound_header_positions: tuple[int, ...] = ()
+    bound_form_positions: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -48,6 +49,9 @@ class RequestPlan:
     jmeter_reserved_names: frozenset[str] = frozenset()  # Includes folded model variables.
     jmeter_ineligible_exports: frozenset[str] = frozenset()
     jmeter_verified_pools: dict[str, str] = field(default_factory=dict)  # ID -> policy, no values.
+    review_short_fragment_titles: bool = False  # Only for pinned pre-0.26.0a2 bundle verification.
+    review_custom_primary_alias: bool = False  # Only during pre-0.28 artifact verification.
+    review_indexed_loops: bool = False  # Original 0.28 __jm__ / __intSum expression.
 
 
 @dataclass(frozen=True)

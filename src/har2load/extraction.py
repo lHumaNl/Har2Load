@@ -128,12 +128,16 @@ def _validate_selection_path(definition: dict[str, JSONValue]) -> None:
 
 
 def validate_selector(area: JSONValue, selector: JSONValue) -> None:
+    from har2load import extractor_chain
+
     _require(isinstance(selector, dict))
     definition = cast(dict[str, JSONValue], selector)
     dialect = definition.get("dialect")
     if area in ("response_headers", "response_cookies"):
         _require(set(definition) == {"dialect", "name"} and dialect == "name_v1")
         _text(definition["name"])
+    elif area == "response_body" and dialect in extractor_chain.DIALECTS:
+        extractor_chain.validate(definition)
     elif area == "response_body" and dialect == "json_path_subset_v1":
         _require(set(definition) == {"dialect", "expression"})
         parse_json_path(_text(definition["expression"]))
@@ -149,9 +153,19 @@ def validate_selector(area: JSONValue, selector: JSONValue) -> None:
 
 
 def validate_cardinality(extractor: dict[str, JSONValue]) -> None:
+    from har2load import extractor_chain
+
     cardinality = extractor.get("cardinality")
     _require(cardinality in ("exactly_one", "occurrence", RANDOM_ONE, ALL_CONCAT))
     selector = extractor.get("selector")
+    if isinstance(selector, dict) and selector.get("dialect") in extractor_chain.DIALECTS:
+        _require(cardinality == "exactly_one" or (
+            cardinality == RANDOM_ONE and selector.get("dialect") in (
+                extractor_chain.JSON, extractor_chain.JMES)
+            and "where" in selector and "max_by" not in selector and "min_by" not in selector))
+        _require(extractor.get("allow_empty") is False and "occurrence" not in extractor
+                 and extractor.get("on_failure") == "mark_error_and_continue")
+        return
     candidate_path = isinstance(selector, dict) and (
         selector.get("dialect") == jsonpath_filter.CANDIDATES_DIALECT
     )
@@ -375,9 +389,13 @@ def _pool_check(text: str, extractor: dict[str, JSONValue], expression: str) -> 
 
 
 def _check(extractor: dict[str, JSONValue], exchange: Exchange) -> ExtractionResult:
+    from har2load import extractor_chain
+
     validate_selector(extractor.get("area"), extractor.get("selector"))
     validate_cardinality(extractor)
     selector = cast(dict[str, JSONValue], extractor["selector"])
+    if selector["dialect"] in extractor_chain.DIALECTS:
+        return ExtractionResult("unavailable")  # Requires the complete parameter graph.
     area = cast(str, extractor["area"])
     if area != "response_body":
         return _choose(extractor, _named_matches(exchange, area, cast(str, selector["name"])))

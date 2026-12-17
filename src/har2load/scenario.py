@@ -156,10 +156,15 @@ def _change_document(value: JSONValue) -> dict[str, JSONValue]:
     _text(document["author"], _MAX_AUTHOR)
     _text(document["rationale"], _MAX_RATIONALE)
     evidence, operations = _array(document["evidence"]), _array(document["operations"])
-    _require(0 < len(evidence) <= _MAX_EVIDENCE and 0 < len(operations) <= MAX_BINDINGS)
-    if len(operations) > _MAX_OPERATIONS:
-        _require(all(isinstance(op, dict) and op.get("op") == "upsert_binding"
-                     for op in operations))
+    binding_only = all(isinstance(op, dict) and op.get("op") == "upsert_binding"
+                       for op in operations)
+    for field, count, maximum in (
+        ("evidence", len(evidence), _MAX_EVIDENCE),
+        ("operations", len(operations), MAX_BINDINGS if binding_only else _MAX_OPERATIONS),
+    ):
+        if not 1 <= count <= maximum:
+            raise Har2LoadError("CHANGE_INVALID", f"{field}: got {count}; expected 1..{maximum}.",
+                                3, location="/" + field)
     for index, item in enumerate(evidence):
         with change_diagnostics.parsing(f"/evidence/{index}"):
             reference = _object(item)
@@ -466,6 +471,11 @@ class ScenarioEditor:
             immutable["target_extensions"] = TargetExtensions.empty()
         if version == jmeter_layout.LAYOUT_SCHEMA:
             jmeter_layout.validate_captured_layout(value["jmeter_layout"], capture, grouping)
+            layout = value["jmeter_layout"]
+            if isinstance(layout, dict) and "row_loops" in layout:
+                from har2load.row_loop_model import check_evidence
+
+                check_evidence(layout["row_loops"], capture, value)
             immutable["jmeter_layout"] = None
         _require(_same(immutable, expected))
 

@@ -1,10 +1,11 @@
 """Locate selected scalar tokens in strict JSON without normalizing source text."""
 
 import json
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
+from typing import cast
 
-from har2load.domain import Har2LoadError
+from har2load.domain import Har2LoadError, JSONValue
 from har2load.presentation import resolve_pointer
 from har2load.values import parse_json_text
 
@@ -77,3 +78,50 @@ def json_token_spans(text: str, pointers: Collection[str]) -> list[TokenSpan]:
     if pointers:
         _scan(text, _skip(text, 0), targets, spans)
     return spans
+
+
+type _Row = dict[str, JSONValue]
+
+
+def _encoded_offsets(text: str, start: int, decoded: str, spans: list[TokenSpan]) -> dict[int, int]:
+    """Map only requested boundaries back to the original validated JSON string."""
+    offsets = {p: 0 for s in spans for p in (s.start, s.end)}
+    pos = start + 1
+    for i, char in enumerate(decoded):
+        if i in offsets:
+            offsets[i] = pos
+        if text[pos] != "\\":
+            pos += 1
+        elif text[pos + 1] != "u":
+            pos += 2
+        else:
+            pos += 12 if ord(char) > 0xffff else 6  # escaped surrogate pair
+    offsets[len(decoded)] = pos
+    return offsets
+
+
+def binding_spans(text: str, bindings: Iterable[_Row]) -> list[tuple[TokenSpan, _Row]]:
+    """Locate validated scalar destinations, including siblings in one encoded document."""
+    groups: dict[str, dict[str | None, _Row]] = {}
+    for binding in bindings:
+        loc = cast(_Row, binding["location"])
+        targets = groups.setdefault(cast(str, loc["pointer"]), {})
+        inner = cast(str | None, loc.get("inner_pointer"))
+        if inner in targets or targets and (inner is None or None in targets):
+            raise Har2LoadError("BINDING_OVERLAP", "Conflicting JSON destinations.", 3)
+        targets[inner] = binding
+    result: list[tuple[TokenSpan, _Row]] = []
+    for outer in json_token_spans(text, groups):
+        targets = groups[outer.pointer]
+        if None in targets:
+            result.append((outer, targets[None]))
+            continue
+        decoded = parse_json_text(text[outer.start:outer.end])
+        if not isinstance(decoded, str):
+            raise Har2LoadError("BINDING_TARGET_INVALID", "Expected a JSON string.", 3)
+        spans = json_token_spans(decoded, cast(Collection[str], targets.keys()))
+        offsets = _encoded_offsets(text, outer.start, decoded, spans)
+        for s in spans:
+            result.append((TokenSpan(s.pointer, offsets[s.start], offsets[s.end]),
+                           targets[s.pointer]))
+    return result

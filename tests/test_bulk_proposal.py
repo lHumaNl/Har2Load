@@ -165,7 +165,7 @@ def test_occupied_generated_id_at_different_destination(tmp_path: Path) -> None:
 
 
 def test_partial_acceptance_is_not_implied_by_exclusion_or_pin(tmp_path: Path) -> None:
-    app, ws, _ = _fixture(tmp_path, [_entry(suffix=f"/{_TOKEN}?id={_TOKEN}"),
+    app, ws, _ = _fixture(tmp_path, [_entry(suffix=f"/prefix-{_TOKEN}?id={_TOKEN}"),
                                      _body("application/octet-stream", "opaque")])
     data = _check(app, ws)["data"]
     assert data["partial"] and data["counts"]["unsupported"] == data["counts"]["unscanned"] == 1

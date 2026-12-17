@@ -14,7 +14,7 @@ from har2load.binding_locations import BindingLocations, SourceViews
 from har2load.domain import Capture, Diagnostic, Grouping, Har2LoadError, JSONValue
 from har2load.extensions import TargetExtensions
 from har2load.generation_types import NativeRequest, RequestPlan
-from har2load.json_token_spans import json_token_spans
+from har2load.json_token_spans import binding_spans
 from har2load.materialization import RequestMaterializer
 from har2load.parameters import ParameterModel
 from har2load.runtime_types import (
@@ -46,7 +46,8 @@ def _bad(code: str) -> Har2LoadError:
 
 
 def _slot(binding: dict[str, JSONValue], encoding: str) -> RuntimeSlot:
-    return RuntimeSlot(cast(str, binding["id"]), cast(str, binding["variable_id"]), encoding)
+    return RuntimeSlot(cast(str, binding["id"]), cast(str, binding["variable_id"]), encoding,
+                       binding.get("url_encoding") == "unreserved_v1")
 
 
 class _Template:
@@ -123,12 +124,13 @@ def _url(request: NativeRequest, bindings: list[dict[str, JSONValue]]) -> Runtim
 
 
 def _json(
-    output: _Template, text: str, replacements: dict[str, dict[str, JSONValue]],
+    output: _Template, text: str, replacements: list[dict[str, JSONValue]],
 ) -> None:
     position = 0
-    for span in json_token_spans(text, replacements):
+    for span, binding in binding_spans(text, replacements):
         output.add(text[position:span.start])
-        output.add(_slot(replacements[span.pointer], "json"))
+        nested = "inner_pointer" in _obj(binding["location"])
+        output.add(_slot(binding, "inner_json" if nested else "json"))
         position = span.end
     output.add(text[position:])
 
@@ -138,8 +140,7 @@ def _body(request: NativeRequest, bindings: list[dict[str, JSONValue]]) -> Runti
         return None
     output = _Template()
     text = request.body.decode("utf-8")
-    json_bindings = {cast(str, _obj(b["location"])["pointer"]): b for b in bindings
-                     if _obj(b["location"])["area"] == "request_json"}
+    json_bindings = [b for b in bindings if _obj(b["location"])["area"] == "request_json"]
     text_bindings = [b for b in bindings if _obj(b["location"])["area"] == "request_text"]
     if json_bindings:
         _json(output, text, json_bindings)

@@ -50,6 +50,27 @@ its calling convention is different. If the contract cannot be expressed as a
 supported local operation, leave JMeter blocked. Do not execute source to test
 its meaning during preparation.
 
+### JSON string outputs
+
+First check whether the recorded string contains a fixed JSON template.
+Prefer [inner scalar bindings](model.md#encoded-json-request-fields) for safe
+live values. The following contract is only for a whole outer string, not an
+already escaped value used as a nested scalar.
+
+Only for `jmeter_local_groovy_v1`, an optional block field
+`"json_string_outputs": ["var_display"]` lists unique IDs from that block's
+`outputs` (nonempty, type `string`). Opt in only if the authored source
+guarantees valid **escaped JSON string contents without the outer quotes**
+on every branch, including failure, at most 65,536 UTF-8 bytes after escaping.
+The renderer supplies the quotes: `{"label":"${displaySize}"}`. For arbitrary
+text, serialize the string and remove only its two outer quotes. For nested
+serialized JSON, serialize the object first, then treat that text as a string.
+Do not pass through arbitrary raw values or declare whole JSON tokens. Other
+local blocks read the escaped contents; keep separate raw outputs for raw uses.
+Every request binding of a listed output must target a JSON string. Ordinary
+authored text still blocks in JSON. No generated conversion or runtime check.
+Verify escaping and error paths by inspection, not by executing the source.
+
 ### Example: classify a catalog response
 
 Suppose `GET /fixture/catalog` returns `{"sizeCode":"B2"}`. Its native JSON

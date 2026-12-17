@@ -32,7 +32,9 @@ _LEGACY_LABEL_PRODUCERS = (*_LITERAL_ONLY_PRODUCERS, "0.14.0a1", "0.15.0a1")
 _PRE_ARGUMENT_PRODUCER = "0.16.0a1"  # Published legacy labels or local endpoint_v1, both raw.
 _BUSINESS_PRODUCERS = ("0.18.0a1", "0.19.0a1", "0.20.0a1", "0.20.0a2",
                        "0.20.0a3", "0.20.0a4", "0.20.0a5", "0.20.0a6", "0.21.0a1", "0.21.0a2",
-                       "0.21.0a3", "0.21.0a4", "0.22.0a1", "0.22.0a2", "0.23.0a1", "0.23.0a2")
+                       "0.21.0a3", "0.21.0a4", "0.22.0a1", "0.22.0a2", "0.23.0a1", "0.23.0a2",
+                       "0.24.0a1", "0.24.0a2", "0.25.0a1", "0.26.0a1", "0.26.0a2", "0.27.0a1",
+                       "0.28.0a1", "0.29.0a1")
 _ARGUMENT_PRODUCERS = ("0.17.0a1", *_BUSINESS_PRODUCERS)
 _BUSINESS_POLICY = "business_layout_policy"
 
@@ -136,7 +138,9 @@ def _sampler_policy(target: dict[str, JSONValue], producer: JSONValue) -> Sample
     mode = target.get("jmeter_argument_mode", "raw")
     if mode not in ("auto", "editable", "raw"):
         raise _bad()
-    return SamplerPolicy(legacy, labels == "endpoint_query_v1", cast(str, mode))
+    return SamplerPolicy(legacy, labels == "endpoint_query_v1", cast(str, mode),
+                         visible_hosts=producer in ("0.25.0a1", "0.26.0a1", "0.26.0a2",
+                                                    "0.27.0a1", "0.28.0a1", "0.29.0a1"))
 
 
 def _verify_targets(manifest: dict[str, JSONValue], report: dict[str, JSONValue],
@@ -270,6 +274,12 @@ def _source(label: str, root: Path, budget: _Budget, *, sharing: bool) -> _Sourc
                 "workspace_id", "scenario_revision", "model_sha256", "capture_sha256"))):
         raise _bad()
     _require_ordinary_layout(target, report)
+    if report["producer_version"] not in ("0.26.0a1", "0.26.0a2", "0.27.0a1", "0.28.0a1",
+                                           "0.29.0a1"):
+        prior = _obj(report.get("parameters", {})).get("bindings", [])
+        if not isinstance(prior, list) or any(
+                "inner_pointer" in _obj(_obj(b).get("location")) for b in prior):
+            raise _bad()
     policy = _sampler_policy(target, report["producer_version"])
     modern = report["producer_version"] not in _LITERAL_ONLY_PRODUCERS
     if target.get("host_layout") in ("environment", "grouped_udv"):

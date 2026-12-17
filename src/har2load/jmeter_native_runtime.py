@@ -4,13 +4,19 @@ import re
 from typing import cast
 
 from har2load.domain import JSONValue
-from har2load.jmeter_runtime import RuntimeRejected
+from har2load.extensions import LOCAL_GROOVY_ABI
+from har2load.jmeter_runtime import RuntimeRejected, templates
 from har2load.parameters import _IDENTIFIER
-from har2load.runtime_types import RuntimePlan
+from har2load.runtime_types import RuntimePlan, RuntimeSlot
 
 type _Row = dict[str, JSONValue]
 ENCODING_UNSUPPORTED = "JMETER_NATIVE_BINDING_ENCODING_UNSUPPORTED"
 _COLLISION = "JMETER_ENVIRONMENT_NAME_COLLISION"
+
+
+def path_token(value: str) -> bool:
+    """URL encoding uses '+' for space, which is not a space in a path segment."""
+    return bool(value) and value not in (".", "..") and value.isprintable() and " " not in value
 
 
 def safe_name(name: str) -> bool:
@@ -53,7 +59,18 @@ def binding_names(plan: RuntimePlan, reserved_names: frozenset[str] = frozenset(
 
 
 def json_exports(plan: RuntimePlan) -> dict[str, str]:
-    """Only recorded extracted scalars qualify; editable inputs and authored text are not JSON."""
+    """Local source contracts are checked by attach_local before field rendering."""
+    encoded = {key for b in plan.blocks if b.get("runtime_abi") == LOCAL_GROOVY_ABI
+               for key in cast(list[str], b.get("json_string_outputs", []))}
+    if encoded:
+        for request in plan.requests:
+            for field in templates(request):
+                for part in field.parts:
+                    if (isinstance(part, RuntimeSlot) and part.variable_id in encoded
+                            and (field is not request.body or part.encoding != "json")):
+                        raise RuntimeRejected(ENCODING_UNSUPPORTED, entity_id=part.binding_id)
     return {cast(str, v["id"]): cast(str, v["value_type"]) for v in plan.variables
-            if cast(_Row, v["source"])["kind"] == "extracted"
-            and v.get("value_type") in ("string", "integer", "number")}
+            if (cast(_Row, v["source"])["kind"] == "extracted"
+                and v.get("value_type") in ("string", "integer", "number", "boolean"))
+            or (cast(_Row, v["source"])["kind"] == "agent_code"
+                and v["id"] in encoded and v["value_type"] == "string")}

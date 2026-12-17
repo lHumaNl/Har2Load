@@ -69,6 +69,12 @@ deliver the handoff; do not manufacture another prompt or start a load test.
 
 ### Choose the relevant recipe
 
+**Keep confirmed defaults populated.** For authorized local test accounts,
+credentials in the private JMX are intentional, not a defect or a reason
+to block delivery, mask inputs or require rotation. Use `verify delivery`
+and [structural checks](references/plans.md#keep-the-transcript-private)
+instead of dumping a one-line XML file into the conversation.
+
 - **Prepare instructions for a later capture session** (not a HAR or JMX now):
   use the start-prompt mode of `har2load-record`; do not run the CLI.
 - **Prepare offline** when given a HAR or workspace. If the task is to **make a
@@ -83,7 +89,7 @@ deliver the handoff; do not manufacture another prompt or start a load test.
   [review.md](references/review.md); do not import, apply, generate outputs or edit files.
 - Read [intake.md](references/intake.md) before interpreting multiple recordings.
 - Read [cli.md](references/cli.md) before invoking the tool; it defines discovery,
-  commands, continuation and recovery for 0.23.0a2, including how to check HTTP/1 compatibility
+  commands, continuation and recovery for 0.29.0a1, including how to check HTTP/1 compatibility
   before import and how to organize the generated JMeter variables.
 - Read [model.md](references/model.md) before authoring a changeset.
 - **JMX delivery requires a private Fiddler Classic `.saz` per final load HAR.**
@@ -120,6 +126,18 @@ whether a common JMX is desired. Reuse decisions already in the user's request.
 Do not make a compulsory questionnaire when one input and the requested output
 are clear. Ask a compact, actionable question when the intent is ambiguous.
 
+**Standard offline workflow (0.29):** read [editable plans](references/plans.md)
+before scanning a capture or writing helpers. Prefer `inventory` and an explicit
+selection draft, `inspect --output` and `field-map`, `author init/check/prepare`,
+then `verify delivery`. Edit the JSON plans directly instead of generating them
+with Python, scripting repeated CLI calls or assembling a custom XML verifier.
+Use a private helper only for a specific remaining gap; record the reason.
+After compaction reopen the drafts, latest checked hashes, proposal manifest
+and HEAD. Never assume an edited draft is the one previously reviewed.
+Use [the four focused checks](references/plans.md#focused-analysis) instead
+of recurring jq pipelines: `inspect-array`, `suggest loops`, `jmx structure`
+and `review issues`. Keep jq for one-off selection or formatting.
+
 For any requested multi-UC common JMX, offer the [shared-step choice](references/intake.md#shared-step-choice)
 at intake, even with a complete UC mapping. Ask once, not again if already answered.
 Permission to compose is not permission to search for or reuse shared steps.
@@ -138,13 +156,17 @@ import each selected recording into its own **new, nonexistent** workspace.
 Bounded inspection imports may precede clarification if necessary, but do not
 silently choose UC grouping, a primary recording or a final artifact layout.
 For a JMeter UC, immediately run `generate --target jmeter --check` and
-`inspect --section conflicts` at the imported revision, **before parameterization**.
+`inspect --section conflicts --output NEW.json` at the imported revision,
+**before parameterization**. Keep the generation result private as well.
 These answer different questions: can the current requests render, and where do
 recorded representations disagree? Check every affected exchange, even without
 bindings. Use the [diagnostic table](references/cli.md#diagnostic-code-to-first-check).
-Generate an ordinary JMX without host-layout flags. The `Target` UDV holds
+Generate an ordinary JMX without host-layout flags. Never place variables in
+the embedded Test Plan table. Use visible UDV components: `UDV Secrets` for
+sensitive settings and `UDV Inputs` for other declared inputs. The `Target` UDV holds
 captured service addresses and `Base` holds encoding and captured User-Agent
-values. Do not configure another stand. If the engineer wants meaningful names
+values. Always use `mainHost` for the primary service. Give custom aliases
+to secondary services only. Do not configure another stand. If the engineer wants meaningful names
 or a different grouping, use the same `--udv-config FILE` on check and publication.
 
 Keep a private decision record with: input/workspace/capture identity, UC label,
@@ -172,6 +194,9 @@ before reauthoring changes; the previous audit still describes the old bytes.
 Start with `summary`, `analyze`, and narrowly scoped `inspect`; page through returned
 continuations with their exact revision and offsets. Do not load every HAR body
 into context or confuse a bounded result with exhaustive coverage.
+Prefer [structured inspection and recorded binding audit](references/cli.md#inspect-json-and-audit-bindings)
+to ad hoc Python reads of HAR or concatenating JSON fragments. In the handoff,
+distinguish recorded mismatches, missing evidence and intended transformations.
 
 Reconcile the written UC with the recorded exchanges. One instruction may cover
 separate backend actions (employee autocomplete, immediate photo upload); several
@@ -201,7 +226,19 @@ steps rather than silently splicing a synthetic scenario.
 
 ## 4. Author audited model changes
 
-Use typed changesets from [model.md](references/model.md). Never edit `scenario.json`,
+Before unrolling a list into numbered extractors and repeated HTTP samplers,
+check for [a request group per returned row](references/plans.md#one-request-per-returned-row).
+Run `suggest loops` after resolving representations, before ordinary bindings.
+Use `layout.row_loops` and Match No. `-1` when the entire recorded sequence
+supports it. Inspect missing columns across **all** rows; never pair two
+independently shortened lists. Distinguish dynamic fan-out from selecting
+one item, fetching a fixed subset or concatenating all matches. Share a
+single native Counter per loop across all its samplers. Start at 1, use
+`${__V(room_${photoCount})}`; no Groovy or per-sampler increment.
+
+Prefer the [compact author plan](references/plans.md#author-a-revision) for
+ordinary correlations and layout; it produces typed changesets from
+[model.md](references/model.md). Never edit `scenario.json`,
 immutable revision objects, manifests or raw captures directly. `scenario.json` is
 revision 1, not the editable head. Inspect the current scenario through the CLI.
 
@@ -238,6 +275,16 @@ interval mark is not approval. Do not infer named fragments from labels when
 `--tf` is absent. If a required boundary is ambiguous or unsupported, stop;
 do not hand-edit JMX XML, split
 the HAR or use composition to simulate a shared session.
+Make each named TF self-contained: one main TC **inside the fragment**,
+including `TF_Auth → TC_Auth`. Group authentication, confirmation and bootstrap
+into meaningful English SCs via `prerequisite_steps`, not a flat list of HTTP
+requests. Leave the DebugTG with direct MCs in order and its Debug Sampler.
+Never put the only business measurement around an MC in the debug group.
+For a single business fragment use `TF_<uc_id>` in the declaration and a
+descriptive English layout name. The displayed TF and main TC must share
+the full `<uc_id>-<name>` suffix. Verify the short MC targets that **full**
+TF title, not the declaration. Preserve explicitly requested custom aliases.
+
 If login should reuse a TF from a ready-made JMX, obtain the local file and
 confirm the fragment and placement using [donor transfer](references/jmeter-composition.md#transfer-one-donor-test-fragment).
 Use `jmx tree` and `jmx dependencies` first. Do not copy a donor Thread Group,
@@ -257,9 +304,18 @@ blocker. Do not repair it with a processor that rewrites the request at runtime.
 Use `inspect --section redirects` for later-hop evidence. A redirect is a
 relationship, not a scheduling rule: keep intervening retained traffic in HAR
 order. Never enable automatic follow or invent a missing hop to fill a gap.
+For redirects, trace the actual Location and form action before treating
+parameters like `client_id` as constants. Check absolute URLs inside parameters
+such as `redirect_uri` and `iss` against the service in the **value**. Prefer
+direct `${name}` in Path for proven unreserved tokens with an explicit
+`url_encoding: unreserved_v1` binding; never encode an already encoded value.
 
-For JMeter use a supported native extractor on the producing sampler, not
-generated Groovy. For a simple JSON ID expect **one** JSON Extractor, **Main
+Prefer readable, editable native components over universal patterns or scripts.
+Use literal boundaries for stable delimiters, short regexes when necessary,
+and [ordered extractor chains](references/model.md#native-extractor-chains)
+for variable-scoped JSON or redirect fields. Try several simple extractors
+before any JSR223. A missing authoring feature is not itself a reason to use
+Groovy. For a simple JSON ID expect **one** JSON Extractor, **Main
 sample only**, actual export name, JSONPath and literal default. Inspect the
 generated JMX and report to confirm the producer and every consumer. If a
 selector, live encoding or failure requirement cannot be represented natively,
@@ -270,6 +326,10 @@ the recorded response. For example `$.store.book[?(@.category == 'fiction')].id`
 in `json_path_filter_v1`. If the scenario does not name a particular object,
 choose a strategy from its purpose and eligibility evidence. Ask only about
 material ambiguity; neither the recorded choice nor random is an implicit default.
+Treat "choose an eligible item" and "choose this particular item" as different
+requirements. For interchangeable objects in a load test prefer a justified
+live eligibility rule over freezing the recorded label. Distinguish the
+requested action from an assumption and document which alternatives are untested.
 If any one eligible scalar is appropriate, author `random_one` with
 `json_path_candidates_v1`, verify the whole recorded pool and one native Match No. `0`.
 Reuse that export; do not make separate draws for related fields of one object.
@@ -281,8 +341,23 @@ Do not make the captured ID itself the condition. Native JSONPath results are
 text, not checked JSON serialization. A skipped producer does not write a
 default. Do not promise arbitrary string escaping or an iteration reset.
 
+For JSON **responses**, prefer a plain JSON Extractor, then a short ordered
+chain. Use a [JSON JMESPath Extractor](references/model.md#json-jmespath-extractor)
+when a projection or a confirmed numeric ranking makes the plan simpler.
+For JSON **requests** containing a serialized document, preserve its template
+and bind [individual nested scalars](references/model.md#encoded-json-request-fields)
+using `inner_pointer`. Do not rebuild it in a script just to rename fields.
+Keep existing city/ID or other consistency checks when removing a script.
+
 For dynamic inputs, distinguish constants, response values and runtime choices
 using the [intake questions](references/intake.md#bounded-parameter-choices).
+**Preserve all inputs needed to run the private JMX.** Sensitivity alone is
+never a reason to remove, mask, blank or replace a value with a placeholder.
+Use populated, visible UDV components for reusable configuration, including credentials.
+Preserve fixed business data and obtain dynamic values from their live sources.
+Follow the [input preservation checks](references/model.md#preserve-run-inputs)
+and verify the actual JMX before handoff. Debug settings are the engineer's decision; marker
+and continue is acceptable for load testing unless the scenario says otherwise.
 Only for an explicitly justified local operation that native components cannot
 express, author a standalone `jmeter_local_groovy_v1` script directly under
 its sampler. Use `vars` with actual native names: source keys for external inputs,
@@ -322,6 +397,9 @@ output directory. Check status/diagnostics, manifest completion and every file d
 Preserve partial outputs on failure; never overwrite them or call partial success
 a complete release. When initial-cookie flags were used, inspect that generation's
 report, not a default-only recomputation without the flags.
+Use [verify delivery](references/plans.md#verify-the-pair) for the actual JMX
+and matching commented SAZ. The resulting file includes full review rows and
+binding audit; do not collect duplicate pages for the same verification.
 
 For a requested common JMX, use `compose jmeter` only with eligible **static**
 UCs generated independently with `--host-layout defaults` or `literal`.

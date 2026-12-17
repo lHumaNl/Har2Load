@@ -14,7 +14,7 @@ from har2load.binding_locations import BindingLocations, SourceViews
 from har2load.cookies import COOKIE_POLICY
 from har2load.domain import Capture, Diagnostic, Exchange, Grouping, Har2LoadError, JSONValue
 from har2load.generation_types import NativeGroup, NativeRequest, RequestPlan
-from har2load.json_token_spans import json_token_spans
+from har2load.json_token_spans import binding_spans
 from har2load.media import mime_signature
 from har2load.parameters import ParameterModel
 from har2load.serialization import canonical_bytes
@@ -230,17 +230,21 @@ class _Request:
             raise _bad("GENERATION_LIMIT")
         return encoded, kind, body.mime_type or media
 
+    def json_token(self, binding: dict[str, JSONValue]) -> bytes:
+        value = self.value(binding)
+        token = json.dumps(value, ensure_ascii=False) if isinstance(value, str) else _scalar(value)
+        if "inner_pointer" in _object(binding["location"]):
+            # The outer string quotes are already present in the captured body.
+            token = json.dumps(token, ensure_ascii=False)[1:-1]
+        return token.encode("utf-8")
+
     def json_body(self, text: str) -> bytes:
-        bindings = {cast(str, _object(b["location"])["pointer"]): b
-                    for b in self.bindings_for("request_json")}
-        spans = json_token_spans(text, bindings)
+        spans = binding_spans(text, self.bindings_for("request_json"))
         parts: list[bytes] = []
         size = position = 0
-        for span in spans:
+        for span, binding in spans:
             literal = text[position:span.start].encode("utf-8")
-            value = self.value(bindings[span.pointer])
-            token = (json.dumps(value, ensure_ascii=False).encode("utf-8")
-                     if isinstance(value, str) else canonical_bytes(value))
+            token = self.json_token(binding)
             size += len(literal) + len(token)
             if size > MAX_TEXT_BYTES:
                 raise _bad("GENERATION_LIMIT")
@@ -385,6 +389,7 @@ class _Request:
         return NativeRequest(self.exchange.id, group_id, method, url, headers, body, kind,
                              label_path_bindings=self.label_bindings("request_path"),
                              label_query_bindings=self.label_bindings("request_query"),
+                             bound_form_positions=tuple(self.indexed("request_form")),
                              bound_header_positions=tuple(self.bound_header_positions))
 
 

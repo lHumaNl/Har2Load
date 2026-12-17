@@ -10,7 +10,7 @@ from typing import cast
 from urllib.parse import urlsplit
 
 from har2load import jmeter
-from har2load.domain import Capture, Exchange, JSONValue
+from har2load.domain import Capture, Exchange, Har2LoadError, JSONValue
 from har2load.exchange_review_xml import (
     _SAMPLER,
     _emitted_body,
@@ -28,6 +28,7 @@ from har2load.exchange_review_xml import (
     _text,
     _texts,
 )
+from har2load.full_view import MAX_VIEW_BYTES
 from har2load.jmeter_presentation import EXCHANGE_PROPERTY
 from har2load.presentation import MAX_PAGE_ENTRIES, validate_range
 from har2load.serialization import canonical_bytes
@@ -107,6 +108,9 @@ def _layout(facts: dict[str, _Facts], value: JSONValue) -> None:
                    [eid for step in _texts(fragment["steps"]) for eid in steps[step]])
             for eid in ids:
                 _obj(facts[eid].layout)["fragment"] = _text(fragment["name"])
+            for step in _objects(fragment.get("prerequisite_steps", [])):
+                for eid in _texts(step["exchange_ids"]):
+                    _obj(facts[eid].layout)["step_id"] = _id(step["id"])
 
 
 def _source(variable: _Row) -> _Row:
@@ -140,12 +144,13 @@ def _recorded_checks(facts: dict[str, _Facts], report: _Row) -> None:
         owner = _text(_obj(row.get("evidence")).get("exchange_id"))
         status = row.get("status")
         _require(status in ("matched", "missing", "multiple", "empty", "limit_exceeded",
-                            "invalid", "unavailable", "type_mismatch"))
+                            "invalid", "unavailable", "type_mismatch", "partial"))
         facts[owner].recorded_checks.append({"extractor_id": _id(row.get("extractor_id")),
             "variable_id": _id(row["variable_id"]) if row.get("variable_id") else None,
             "status": status, **({"selection_policy": row["selection_policy"],
                                   "value_selected": False, "match_count": row["match_count"]}
-                                 if row.get("selection_policy") in ("random_one", "all_concat")
+                                 if row.get("selection_policy") in (
+                                     "random_one", "all_concat", "pool_dependent")
                                  else {})})
 
 
@@ -188,7 +193,15 @@ def _consumer(fact: _Facts, binding: _Row, source: _Row, *, runtime: bool) -> No
 
 
 def _summary(items: list[JSONValue]) -> _Row:
-    return {"count": len(items), "items": items[:_ITEM_LIMIT]}
+    return {"count": len(items), "items": items}
+
+
+def _preview(row: _Row) -> int:
+    # Only interactive pages abbreviate lists. Private exports must never silently truncate.
+    for key in ("headers", "producers", "consumers", "extractors", "recorded_extraction_checks"):
+        summary = _obj(row[key])
+        summary["items"] = cast(list[JSONValue], summary["items"])[:_ITEM_LIMIT]
+    return len(json.dumps(row, ensure_ascii=True)) + 2
 
 
 def _omitted(name: str, i: int, fact: _Facts, nominated: set[str]) -> bool:
@@ -323,13 +336,20 @@ def _body(exchange: Exchange, fact: _Facts, request: _Row, emitted: str, method:
 def _row(exchange: Exchange, fact: _Facts, sampler: _Sampler, mapping: _Row, index: int | None
          ) -> _Row:
     rep = _representation(exchange.id, sampler, mapping)
+    if fact.layout and "fragment" in fact.layout:
+        _require(len(sampler.path) > 2 and sampler.path[1].startswith("TF_"))
+        if fact.layout["fragment"] != sampler.path[1]:
+            fact.layout["declared_fragment"] = fact.layout["fragment"]
+            fact.layout["fragment"] = sampler.path[1]
     request = _obj(_obj(exchange.raw).get("request"))
     method = _prop(sampler.element, "HTTPSampler.method")
     _require(method in jmeter.METHODS and method == request.get("method"))
     paths = _paths(_text(request.get("url")), _prop(sampler.element, "HTTPSampler.path"),
                    fact.path_slots)
     emitted = _emitted_body(sampler.element, method, rep)
+    locator = _obj(mapping["locator"])
     return {"exchange_id": exchange.id, "import_index": exchange.index, "source_index": index,
+            **({"row_loop": locator["row_loop"]} if "row_loop" in locator else {}),
             "step_ordinal": fact.step, "group_id": fact.group, "method": method, **paths,
             **({"layout": fact.layout} if fact.layout else {}),
             **_body(exchange, fact, request, emitted, method),
@@ -341,26 +361,53 @@ def _row(exchange: Exchange, fact: _Facts, sampler: _Sampler, mapping: _Row, ind
 
 
 def _page(capture: Capture, facts: dict[str, _Facts], maps: list[_Row], samplers: list[_Sampler],
-          indices: list[int] | None, offset: int, limit: int) -> list[JSONValue]:
+          indices: list[int] | None, offset: int, limit: int, full: bool) -> list[JSONValue]:
     _require(len(capture.exchanges) == len(maps) == len(samplers))
     result: list[JSONValue] = []
-    remaining = _ROW_BUDGET
+    remaining = MAX_VIEW_BYTES if full else _ROW_BUDGET
     joined = zip(capture.exchanges, maps, samplers, strict=True)
     for i, (exchange, mapping, sampler) in enumerate(joined):
         _require(exchange.index == i)
         row = _row(exchange, facts[exchange.id], sampler, mapping, indices[i] if indices else None)
-        if offset <= i < offset + limit and remaining > 0:
-            remaining -= len(json.dumps(row, ensure_ascii=True)) + 2
-            if remaining >= 0:
-                result.append(row)
+        if not full and (not offset <= i < offset + limit or remaining <= 0):
+            continue
+        remaining -= len(canonical_bytes(row)) + 1 if full else _preview(row)
+        if remaining < 0 and full:
+            raise Har2LoadError("VIEW_OUTPUT_LIMIT", "Review exceeds the output budget.", 3)
+        if remaining >= 0:
+            result.append(row)
+    return result
+
+
+def _logical_samplers(maps: list[_Row], samplers: list[_Sampler], verified: bool
+                      ) -> list[_Sampler]:
+    # Never infer aliases from repeated labels. The regenerated source map is
+    # the authority for many-to-one joins, including the recorded row number.
+    result: list[_Sampler] = []
+    position = 0
+    by_template: dict[str, _Sampler] = {}
+    for row in maps:
+        loop = _obj(row["locator"]).get("row_loop")
+        if loop is not None:
+            _require(verified)
+        if loop is None or _obj(loop)["ordinal"] == 1:
+            _require(position < len(samplers))
+            sampler = samplers[position]
+            position += 1
+            if loop is not None:
+                by_template[_text(row["entity_id"])] = sampler
+        else:
+            sampler = by_template[_text(_obj(loop)["template_exchange_id"])]
+        result.append(sampler)
+    _require(position == len(samplers))
     return result
 
 
 def rows(capture: Capture, scenario: _Row, report: _Row, root: ET.Element,
          source_indices: list[int] | None, offset: int, limit: int, *,
-         native_maps_verified: bool = False) -> list[JSONValue]:
-    """Validate all joins; resume at offset + len(result). Caller verifies hashes, XML
-    bounds, pinned model and any source indices against both HAR byte streams."""
+         native_maps_verified: bool = False, full: bool = False) -> list[JSONValue]:
+    """Validate all joins; return every item in full mode, or one bounded preview page.
+    Caller verifies hashes, XML bounds, pinned model and source indices against both HARs."""
     validate_range(offset, limit, MAX_PAGE_ENTRIES)
     if source_indices is not None:
         _require(len(source_indices) == len(capture.exchanges)
@@ -377,7 +424,9 @@ def rows(capture: Capture, scenario: _Row, report: _Row, root: ET.Element,
         _recorded_checks(facts, report)
         if not native_maps_verified:
             _static_maps(parameters, report, samplers)
-        return _page(capture, facts, _request_maps(report), samplers,
-                     source_indices, offset, limit)
+        maps = _request_maps(report)
+        logical = _logical_samplers(maps, samplers, native_maps_verified)
+        return _page(capture, facts, maps, logical,
+                     source_indices, offset, limit, full)
     except (KeyError, ValueError):
         raise _invalid() from None

@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from har2load import jmeter_hosts as hosts
 
 _PORTS = {"http": "80", "https": "443"}
+_PRIMARY = "main"
+_COLLISION = "JMETER_ENVIRONMENT_NAME_COLLISION"
 _ALIAS = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
 _ORIGIN = re.compile(r"(https?)://([^/?#]+)", re.ASCII | re.IGNORECASE)
 _ATOM = re.compile(r'[^ \t"]+')
@@ -44,12 +46,20 @@ class Service:
     origin: Origin
     alias: str
     protocol: str
+    previous_alias: str | None = None
 
     def variables(self) -> dict[str, str]:
         origin = self.origin
         return {self.protocol: origin.scheme, self.alias + "Host": origin.host,
                 self.alias + "Port": origin.port, self.alias + "PortSuffix":
                 "" if origin.port == _PORTS[origin.scheme] else ":" + origin.port}
+
+    def group_renames(self) -> dict[str, str]:
+        """Only actual endpoint variables migrate; shared protocol stays independent."""
+        if self.previous_alias is None:
+            return {}
+        return {self.previous_alias + name.removeprefix(self.alias): name
+                for name in self.variables() if name != "protocol"}
 
     def authority_ref(self, captured: str) -> str:
         # A service may appear with *both* :443 and an omitted port in the same header.
@@ -81,23 +91,34 @@ def _aliases(values: dict[str, str], known: set[Origin]) -> dict[Origin, str]:
     return result
 
 
-def services(order: Iterable[Origin], aliases: dict[str, str], reserved: set[str]
-             ) -> dict[Origin, Service]:
+def _ranked_aliases(order: Iterable[Origin], aliases: dict[str, str]) -> dict[Origin, str]:
     ranked = Counter(order).most_common()
     declared = _aliases(aliases, {origin for origin, _ in ranked})
-    shared = len({o.scheme for o, _ in ranked}) == 1
-    result = {}
+    requested = {origin: declared.get(origin, _PRIMARY if i == 1 else f"service{i}")
+                 for i, (origin, _) in enumerate(ranked, 1)}
+    # A previous group member must never silently move from a secondary service.
+    if len(set(requested.values())) != len(requested):
+        raise EnvironmentRejected(_COLLISION)
+    return requested
+
+
+def services(order: Iterable[Origin], aliases: dict[str, str], reserved: set[str], *,
+             review_custom_primary_alias: bool = False) -> dict[Origin, Service]:
+    requested = _ranked_aliases(order, aliases)
+    shared = len({o.scheme for o in requested}) == 1
+    result: dict[Origin, Service] = {}
     used = {"encoding", "protocol"} if shared else {"encoding"}
-    for i, (origin, _) in enumerate(ranked, 1):
-        alias = declared.get(origin, "main" if i == 1 else f"service{i}")
-        service = Service(origin, alias, "protocol" if shared else alias + "Protocol")
+    for index, (origin, original) in enumerate(requested.items()):
+        alias = _PRIMARY if index == 0 and not review_custom_primary_alias else original
+        service = Service(origin, alias, "protocol" if shared else alias + "Protocol",
+                          original if original != alias else None)
         names = set(service.variables()) - ({"protocol"} if shared else set())
-        if not used.isdisjoint(names):
-            raise EnvironmentRejected("JMETER_ENVIRONMENT_NAME_COLLISION")
+        if not used.isdisjoint(names) or not reserved.isdisjoint(service.group_renames()):
+            raise EnvironmentRejected(_COLLISION)
         used.update(names)
         result[origin] = service
     if not used.isdisjoint(reserved):
-        raise EnvironmentRejected("JMETER_ENVIRONMENT_NAME_COLLISION")
+        raise EnvironmentRejected(_COLLISION)
     return result
 
 

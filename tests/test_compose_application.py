@@ -57,12 +57,46 @@ def legacy_bundle(root: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         return old_producer(make_bundle(root, "legacy"))
 
 
-def old_producer(bundle: Path) -> Path:
+def old_producer(bundle: Path, version: str = "0.16.0a1") -> Path:
     manifest = json.loads((bundle / "manifest.json").read_bytes())
     report = json.loads((bundle / "report.json").read_bytes())
-    report["producer_version"] = report["generation"]["producer_version"] = "0.16.0a1"
+    report["producer_version"] = report["generation"]["producer_version"] = version
+    if report["targets"]["jmeter"].get("host_layout") == "defaults":
+        root = ET.parse(bundle / ARTIFACT).getroot()
+        plan, branch = root[0]
+        assert branch[0].get("testname") == "UDV Target"
+        plan.find("elementProp/collectionProp").extend(branch[0][0])
+        del branch[:2]
+        data = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+        (bundle / ARTIFACT).write_bytes(data)
+        sha = manifest["files"][ARTIFACT] = digest(data)
+        report["generation"]["native_artifact_digests"][ARTIFACT] = sha
+        for row in report["source_map"]:
+            if row.get("artifact") == ARTIFACT:
+                row["artifact_sha256"] = sha
     repin(bundle, manifest, report)
     return bundle
+
+
+def test_current_static_panel_cannot_be_claimed_by_historical_producer(tmp_path, capsys):
+    a, b = make_bundle(tmp_path, "first"), make_bundle(tmp_path, "second")
+    manifest = json.loads((b / "manifest.json").read_bytes())
+    report = json.loads((b / "report.json").read_bytes())
+    report["producer_version"] = report["generation"]["producer_version"] = "0.24.0a2"
+    repin(b, manifest, report)
+    assert invoke(capsys, a, b, "--check", code=3)["diagnostics"][0]["code"] == (
+        "COMPOSE_JMX_INVALID")
+
+
+def test_no_legacy_composition_with_inner_location(tmp_path, capsys, monkeypatch):
+    a, b = legacy_bundle(tmp_path, monkeypatch), make_bundle(tmp_path, "second")
+    manifest = json.loads((a / "manifest.json").read_bytes())
+    report = json.loads((a / "report.json").read_bytes())
+    report["parameters"]["bindings"].append({
+        "location": {"area": "request_json", "pointer": "/value", "inner_pointer": "/id"}})
+    repin(a, manifest, report)
+    assert invoke(capsys, a, b, "--check", code=3)["diagnostics"][0]["code"] == (
+        "COMPOSE_BUNDLE_INVALID")
 
 
 def change_label_policy(bundle: Path, policy: object, *, remove: bool = False) -> None:

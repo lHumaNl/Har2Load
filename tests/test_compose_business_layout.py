@@ -9,7 +9,7 @@ import pytest
 
 from har2load.application import Application
 from har2load.jmeter import ARTIFACT
-from tests.test_compose_application import hashes, invoke, make_bundle, repin
+from tests.test_compose_application import hashes, invoke, make_bundle, old_producer, repin
 from tests.test_parameter_application import changes, declarations, setup
 
 POLICY = "business_layout_policy"
@@ -52,9 +52,7 @@ def test_017_and_018_ordinary_bundles_preserve_verified_output(
                            include_query=True, argument_mode="editable", host_layout="defaults")
     expected = invoke(capsys, static, literal, "--check")["data"]["files"][ARTIFACT]
     for bundle, version in ((static, OLD), (literal, NEW)):
-        manifest, report = metadata(bundle)
-        mark_producer(report, version)
-        repin(bundle, manifest, report)
+        old_producer(bundle, version)
     output = tmp_path / "composed"
     result = invoke(capsys, static, literal, "--output", output)["data"]
     assert result["files"][ARTIFACT] == expected

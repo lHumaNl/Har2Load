@@ -105,6 +105,48 @@ def test_documented_recipes_preserve_review_identity(operation):
             assert argv[argv.index("--revision") + 1] == "$REV"
 
 
+def test_documented_resumable_plans_compile_without_custom_helpers(tmp_path, capsys):
+    guide = (SKILL / "references" / "plans.md").read_text()
+    for recipe in re.findall(r"```text\n(.*?)\n```", guide, re.S):
+        for line in recipe.splitlines():
+            command, *args = shlex.split(line)
+            assert command == "har2load"
+            parser().parse_args(args)
+    rules, edits, *examples = map(json.loads, re.findall(r"```json\n(.*?)\n```", guide, re.S))
+    entries = [{
+        "request": {"method": "GET", "url": f"https://example.invalid/{i}"},
+        "response": {"status": 200, "content": {
+            "mimeType": "application/json", "text": '{"order":{"id":"a12"}}'}},
+    } for i in range(10)]
+    entries[2]["request"].update(method="POST", postData={
+        "mimeType": "application/json", "text": json.dumps({"settings": '[{"id":"a12"}]'}),
+        "params": []})
+    src, ws, plan = (str(tmp_path / name) for name in ("source.har", "ws", "plan.json"))
+    capture = tmp_path / "source.har"
+    capture.write_text(json.dumps({"log": {"entries": entries}}))
+    rules["source_sha256"] = hashlib.sha256(capture.read_bytes()).hexdigest()
+    (tmp_path / "plan.json").write_text(json.dumps(rules))
+    assert invoke(capsys, "select", "plan", src, "--plan", plan, "--check")["data"][
+        "kept_count"] == 7
+    # The authoring example describes a different three-exchange final capture.
+    final = tmp_path / "final.har"
+    final.write_text(json.dumps({"log": {"entries": entries[:3]}}))
+    invoke(capsys, "import", str(final), "--workspace", ws)
+    draft = tmp_path / "author.json"
+    invoke(capsys, "author", "init", "--workspace", ws, "--revision", "1",
+           "--output", str(draft))
+    draft.write_text(json.dumps({**json.loads(draft.read_bytes()), **edits}))
+    data = invoke(capsys, "author", "check", str(draft), "--workspace", ws)["data"]
+    assert data["jmeter_preview"] == "generated"
+    assert data["counts"]["equal"] == 1 and not data["workspace_changed"]
+    from har2load.importer import HarImporter
+    from har2load.row_loop_model import expand
+
+    assert len(examples) == 2
+    for loops in examples:
+        assert len(expand(loops["row_loops"], HarImporter().parse(capture.read_bytes()))) == 1
+
+
 def test_documented_changeset_and_pinned_cli_round_trip(tmp_path, capsys):
     source = tmp_path / "recording one.har"
     source.write_text(json.dumps({"log": {"entries": [

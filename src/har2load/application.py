@@ -7,6 +7,7 @@ from har2load.binding_locations import SourceViews
 from har2load.candidates import CandidateAnalyzer
 from har2load.domain import Capture, Diagnostic, Grouping, Har2LoadError, JSONValue
 from har2load.extensions import TargetExtensions
+from har2load.full_view import check_file_args, publish_view
 from har2load.generation import GenerationArtifact, GenerationBuilder, GenerationPublisher
 from har2load.grouping import StepGrouper
 from har2load.importer import HarImporter
@@ -145,10 +146,18 @@ class Application:
 
     def summary(
         self, workspace: Path, offset: int = 0, limit: int = 20, revision: int | None = None,
+        *, output: Path | None = None,
     ) -> dict[str, JSONValue]:
+        check_file_args(output, revision, offset)
         validate_range(offset, limit, MAX_PAGE_ENTRIES)
         snapshot, capture, grouping = self._load(workspace, revision)
         exchanges = {exchange.id: exchange for exchange in capture.exchanges}
+        if output is not None:
+            return publish_view("summary", workspace, snapshot, output, {
+                **self._counts(capture, grouping, snapshot.scenario),
+                "entries": [entry_overview(exchanges[e]) for e in grouping.ordered_exchange_ids],
+                "diagnostics": [record(d) for d in capture.diagnostics + grouping.diagnostics],
+            }, {"entry_count": len(exchanges)})
         ids = grouping.ordered_exchange_ids[offset:offset + limit]
         continuation: JSONValue = None
         if offset + len(ids) < len(capture.exchanges):
@@ -170,8 +179,9 @@ class Application:
         self, workspace: Path, exchange_id: str | None = None, *, section: str = "entry",
         pointer: str = "", offset: int = 0, limit: int = MAX_FRAGMENT_CHARACTERS,
         revision: int | None = None, correlation_rules: Path | None = None,
-        rules_sha256: str | None = None,
+        rules_sha256: str | None = None, output: Path | None = None,
     ) -> dict[str, JSONValue]:
+        check_file_args(output, revision, offset)
         validate_range(offset, limit, MAX_FRAGMENT_CHARACTERS)
         if ((section == "correlation-rules") != (correlation_rules is not None)
                 or (rules_sha256 is not None and correlation_rules is None)):
@@ -194,12 +204,17 @@ class Application:
             "validation-diagnostics", "analysis", "candidates", "analysis-diagnostics",
             "target-extensions", "code-blocks", "helpers", "extension-plan",
             "materialized-requests", "generation-diagnostics", "runtime-plan", "host-plan",
-            "correlation-rules", "redirects", "jmeter-layout",
+            "correlation-rules", "redirects", "jmeter-layout", "field-map",
         ):
             if exchange_id is not None:
                 raise Har2LoadError("VIEW_ARGUMENT_CONFLICT", "This section is workspace-scoped.")
             if section == "groups":
                 value = snapshot.scenario["groups"]
+            elif section == "field-map":
+                from har2load.field_map import field_map
+
+                value = field_map(capture, snapshot.scenario)
+                metadata = {"contains_sensitive_data": True, "redaction": "off"}
             elif section == "jmeter-layout":
                 value = snapshot.scenario.get("jmeter_layout")
                 metadata = {"contains_sensitive_data": True, "redaction": "off"}
@@ -305,6 +320,13 @@ class Application:
                 raise Har2LoadError("VIEW_SECTION_INVALID", "Unknown inspection section.")
         if format_name == "json-text":
             value = resolve_pointer(value, pointer)
+        if output is not None:
+            return publish_view("inspect", workspace, snapshot, output, {
+                **metadata, "section": section, "exchange_id": exchange_id, "pointer": pointer,
+                "format": "json" if format_name == "json-text" else "text",
+                "content": value if format_name == "json-text" else text,
+            }, {"section": section}, other_inputs=(correlation_rules,) if correlation_rules else ())
+        if format_name == "json-text":
             text = canonical_bytes(value).decode("utf-8")
         length = len(text) if text is not None else 0
         continuation: JSONValue = None
@@ -456,7 +478,8 @@ class Application:
         views = SourceViews(capture, selections)
         body_producers = {cast(str, item["exchange_id"]) for item in extractors
                           if item["area"] == "response_body"}
-        results = ParameterModel.checks(parameters, views.for_extraction(body_producers))
+        results = ParameterModel.checks(parameters, views.for_extraction(body_producers),
+                                        cast(list[str], scenario["ordered_exchange_ids"]))
         for item in cast(list[dict[str, JSONValue]], results):
             evidence = cast(dict[str, JSONValue], item["evidence"])
             item["source_view"] = "captured"
@@ -502,7 +525,7 @@ class Application:
         for item in checks:
             if item["status"] == "matched":
                 continue
-            partial = item["status"] in ("unavailable", "limit_exceeded")
+            partial = item["status"] in ("unavailable", "limit_exceeded", "partial")
             diagnostics.append(Diagnostic(
                 "CAPTURED_EXTRACTION_UNVERIFIED" if partial else "CAPTURED_EXTRACTION_FAILED",
                 "warning" if partial else "error", "See recorded-response check status.",
@@ -519,18 +542,22 @@ class Application:
 
     def validate(
         self, workspace: Path, offset: int = 0, limit: int = 20, revision: int | None = None,
+        *, output: Path | None = None,
     ) -> dict[str, JSONValue]:
+        check_file_args(output, revision, offset)
         validate_range(offset, limit, MAX_PAGE_ENTRIES)
         snapshot, capture, _ = self._load(workspace, revision)
         checks = cast(
             list[dict[str, JSONValue]], self._extraction_checks(snapshot.scenario, capture)
         )
-        failures = sum(item["status"] not in ("matched", "unavailable", "limit_exceeded")
-                       for item in checks)
-        unverified = sum(item["status"] in ("unavailable", "limit_exceeded") for item in checks)
+        unverified = sum(item["status"] in ("unavailable", "limit_exceeded", "partial")
+                         for item in checks)
+        failures = len(checks) - unverified - sum(item["status"] == "matched" for item in checks)
         diagnostics = self._validation_findings(snapshot.scenario, capture, checks)
         parameter_counts = self._parameter_counts(snapshot.scenario)
         target_contracts = self._target_contracts(snapshot.scenario)
+        if output is not None:
+            limit = len(checks)
         safe_checks: list[JSONValue] = [
             {key: item[key] for key in ("variable_id", "extractor_id", "status", "match_count",
                                        "failure_marker", "verification", "source_view",
@@ -542,7 +569,7 @@ class Application:
         if offset + len(safe_checks) < len(checks):
             continuation = {"offset": offset + len(safe_checks), "limit": limit,
                             "revision": snapshot.scenario_revision}
-        return envelope(
+        result = envelope(
             "validate", {
                 **parameter_counts, **self._conflict_counts(capture, snapshot.scenario),
                 "model_contract": "valid", "captured_failures": failures,
@@ -566,6 +593,17 @@ class Application:
             error=failures > 0 or "blocked" in target_contracts.values(), continuation=continuation,
             diagnostics_section="validation-diagnostics",
         )
+        if output is None:
+            return result
+        data = cast(dict[str, JSONValue], result["data"])
+        data.pop("diagnostics_truncated", None)
+        data.pop("diagnostics_continuation", None)
+        data["diagnostics"] = [record(d) for d in diagnostics]
+        return publish_view("validate", workspace, snapshot, output, data, {
+            "captured_failures": failures, "captured_unverified": unverified,
+            "check_count": len(checks), "diagnostic_count": len(diagnostics),
+            "target_contracts": target_contracts,
+        }, error=result["status"] == "error")
 
     def analyze(
         self, workspace: Path, offset: int = 0, limit: int = 20, revision: int | None = None,
@@ -743,7 +781,7 @@ def error_response(operation: str, error: Har2LoadError) -> dict[str, JSONValue]
                                                 error.entity_id, error.location),), error=True,
         workspace_id=error.workspace_id, scenario_revision=error.scenario_revision,
     )
-    if operation in ("changes.validate", "changes.apply"):
+    if operation in ("changes.validate", "changes.apply", "author.check", "author.prepare"):
         diagnostic = cast(list[dict[str, JSONValue]], result["diagnostics"])[0]
         if error.operation_index is not None:
             diagnostic["operation_index"] = error.operation_index

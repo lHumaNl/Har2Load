@@ -143,25 +143,36 @@ def _direct_exports(mappings: list[JSONValue]) -> set[str]:
             if row.get("target") == "jmeter" and row.get("kind") == "variable"
             and isinstance(loc := row.get("locator"), dict)
             and loc.get("element_type") in ("JSONPostProcessor", "BoundaryExtractor",
-                                             "RegexExtractor")}
+                                             "RegexExtractor", "JMESPathExtractor")}
 
 
 def _json_consumers(plan: RequestPlan) -> set[str]:
     return {p.variable_id for r in plan.runtime.requests if r.body for p in r.body.parts
-            if isinstance(p, RuntimeSlot) and p.encoding == "json"} if plan.runtime else set()
+            if isinstance(p, RuntimeSlot) and p.encoding in ("json", "inner_json")
+            } if plan.runtime else set()
 
 
 def _ineligible_exports(checks: JSONValue, plan: RequestPlan) -> frozenset[str]:
     # A recorded ID is evidence, not a guarantee about future responses. Do not select
     # the direct text profile when this very capture already needs conversion/validation.
+    from har2load.jmeter_native_runtime import path_token
     from har2load.runtime_types import MAX_RUNTIME_VALUE_BYTES
 
     json_ids = _json_consumers(plan)
+    path_ids = {p.variable_id for r in plan.runtime.requests for p in r.url.parts
+                if isinstance(p, RuntimeSlot) and p.encoding == "path"} if plan.runtime else set()
+    tokens = {p.variable_id for r in plan.runtime.requests for p in r.url.parts
+              if isinstance(p, RuntimeSlot) and p.unreserved} if plan.runtime else set()
+    single_ids = path_ids | tokens
     return frozenset(identifier for row in _objects(checks)
                      if isinstance(identifier := row.get("variable_id"), str)
-                     and (row.get("status") != "matched" or
+                     and (row.get("status") not in ("matched", "partial") or
+                          identifier in single_ids and row.get("selection_policy") is not None or
+                          identifier in tokens and not re.fullmatch(
+                              r"[A-Za-z0-9._~-]+", str(row.get("value") or "")) or
                           isinstance(value := row.get("value"), str) and (
                               len(value.encode("utf-8")) > MAX_RUNTIME_VALUE_BYTES or
+                              identifier in path_ids and not path_token(value) or
                               identifier in json_ids and
                               any(ch in '"\\' or ord(ch) < 32 for ch in value))))
 
@@ -170,7 +181,9 @@ def _verified_pools(checks: JSONValue) -> dict[str, str]:
     return {identifier: str(policy) for row in _objects(checks)
             if isinstance(identifier := row.get("variable_id"), str)
             and (policy := row.get("selection_policy")) in ("random_one", "all_concat")
-            and row.get("status") == "matched" and row.get("value_selected") is False
+            and (row.get("status") == "matched" or
+                 row.get("status") == "partial" and policy == "random_one")
+            and row.get("value_selected") is False
             and row.get("value") is None and type(n := row.get("match_count")) is int and n > 0}
 
 
@@ -349,6 +362,11 @@ def _runtime_report(document: dict[str, JSONValue], statuses: dict[str, JSONValu
                 failure["jmeter"] = {"policy": "native_main_sample_default",
                                      "skipped_producer": "unchanged_or_absent",
                                      "source_type_checked": False}
+                selector = cast(dict[str, JSONValue], extractor["selector"])
+                if "variable_id" in selector:
+                    cast(dict[str, JSONValue], failure["jmeter"]).update(
+                        policy="native_variable_scope_default",
+                        input_variable_id=selector["variable_id"])
                 cast(dict[str, JSONValue], variable["lifecycle"])[
                     "jmeter_reset_implementation"] = "not_emitted"
                 if extractor.get("cardinality") == "random_one":
@@ -390,7 +408,7 @@ def _runtime_report(document: dict[str, JSONValue], statuses: dict[str, JSONValu
         supplied = bool(input_definitions.get(cast(str, source["key"])))
         item["instructions"] = (
             ("Explicit initial configuration is supplied for this shared input key. "
-             "For generated targets, edit the JMeter Test Plan UDV or integrate "
+             "For generated targets, edit UDV Secrets or UDV Inputs in JMeter or integrate "
              "native_inputs.prm/data files into a real VuGen project and edit its parameters. "
              if supplied else
              "No explicit initial configuration is supplied for this shared input key. "
@@ -485,6 +503,10 @@ class GenerationBuilder:
                            "files": cast(JSONValue, sorted(build.files))} for build in builds
         }
         diagnostics = tuple(d for build in builds for d in build.diagnostics)
+        if any(c.get("status") == "partial"
+               for c in _objects(base_report.document["extraction_checks"])):
+            diagnostics += (Diagnostic("CAPTURED_CHAIN_PARTIAL", "warning",
+                "A later response confirms only part of an earlier candidate pool."),)
         document = deepcopy(base_report.document)
         document["report_schema_version"] = "1.7" if runtime else "1.3"
         document["targets"] = {target: target_metadata.get(target, {"status": "not_requested"})
@@ -566,8 +588,13 @@ class GenerationBuilder:
                                       if policies else "not_applicable"),
                                   success_preserves_declared_type=False)
             if _direct_exports(maps):
+                scoped = plan.runtime and any(
+                    "variable_id" in cast(dict[str, JSONValue], e["selector"])
+                    for e in plan.runtime.extractors)
                 generation.update({"success_preserves_declared_type": False,
-                                   "jmeter_direct_export_semantics": "native_main_sample_text"})
+                                   "jmeter_direct_export_semantics": (
+                                       "native_main_sample_or_variable_text" if scoped
+                                       else "native_main_sample_text")})
                 if any(b.metadata.get("all_concat_extractor_count")
                        for b in builds if b.target == "jmeter"):
                     generation["failure_wire_policy"] = "per_variable"

@@ -10,7 +10,7 @@ from har2load.domain import Har2LoadError
 from har2load.generation_types import NativeGroup, NativeRequest, RequestPlan
 from har2load.jmeter import ARTIFACT, JMeterGenerator
 from har2load.jmeter_composition import compose_jmx
-from har2load.jmeter_hosts import HostLayoutRejected, canonical_authority, host_variables
+from har2load.jmeter_hosts import HostLayoutRejected, canonical_authority, host_variables, lower
 from har2load.shared_steps import SharedBlock, StepUse
 from tests.test_jmeter import blocked
 from tests.test_jmeter_cookies import seed
@@ -39,6 +39,24 @@ def args(root: ET.Element) -> list[tuple[str | None, str | None]]:
             root.findall("./hashTree/TestPlan/elementProp/collectionProp/elementProp")]
 
 
+def assert_empty_plan_udv(root: ET.Element) -> None:
+    hidden, = root.findall("./hashTree/TestPlan/"
+                           "elementProp[@name='TestPlan.user_defined_variables']/"
+                           "collectionProp[@name='Arguments.arguments']")
+    assert len(hidden) == 0
+
+
+def _target_args(root: ET.Element) -> list[tuple[str | None, str | None]]:
+    assert_empty_plan_udv(root)
+    target, = root.findall("./hashTree/hashTree/Arguments")
+    assert target.get("testname") == "UDV Target"
+    assert target.get("enabled") == "true" and target.get("guiclass") == "ArgumentsPanel"
+    assert [node.tag for node in root[0][1][:4]] == [
+        "Arguments", "hashTree", "ConfigTestElement", "hashTree"]
+    return [(e.get("name"), e.findtext("stringProp[@name='Argument.value']"))
+            for e in target.findall("collectionProp/elementProp")]
+
+
 def compose(one: bytes, two: bytes, enabled: bool, *blocks: SharedBlock) -> bytes:
     return compose_jmx([(FIRST, one), (SECOND, two)], host_defaults=enabled, shared_steps=blocks)
 
@@ -51,7 +69,7 @@ def test_rank_helper_and_effective_order_with_tied_hosts_and_mixed_origins() -> 
     data = generate(plan("http://A.invalid:80/a", "https://b.invalid:999/x",
                          "https://a.invalid/", "http://B.invalid/"), True)
     root = ET.fromstring(data)
-    assert args(root) == [("mainHost", "a.invalid"), ("host2", "b.invalid")]
+    assert _target_args(root) == [("mainHost", "a.invalid"), ("host2", "b.invalid")]
     assert root.findtext("./hashTree/hashTree/ConfigTestElement/" + DOMAIN) == "${mainHost}"
     assert root.find(".//ConfigTestElement/elementProp/collectionProp") is not None
     samplers = list(root.iter("HTTPSamplerProxy"))
@@ -83,7 +101,7 @@ def test_canonical_static_hosts_appear_only_once_in_udvs_even_after_composition(
     literal, layout = (generate(candidate, enabled) for enabled in (False, True))
     for data, repetitions in [(layout, 1), (compose(layout, literal, True), 2)]:
         tree = ET.fromstring(data)
-        assert args(tree) == [("mainHost", "main.invalid"), ("host2", "side.invalid")]
+        assert _target_args(tree) == [("mainHost", "main.invalid"), ("host2", "side.invalid")]
         assert data.count(b"main.invalid") == data.count(b"side.invalid") == 1
         assert tree.find(".//HTTPSamplerProxy/" + ORIGINAL) is None
         assert [s.findtext(DOMAIN) for s in tree.iter("HTTPSamplerProxy")] == [
@@ -95,7 +113,7 @@ def test_only_noncanonical_static_spellings_need_provenance() -> None:
     candidate = plan("http://[2001:0DB8:0:0:0:0:0:1]/", "https://[2001:db8::1]/")
     literal, layout = (generate(candidate, enabled) for enabled in (False, True))
     tree = ET.fromstring(layout)
-    assert args(tree) == [("mainHost", "[2001:db8::1]")]
+    assert _target_args(tree) == [("mainHost", "[2001:db8::1]")]
     assert [s.findtext(ORIGINAL) for s in tree.iter("HTTPSamplerProxy")] == [
         "[2001:0DB8:0:0:0:0:0:1]", None]
     assert compose(layout, literal, False) == compose(literal, literal, False)
@@ -109,7 +127,7 @@ def test_shared_aliases_count_called_occurrences_not_fragment_nodes() -> None:
     shared = SharedBlock("TF_Common", tuple(
         StepUse(uc, "0" * 64, ("g1", "g2")) for uc in (FIRST, SECOND)))
     root = ET.fromstring(compose(one, two, True, shared))
-    assert args(root) == [("mainHost", "shared.invalid"), ("host2", "private.invalid")]
+    assert _target_args(root) == [("mainHost", "shared.invalid"), ("host2", "private.invalid")]
     assert [s.findtext(DOMAIN) for s in root.iter("HTTPSamplerProxy")] == [
         "${host2}", "${host2}", "", ""]
     assert len(list(root.iter("ConfigTestElement"))) == 1
@@ -135,7 +153,7 @@ def test_unrepresentable_authorities_block_only_new_layout(url: str) -> None:
     (".//HTTPSamplerProxy/" + DOMAIN, "${host02}"),
     (".//HTTPSamplerProxy/" + DOMAIN, "${host999}"),
     (".//HTTPSamplerProxy/" + ORIGINAL, "forged.invalid"),
-    (".//TestPlan//stringProp[@name='Argument.value']", "${untrusted}"),
+    (".//Arguments[@testname='UDV Target']//stringProp[@name='Argument.value']", "${untrusted}"),
 ])
 def test_every_layout_field_round_trips_before_any_transform(xpath: str, value: str) -> None:
     data = generate(plan("https://ORIGINAL.invalid/", "http://other.invalid/"), True)
@@ -145,6 +163,31 @@ def test_every_layout_field_round_trips_before_any_transform(xpath: str, value: 
         with pytest.raises(Har2LoadError) as exc:
             compose(data, ET.tostring(root), mode)
         assert exc.value.code == "COMPOSE_JMX_INVALID"
+
+
+def test_hidden_copy_of_a_visible_alias_blocks_composition() -> None:
+    data = generate(plan("http://example.invalid/"), True)
+    tree = ET.fromstring(data)
+    hidden, = tree.findall("./hashTree/TestPlan/elementProp/collectionProp")
+    visible, = tree.findall("./hashTree/hashTree/Arguments/collectionProp/elementProp")
+    hidden.append(visible)
+    with pytest.raises(Har2LoadError) as exc:
+        compose(data, ET.tostring(tree), True)
+    assert exc.value.code == "COMPOSE_JMX_INVALID"
+
+
+@pytest.mark.parametrize("hidden", [False, True])
+def test_static_lowering_cannot_shadow_preexisting_variables(hidden: bool) -> None:
+    candidate = plan("https://example.invalid/")
+    tree = ET.fromstring(generate(candidate, False))
+    test_plan, branch = tree[0]
+    if hidden:
+        collection, = test_plan.findall("elementProp/collectionProp")
+        ET.SubElement(collection, "elementProp", name="mainHost", elementType="Argument")
+    else:
+        jmeter._component(branch, "Arguments", "ArgumentsPanel", "UDV Target")
+    with pytest.raises(HostLayoutRejected, match="^JMETER_HOST_DEFAULTS_NAME_COLLISION$"):
+        lower(test_plan, branch, ((branch, candidate),))
 
 
 def test_redundant_marker_is_not_a_recognized_layout() -> None:
@@ -173,7 +216,7 @@ def test_manifest_layout_claim_must_match_verified_jmx(first: bool, claim: bool)
 def test_shared_inventory_authority_and_renderer_agree(authority: str, host: str) -> None:
     assert canonical_authority(authority) == host
     root = ET.fromstring(generate(plan("http://" + authority), True))
-    assert args(root) == [("mainHost", host)]
+    assert _target_args(root) == [("mainHost", host)]
 
 
 @pytest.mark.parametrize("authority", [

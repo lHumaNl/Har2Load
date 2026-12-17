@@ -83,8 +83,16 @@ def test_compose_preserves_verified_labels_across_layout_conversion(
                           argument_mode="raw").generate(candidate)
     new = JMeterGenerator(host_defaults=defaults).generate(candidate)
     # Pinned from the pre-endpoint-label generator, not the current round-trip implementation.
-    assert hashlib.sha256(old.files[ARTIFACT]).hexdigest() == historical_sha256
-    inputs = [(FIRST, old.files[ARTIFACT]), (SECOND, new.files[ARTIFACT])]
+    historical = old.files[ARTIFACT]
+    if defaults:
+        tree = ET.fromstring(historical)
+        plan, branch = tree[0]
+        assert branch[0].get("testname") == "UDV Target"
+        plan.find("elementProp/collectionProp").extend(branch[0][0])
+        del branch[:2]
+        historical = jmeter._serialize(tree)
+    assert hashlib.sha256(historical).hexdigest() == historical_sha256
+    inputs = [(FIRST, historical), (SECOND, new.files[ARTIFACT])]
     result = ET.fromstring(compose_jmx(inputs, host_defaults=not defaults))
     new_label = ET.fromstring(new.files[ARTIFACT]).find(".//HTTPSamplerProxy").attrib["testname"]
     assert new_label != "HTTP_1_r1"

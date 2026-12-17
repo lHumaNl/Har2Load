@@ -117,6 +117,35 @@ def _repin(bundle: Path, root: ET.Element, version: str | None = None) -> None:
     (bundle / "manifest.json").write_text(json.dumps(manifest))
 
 
+def test_static_legacy_cannot_inject_loop(tmp_path, capsys):
+    ws, bundle = _fixture(tmp_path, "request_json", False, "editable")
+    root = ET.parse(bundle / ARTIFACT).getroot()
+    _repin(bundle, root, "0.21.0a4")
+    _review(capsys, ws, bundle, 0)
+    controller = next(root.iter("TransactionController"))
+    controller.tag = "LoopController"
+    controller.set("testclass", "LoopController")
+    controller.set("guiclass", "LoopControlPanel")
+    _repin(bundle, root)
+    _review(capsys, ws, bundle, 3)
+
+
+def test_old_primary_alias_allowed_only_for_pre_028_bundles(tmp_path, capsys):
+    ws, bundle = _fixture(tmp_path, "request_json", False, "editable")
+    root = ET.parse(bundle / ARTIFACT).getroot()
+    for node in root.iter():
+        for suffix in ("Host", "PortSuffix", "Port"):
+            key = "main" + suffix
+            if node.text:
+                node.text = node.text.replace(key, _ALIAS + suffix)
+            if node.get("name") == key:
+                node.set("name", _ALIAS + suffix)
+    _repin(bundle, root, "0.27.0a1")
+    _review(capsys, ws, bundle, 0)
+    _repin(bundle, root, "0.28.0a1")
+    _review(capsys, ws, bundle, 3)
+
+
 def _damage(root: ET.Element, area: str, *, raw: bool, post: bool = False) -> None:
     sampler = list(root.iter("HTTPSamplerProxy"))[-1]
     if area == "request_header":
@@ -179,13 +208,24 @@ def test_historical_dynamic_bundle_is_explicitly_unsupported(
 
 @pytest.mark.parametrize("area,mode,post", [
     ("request_json", "auto", False), ("request_header", "auto", False),
-    ("request_path", "auto", False), ("request_query", "raw", False),
-    ("request_form", "raw", True), ("request_query", "editable", True),
+    ("request_query", "raw", False), ("request_form", "raw", True),
 ])
 def test_unencodable_input_is_blocked_instead_of_emitting_script_or_raw_reference(
     tmp_path: Path, area: str, mode: str, post: bool,
 ) -> None:
     _fixture(tmp_path, area, True, mode, post=post, blocked=True)
+
+
+@pytest.mark.parametrize("area,post", [("request_path", False), ("request_query", True)])
+def test_native_encoded_runtime_fields_verified_after_rehash(tmp_path, capsys, area, post):
+    ws, bundle = _fixture(tmp_path, area, True, "editable", post=post)
+    _review(capsys, ws, bundle, 0)
+    root = ET.parse(bundle / ARTIFACT).getroot()
+    node = list(root.iter("HTTPSamplerProxy"))[-1]
+    assert "${__urlencode(${given})}" in node.findtext("*[@name='HTTPSampler.path']")
+    _damage(root, area, raw=False, post=post)
+    _repin(bundle, root)
+    assert _review(capsys, ws, bundle, 3)["diagnostics"][0]["code"] == "REVIEW_BOUND_FIELD_MISMATCH"
 
 
 def test_native_json_extractor_uses_full_typed_plan_for_consumer_fields(

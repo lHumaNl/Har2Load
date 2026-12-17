@@ -129,8 +129,8 @@ def test_custom_groups_move_only_requested_generated_names_after_aliasing() -> N
                                        "Base": ["apiHost"], "Target": ["userAgent"]})
     assert panels(root) == {
         "UDV Target": {"protocol": "https", "userAgent": "private"},
-        "UDV Base": {"encoding": "UTF-8", "apiHost": "api.invalid"},
-        "UDV API Settings": {"apiPort": "443", "apiPortSuffix": ""},
+        "UDV Base": {"encoding": "UTF-8", "mainHost": "api.invalid"},
+        "UDV API Settings": {"mainPort": "443", "mainPortSuffix": ""},
     }
     assert not args(root)
 
@@ -139,7 +139,8 @@ def test_custom_groups_move_only_requested_generated_names_after_aliasing() -> N
     {"Empty": []}, {"": ["encoding"]}, {"${private}": ["encoding"]},
     {"A\nB": ["encoding"]}, {"Custom": ["encoding", "encoding"]},
     {"Base": ["encoding"], "Target": ["encoding"]}, {"Custom": ["userAgent"]},
-    {"Custom": ["UTF-8"]}, {"Custom": ["mainHost"]},
+    {"Custom": ["UTF-8"]}, {"Custom": ["mainHost", "apiHost"]},
+    {"Custom": ["apiPort"], "Target": ["mainPort"]}, {"Custom": ["apiProtocol"]},
 ])
 def test_invalid_groups_fail_without_partial_artifacts(groups: dict[str, list[str]]) -> None:
     result = jmeter.JMeterGenerator(environment_aliases={MAIN: "api"}, udv_groups=groups
@@ -231,6 +232,8 @@ def test_restored_host_counts_in_per_sampler_and_global_limits(monkeypatch: pyte
     ({MAIN + "/": "api"}, "JMETER_ENVIRONMENT_ALIAS_INVALID"),
     ({"https://private.invalid": "api"}, "JMETER_ENVIRONMENT_SERVICE_UNKNOWN"),
     ({MAIN: "service2"}, "JMETER_ENVIRONMENT_NAME_COLLISION"),
+    ({MAIN: "api", SIDE: "api"}, "JMETER_ENVIRONMENT_NAME_COLLISION"),
+    ({MAIN: "api", SIDE: "main"}, "JMETER_ENVIRONMENT_NAME_COLLISION"),
     ({MAIN: "api", MAIN + ":443": "another"}, "JMETER_ENVIRONMENT_ALIAS_AMBIGUOUS"),
     ({"https://private@api.invalid": "api"}, "JMETER_ENVIRONMENT_AUTHORITY_UNSUPPORTED"),
 ])
