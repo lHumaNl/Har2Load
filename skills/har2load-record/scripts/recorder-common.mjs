@@ -3,6 +3,15 @@ import { createHash } from 'node:crypto';
 export const MiB = 1024 * 1024;
 export const MAX_STEPS = 4096;
 export const MAX_REQUESTS = 65536;
+export const CLI_STEPS_MODE = 'mcp_native_v2';
+export const CLI_STEPS_CLOCK = 'mcp_start_stop_cli_steps_v1';
+
+export function validRecorderMode(state) {
+  if (state?.mode === CLI_STEPS_MODE)
+    return state.clock_policy === CLI_STEPS_CLOCK && state.status !== 'awaiting_step';
+  return state?.mode === 'mcp_native_v1' &&
+    (state.clock_policy === undefined || state.clock_policy === 'mcp_observed_boundaries_v1');
+}
 export const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 export const json = value => Buffer.from(`${JSON.stringify(value)}\n`);
 

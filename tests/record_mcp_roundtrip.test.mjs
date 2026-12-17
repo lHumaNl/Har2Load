@@ -170,6 +170,11 @@ test('two native MCP sessions publish independently, recover retries and reject 
     const mock = browser(dir, name, () => now);
     const context = await mock.invoke(await readFile(bootstrap));
     const first = await ok('start', '--context', context, '--output-dir', dir, name, '--step', `${name} open`);
+    if (name === 'east') {
+      const state = join(dir,'state.json');
+      await writeFile(state,JSON.stringify({...await json(state),mode:'mcp_native_v1',
+        clock_policy:'mcp_observed_boundaries_v1'}));
+    }
     assert.equal(first.status, 'awaiting_start');
     assert.equal(first.context, context);
     const action = ({ mcp_action: a }) => {
@@ -196,6 +201,24 @@ test('two native MCP sessions publish independently, recover retries and reject 
   }
 
   for (const s of sessions) {
+    if (s === b) {
+      now++;
+      const completeLate = s.mock.request('late-body');
+      now++;
+      const step = await ok('step', ...s.args, `${s.name} submit`);
+      assert.equal(step.status,'recording');
+      assert.equal(step.step_number,2);
+      assert.equal(step.mcp_action,undefined);
+      assert.equal((await json(join(s.dir,'state.json'))).steps[1].at,now);
+      now++;
+      s.mock.request('background')();
+      assert.deepEqual(await ok('step', ...s.args, `${s.name} submit`),step);
+      now++;
+      s.mock.request('result')();
+      completeLate();
+      s.mock.request('summary')();
+      continue;
+    }
     now++;
     const next = await ok('step', ...s.args, `${s.name} submit`);
     assert.equal(next.status, 'awaiting_step');
@@ -237,6 +260,7 @@ test('two native MCP sessions publish independently, recover retries and reject 
     const m = s.manifest = await ok('finish', ...s.args);
     assert.equal(m.status, 'recorded');
     assert.equal(m.capture_identity_policy, 'project_export_at_stop_ack_v1');
+    assert.equal(m.clock_policy,s===a ? 'mcp_observed_boundaries_v1' : 'mcp_start_stop_cli_steps_v1');
     assert.equal(m.id, s.id);
     assert.equal(m.context, s.context);
     assert.deepEqual([m.request_count, m.assigned_count, m.pending_count, m.body_gap_count], [5, 5, 0, 0]);

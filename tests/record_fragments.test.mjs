@@ -33,12 +33,17 @@ async function fixture(t) {
   }
   const start = (code,...extras) => cli(code,'start','--context',`ctx_${'a'.repeat(32)}`,
     '--output-dir',dir,'Scenario','--step',first.label,...extras);
-  return {cli,start,state,dir,cwd,journal};
+  return {cli,start,state,dir,cwd,journal,setTime:at=>{now=at-1;}};
 }
 
-async function session(t,tf) {
+async function session(t,tf,{legacy=false}={}) {
   const f = await fixture(t);
   const {id} = await f.start(0,...tags(tf));
+  if (legacy) {
+    // The pinned start action is identical; this fixture represents a pre-upgrade journal.
+    await writeFile(f.journal,JSON.stringify({...await f.state(),mode:'mcp_native_v1',
+      clock_policy:'mcp_observed_boundaries_v1'}));
+  }
   const cmd = (code,op,...args) => f.cli(code,op,'--id',id,...args);
   const mark = (code,label,...extras) => cmd(code,'step',label,...extras);
   async function ack(suffix='') {
@@ -63,15 +68,66 @@ test('untagged journals never gain tag fields or accept a later opt-in', async t
   assert.equal((await f.cmd(0,'steps')).pending.tf,null);
   await f.ack();
   assert.deepEqual(await f.mark(2,second.label,...tags(auth)),{error:'UNTAGGED_RECORDING'});
-  await f.mark(0,second.label);
-  await f.ack();
+  assert.equal((await f.mark(0,second.label)).status,'recording');
   const state = await f.state();
   assert.ok(!Object.hasOwn(state,'first_tf') && state.steps.every(step => !Object.hasOwn(step,'tf')));
   assert.equal((await f.cmd(0,'steps')).current.tf,null);
 });
 
-test('pending proposal is not committed; retries pin both fields, reads neither change nor expose the ticket', async t => {
+test('one command commits a marker and inherits the current TF until an explicit switch', async t => {
   const f = await session(t,auth);
+  assert.equal((await f.mark(2,second.label)).error,'NOT_RECORDING');
+  const {ticket} = await f.state();
+  await f.ack();
+  const step = await f.mark(0,second.label);
+  assert.equal(step.mode,'mcp_native_v2');
+  assert.equal(step.status,'recording');
+  assert.equal(step.step_number,2);
+  assert.equal(step.step_tf,auth);
+  assert.equal(step.step_label,second.label);
+  assert.equal(step.pending_tf,null);
+  assert.ok(!Object.hasOwn(step,'mcp_action'));
+  const bytes = await readFile(f.journal);
+  assert.deepEqual(await f.mark(0,second.label),step);
+  assert.deepEqual(await f.mark(0,second.label,...tags(auth)),step);
+  await f.mark(2,second.label,...tags(search));
+  await f.cmd(2,'ack','--receipt',`h2l1:${ticket.nonce}:start:${ticket.at}`);
+  assert.deepEqual(await readFile(f.journal),bytes);
+  await f.mark(0,third.label,...tags(search));
+  assert.equal((await f.mark(0,'Details')).step_tf,search);
+  assert.deepEqual((await f.cmd(0,'steps')).steps,[first,second,third,
+    {number:4,label:'Details',tf:search}]);
+  assert.equal((await f.state()).ticket,null);
+  await f.mark(2,second.label);
+  assert.equal((await f.mark(2,'Back',...tags(auth))).error,'TF_NOT_CONTIGUOUS');
+  await f.cmd(0,'prepare-close');
+  await f.mark(2,'After stop');
+});
+
+test('local marker refuses a tied or regressing clock without journal changes', async t => {
+  const f = await session(t,auth);
+  await f.ack();
+  const at = (await f.state()).steps[0].at, bytes = await readFile(f.journal);
+  for (const invalid of [at,at-1]) {
+    f.setTime(invalid);
+    assert.deepEqual(await f.mark(2,second.label),{error:'CLOCK_CONFLICT'});
+    assert.deepEqual(await readFile(f.journal),bytes);
+  }
+  f.setTime(at+100);
+  await f.mark(0,second.label);
+  assert.equal((await f.state()).steps[1].at,at+100);
+  const marked = await readFile(f.journal);
+  for (const invalid of [at+10,at+100]) {
+    f.setTime(invalid);
+    assert.deepEqual(await f.cmd(2,'prepare-close'),{error:'CLOCK_CONFLICT'});
+    assert.deepEqual(await readFile(f.journal),marked);
+  }
+  f.setTime(at+101);
+  assert.equal((await f.cmd(0,'prepare-close')).status,'awaiting_stop');
+});
+
+test('legacy pending proposal is not committed; retries pin both fields, reads neither change nor expose the ticket', async t => {
+  const f = await session(t,auth,{legacy:true});
   assert.deepEqual(await f.cmd(0,'steps'),{id:f.id,status:'awaiting_start',total:0,offset:0,
     next_offset:null,steps:[],current:null,pending:first});
   await f.ack();
@@ -86,12 +142,12 @@ test('pending proposal is not committed; retries pin both fields, reads neither 
   assert.deepEqual(await readdir(f.dir),['state.json']);
 });
 
-async function threeSteps(t) {
-  const f = await session(t,auth);
+async function threeSteps(t,legacy=false) {
+  const f = await session(t,auth,{legacy});
   await f.ack();
   for (const {label,tf} of [second,third]) {
-    await f.mark(0,label,...tags(tf));
-    await f.ack();
+    await f.mark(0,label,...tags(!legacy && tf===auth ? undefined : tf));
+    if (legacy) await f.ack();
   }
   return f;
 }
@@ -110,7 +166,7 @@ test('pages retain absolute step numbers and current; switched TF cannot recur',
 });
 
 test('64 distinct TFs are allowed; a 65th fails as a proposal, pending ticket or committed step', async t => {
-  const f = await session(t,auth);
+  const f = await session(t,auth,{legacy:true});
   await f.ack();
   const state = await f.state(), firstAt = state.steps[0].at;
   state.steps[0].at -= 63;
@@ -130,7 +186,7 @@ test('64 distinct TFs are allowed; a 65th fails as a proposal, pending ticket or
 });
 
 test('journal reads reject missing, invalid, recurring and incompatible pending tags', async t => {
-  const f = await threeSteps(t);
+  const f = await threeSteps(t,true);
   await f.mark(0,'Details',...tags(search));
   const original = await f.state();
   for (const edit of [s=>delete s.first_tf, s=>delete s.steps[0].tf, s=>{s.first_tf='bad'},
@@ -149,6 +205,7 @@ async function closedFixture(t,assigned) {
   const f = await threeSteps(t);
   const {steps,native_name} = await f.state();
   const times = assigned ? [steps[2].at+1,steps[0].at,steps[0].at+1] : [steps[0].at];
+  f.setTime(steps[2].at+2);
   const entries = times.map(at => ({startedDateTime:new Date(at).toISOString(),
     request:{method:'GET',url:'https://synthetic.invalid/'},response:{status:200,content:{size:2,text:'ok'}}}));
   const raw = Buffer.from(JSON.stringify({log:{version:'1.2',entries}}));
@@ -163,6 +220,7 @@ for (const assigned of [true,false]) {
     const f = await closedFixture(t,assigned), manifest = await f.cmd(3,'finish');
     const {tf_map,steps,annotated} = manifest.paths;
     assert.equal(manifest.status,'review_required');
+    assert.equal(manifest.clock_policy,'mcp_start_stop_cli_steps_v1');
     assert.equal(manifest.unassigned_count,1);
     assert.equal(basename(tf_map),'tf-map.json');
     if (assigned) assert.equal(dirname(tf_map),dirname(steps));

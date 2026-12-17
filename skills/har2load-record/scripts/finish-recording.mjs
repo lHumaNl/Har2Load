@@ -4,7 +4,8 @@ import { constants } from 'node:fs';
 import { link, lstat, mkdir, open, opendir, realpath, rm, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { MAX_REQUESTS, MAX_STEPS, MiB, digest, json, validLabel, validTfSequence } from './recorder-common.mjs';
+import { MAX_REQUESTS, MAX_STEPS, MiB, digest, json, validLabel, validRecorderMode,
+  validTfSequence } from './recorder-common.mjs';
 import { renderAnnotation, validateHarBytes } from './annotation.mjs';
 import { auditBodies } from './body-audit.mjs';
 import windowsProject from './windows-project.cjs';
@@ -87,7 +88,7 @@ async function sealed(dir, supplied) {
   check(supplied?.status === 'closed');
   const bytes = await read(join(dir, 'state.json'), LIMIT.state);
   const state = parse(bytes);
-  check(state.mode === 'mcp_native_v1' && [OLD_POLICY, PROJECT_POLICY].includes(state.capture_identity_policy));
+  check(validRecorderMode(state) && [OLD_POLICY, PROJECT_POLICY].includes(state.capture_identity_policy));
   check(isDeepStrictEqual(state, supplied) && typeof state.context === 'string' && state.context.length === 36 &&
     /^ctx_[0-9a-f]{32}$/.test(state.context) && typeof state.id === 'string' && state.id.length === 36 &&
     /^rec_[0-9a-f]{32}$/.test(state.id) && typeof state.scenario === 'string' && epoch(state.closed_at));
@@ -195,7 +196,7 @@ async function prepare(dir, state, state_sha256) {
   const base = { id: state.id, context: state.context, directory: dir, ...summary(state, mapping, body),
     state_sha256, capture_sha256, capture_bytes, steps_sha256: map && digest(map),
     capture_identity_policy: state.capture_identity_policy };
-  if (state.clock_policy === 'mcp_observed_boundaries_v1') base.clock_policy = state.clock_policy;
+  if (state.clock_policy !== undefined) base.clock_policy = state.clock_policy;
   if (tfMap) base.tf_map_sha256 = digest(tfMap);
   return { base, rendered, raw, map, tfMap };
 }

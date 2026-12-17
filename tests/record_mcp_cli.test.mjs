@@ -36,10 +36,13 @@ test('no-config CLI refuses unacknowledged starts, wrong receipts and missing fl
   const start = `h2l1:${await ticket()}:start:${Date.now()}`;
   assert.equal((await cli('ack',...args,'--receipt',start)).status,'recording');
   assert.equal((await cli('ack',...args,'--receipt',start)).step_number,1);
-  assert.equal((await cli('step',...args,'Two')).status,'awaiting_step');
+  const step = await cli('step',...args,'Two');
+  assert.equal(step.status,'recording');
+  assert.equal(step.step_number,2);
+  assert.equal(step.mcp_action,undefined);
   assert.ok((await cli('ack',...args,'--receipt',start)).error);
-  const second = `h2l1:${await ticket()}:step:${Date.now()}`;
-  assert.equal((await cli('ack',...args,'--receipt',second)).step_number,2);
+  const second = `h2l1:${'0'.repeat(32)}:step:${Date.now()}`;
+  assert.ok((await cli('ack',...args,'--receipt',second)).error);
   const stop = await cli('prepare-close',...args);
   assert.equal(stop.status,'awaiting_stop');
   assert.ok((await cli('ack',...args,'--receipt',second)).error);

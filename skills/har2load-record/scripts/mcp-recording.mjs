@@ -2,14 +2,14 @@
 // Neither side invents a successful operation on behalf of the other.
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
-import { MAX_REQUESTS, MAX_STEPS, MiB, checkNextTf, digest, validLabel, validTf, validTfSequence } from './recorder-common.mjs';
+import { CLI_STEPS_CLOCK, CLI_STEPS_MODE, MAX_REQUESTS, MAX_STEPS, MiB, checkNextTf, digest,
+  validLabel, validRecorderMode, validTf, validTfSequence } from './recorder-common.mjs';
 import { finishRecording, inspectStagedPublication } from './finish-recording.mjs';
 import { renderMcpAction } from './mcp-actions.mjs';
 import { createSession, listSessionIds, readChecked, replaceJournal, resolveSession,
   sealNativeRaw, withSessionLock, writeNew } from './mcp-store.mjs';
 
 const policy = 'project_export_at_stop_ack_v1';
-const mode = 'mcp_native_v1';
 const file = 'state.json';
 const hex = () => randomBytes(16).toString('hex');
 const check = (v,code) => { if (!v) throw new Error(code); };
@@ -32,7 +32,7 @@ function validTicket(s) {
 }
 
 function valid(session,s) {
-  check(s?.mode === mode && s.context === session.context && s.id === session.id &&
+  check(validRecorderMode(s) && s.context === session.context && s.id === session.id &&
     s.directory === session.dir && validLabel(s.scenario) && validLabel(s.first_label) &&
     /^native-[a-f0-9]{32}\.har$/.test(s.native_name) && Array.isArray(s.steps) &&
     s.steps.length <= MAX_STEPS && s.steps.every((x,i) => validLabel(x?.label) && time(x.at) &&
@@ -82,7 +82,7 @@ async function publishedManifest(dir, s) {
 }
 
 async function view(session,s) {
-  const result = {id:s.id,context:s.context,scenario:s.scenario,status:s.status,mode,liveness:'not_probed',
+  const result = {id:s.id,context:s.context,scenario:s.scenario,status:s.status,mode:s.mode,liveness:'not_probed',
     step_number:s.steps.length,step_label:s.steps.at(-1)?.label ?? null};
   if (s.first_tf !== undefined) {
     result.step_tf = s.steps.at(-1)?.tf ?? null;
@@ -112,10 +112,10 @@ export async function beginMcp(context,output,scenario,label,tf) {
   const created = await createSession(output,context);
   const session = {...created,context};
   return withSessionLock(session.dir,async () => {
-    const s = {mode,context,id:session.id,directory:session.dir,scenario,first_label:label,
+    const s = {mode:CLI_STEPS_MODE,context,id:session.id,directory:session.dir,scenario,first_label:label,
       ...(tf === undefined ? {} : {first_tf:tf}),
       native_name:`native-${hex()}.har`,steps:[],closed_at:null,close_prepared:false,
-      capture_identity_policy:policy,clock_policy:'mcp_observed_boundaries_v1',last_receipt:null};
+      capture_identity_policy:policy,clock_policy:CLI_STEPS_CLOCK,last_receipt:null};
     makeTicket(session,s,'start');
     await save(session,s,true);
     return view(session,s);
@@ -185,10 +185,29 @@ async function requestAction(session,s,op,value,tf) {
   }
   check(s.status === 'recording' || (op === 'abort' && s.status === 'awaiting_step'),'NOT_RECORDING');
   if (op === 'step') {
+    const current = s.steps.at(-1);
+    if (s.mode === CLI_STEPS_MODE) {
+      if (tf === undefined) tf = current.tf;
+      // Lost CLI reply: do not move the boundary or append the same step twice.
+      if (s.steps.length > 1 && current.label === value && current.tf === tf)
+        return view(session,s);
+    }
     check(validLabel(value) && s.steps.length < MAX_STEPS && !s.steps.some(x=>x.label === value),'INVALID_ARGUMENTS');
     checkNextTf(s,tf);
+    if (s.mode === CLI_STEPS_MODE) {
+      // One shared-clock marker ends the previous interval and opens this one.
+      // No browser operation was issued, so no receipt is required or synthesized.
+      const at = Date.now();
+      check(time(at) && at > current.at,'CLOCK_CONFLICT');
+      s.steps.push({label:value,at,...tagged(tf)});
+      s.last_receipt = null;
+      await save(session,s);
+      return view(session,s);
+    }
   }
   makeTicket(session,s,action,value,tf);
+  if (action === 'stop' && s.mode === CLI_STEPS_MODE)
+    check(s.ticket.at > s.steps.at(-1).at,'CLOCK_CONFLICT');
   await save(session,s);
   return view(session,s);
 }

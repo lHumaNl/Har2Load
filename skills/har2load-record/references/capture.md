@@ -17,6 +17,7 @@ ownership, inspect the DACL for confidentiality, or change permissions on existi
 files. On Windows the bundled `windows-project.ps1` must be allowed to check local
 path types and perform no-replace manifest publication. Use a fixed local NTFS
 volume, not a network share or junction. MCP and CLI must share a clock and filesystem.
+Check the `mode` in `start` or `status`: the workflow below is for `mcp_native_v2`.
 
 Trust the project writers not to alter the index or capture while it is in use;
 this is not isolation from hostile writers. HARs can contain credentials. Choose
@@ -109,11 +110,16 @@ page. Keep the viewport stable during the UC unless resizing is a scenario step.
    HAR API is unavailable or denied, report **blocked**. Do not escape the
    VM, escalate permissions, weaken the browser sandbox or change MCP config.
 3. **Mark, then act.** Run `har2load-record step --id "$REC" "Choose room"`.
-   Execute the returned `mcp_action.code` directly in the same MCP and `ack` its
-   exact receipt, just as for `start`. Wait for `status: "recording"` with
-   the intended new step number and label **before** clicking the room.
-   The marker timestamp comes from the same clock that observes the context's
-   request events; neither CLI invocation time nor receipt delivery sets the boundary.
+   In v2 this single command closes the previous interval and opens the new
+   one at the same local CLI timestamp, without stopping HAR capture. Do not
+   call `browser_run_code_unsafe` or `ack` for this marker. Require
+   `status: "recording"` and the intended `step_number`, `step_label` and
+   `step_tf` (if tagged) **before** clicking the room. A local marker does
+   not probe browser liveness. Check that the original context is still open.
+   If the reply is lost, inspect `steps --id "$REC"` first. Retrying the
+   current `step` with the same label and effective TF returns its original
+   position without moving the boundary. Never replay a UI action to recover
+   a marker. A clock conflict is not a successful step.
    Use ordinary MCP navigation, snapshots, screenshots and clicks, not a
    generated UI script. Use unique, non-sensitive labels. `har2load-record list`
    and `har2load-record status --id "$REC"` recover the durable journal, not a
@@ -131,9 +137,12 @@ page. Keep the viewport stable during the UC unless resizing is a scenario step.
    above. Require `aborted`, close only your own tab/context and preserve the incomplete attempt.
    Abort does not undo a business operation. A missing receipt is not success.
 
-**Upgrading:** Finish active hook recordings with their original installed
-version before upgrading. Existing user files are untouched; there is no
-migration or implicit fallback.
+**Upgrading:** Finish active recordings with their original installed
+version before upgrading. There is no migration. For `mcp_native_v1`, repeat
+`--tf` on every tagged step, execute the returned `mcp_action.code` in the
+same MCP and `ack` its exact receipt before the UI action. `awaiting_step`
+is not a committed marker. In both versions start, stop and abort require
+their own MCP action and receipt.
 
 ## Optional: tag steps for named JMeter fragments
 
@@ -142,20 +151,22 @@ HAR, including redirects and prerequisites. At the normal start/step points:
 
 ```sh
 har2load-record start --context "$CTX" --output-dir NEW_DIRECTORY "Search" --step "Login" --tf TF_Auth
-har2load-record step --id "$REC" "Confirm login" --tf TF_Auth
+har2load-record step --id "$REC" "Confirm login"
 har2load-record step --id "$REC" "Open catalog" --tf TF_UC1.1
+har2load-record step --id "$REC" "Choose room"
 har2load-record steps --id "$REC"
 ```
 
-These are marker examples, not consecutive actions: execute and `ack` each
-issued MCP action and check its receipt **before** its corresponding UI action
-as above. `--tf` on `start` opts in; repeat it on **every** `step`. No implicit
-current fragment, nesting, reopening a previous fragment, or mid-run opt-in.
+These are marker examples, not consecutive actions: execute and `ack` the
+start action and check each marker **before** its corresponding UI action.
+`--tf` on `start` opts in. In v2, `Confirm login` inherits `TF_Auth` and
+`Choose room` inherits `TF_UC1.1`. Repeat the exact current name if desired,
+or supply a new one to switch. No nesting, reopening a previous fragment or mid-run opt-in.
 Names match `TF_[A-Za-z][A-Za-z0-9_.-]{0,59}`; at most 64 contiguous fragments,
 distinct ignoring case. Omit `--tf` throughout to record as before.
 
 After compact, use `list` to identify your recording, then `steps --id REC`
-(`--offset` zero-based, `--limit` 1–100). `steps` lists acknowledged 1-based
+(`--offset` zero-based, `--limit` 1–100). `steps` lists committed 1-based
 steps with `label`/`tf`; `current` is the latest committed step and `pending`
 is a **proposal**, not proof of a marker or a UI action. Use `status --id REC`
 for pending-action recovery. Do not replay a click to recover the journal.

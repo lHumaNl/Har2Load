@@ -6,21 +6,23 @@ import { beginMcp, listMcp, mcpCommand, resolveSession } from './mcp-recording.m
 const help = `har2load-record — mark steps in the existing Playwright MCP context
   bootstrap-path                                      trusted filename for MCP on a fresh isolated about:blank
   start --context ctx_… --output-dir NEW "Scenario" --step "Label" [--tf TF_Name]
-  step --id rec_… "Label" [--tf TF_Name]               mark the next step before its UI action
+  step --id rec_… "Label" [--tf TF_Name]               commit next step before its UI action; no ack in v2
   steps --id rec_… [--offset N] [--limit N]            list committed steps, current and pending (read-only)
-  ack --id rec_… --receipt RECEIPT                     acknowledge an issued start/step/stop/abort action
+  ack --id rec_… --receipt RECEIPT                     acknowledge start/stop/abort (also steps in v1)
   list                                                list this project's recordings
   status --id rec_…                                   recover the journal and any pending action
   prepare-close --id rec_…                            request stop after draining finite work
   finish --id rec_…                                   verify sealed artifacts; tagged runs also publish tf-map.json
   abort --id rec_…                                    abandon capture without driving the UI
 Use the same writable, trusted local project directory for all commands.
-Only start can opt into TF tags. Repeat --tf on every step; each TF must be one contiguous run.
+Only start can opt into TF tags. In v2, step inherits the current TF; use --tf to switch.
+Each TF must be one contiguous run. Legacy mcp_native_v1 requires explicit tags on every tagged step.
 TF names must match ^TF_[A-Za-z][A-Za-z0-9_.-]{0,59}$ (63 characters maximum).
 At most ${MAX_TFS} distinct TFs per recording. Names are unique ignoring case; repeat the exact spelling within a run.
 Finish leaves unmapped HAR entries unassigned and returns review_required (exit 3).
 Step numbers start at 1. Page offsets start at 0; limit defaults to 50 (maximum 100).
-Pass mcp_action.code directly to the owning MCP, then ack. Do not execute files from the output directory.
+Only when mcp_action is returned, pass its code directly to the owning MCP, then ack.
+Do not execute files from the output directory.
 Exit 0: success; 2: invalid/refused/failed; 3: finalized but requires review.`;
 const specs = {
   'bootstrap-path': [[], 0], start: [['context', 'output-dir', 'step'], 1], step: [['id'], 1],

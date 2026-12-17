@@ -445,16 +445,19 @@ directory or private ACL. Before navigation, run the installed file from
 for a fresh recording folder. Pass the trusted CLI's returned `mcp_action.code`
 directly to MCP and acknowledge the exact receipt. No action scripts are loaded from
 the results. Choose access appropriate for the traffic; HAR files are unredacted.
-Mark subsequent steps before their UI actions: execute and acknowledge each
-issued step action; check for `recording` and the intended step after start and
-each step change. After verifying the business result and draining finite
+In new `mcp_native_v2` recordings, `step --id REC "Next step"` commits
+the boundary in one CLI call using the local clock shared with MCP. No
+separate MCP action or acknowledgement is needed for a step. Verify
+`recording`, step number, label and any TF before the UI action. Start,
+stop and abort still require their matching MCP receipts. After verifying the business result and draining finite
 responses, execute the stop action **before** closing the context. Acknowledge
 its receipt immediately to pin `raw.har`, require `closed`, close only your own
 tab/context, then `finish` to verify the pin, audit bodies and annotate offline.
 
-**Upgrading:** Finish any active hook recordings with their original installed
-version before upgrading. Existing user files are untouched; there is no
-migration or implicit fallback.
+**Upgrading:** Finish any active recordings with their original installed
+version before upgrading. Legacy `mcp_native_v1` still requires an MCP action
+and receipt for each step, and an explicit TF on every tagged step. There is
+no migration or implicit fallback.
 
 On finish, review the private full HAR, its digest-pinned display map and the
 annotated copy where available. A step label says when a request **started**,
@@ -1027,8 +1030,9 @@ recording steps. No donor JMX or XML edits are
 needed. Fragment membership must partition the existing exchanges/steps once
 in order; if omitted, the previous geometry is unchanged.
 
-For new recordings, opt in with `--tf TF_Auth` on recorder `start` and specify
-`--tf` on each subsequent `step`. `har2load-record steps --id REC` shows committed
+For new recordings, opt in with `--tf TF_Auth` on recorder `start`. Subsequent
+steps inherit the current TF until an explicit switch, e.g.
+`step --id REC "Open catalog" --tf TF_Search`. `har2load-record steps --id REC` shows committed
 step numbers, labels, and TFs separately from a pending marker. `finish` preserves
 ordinary annotations and additionally seals `tf-map.json`. `har2load layout
 fragments` can turn that map into a **proposal**, not a live edit. See the
