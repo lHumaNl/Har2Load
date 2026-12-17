@@ -89,7 +89,7 @@ instead of dumping a one-line XML file into the conversation.
   [review.md](references/review.md); do not import, apply, generate outputs or edit files.
 - Read [intake.md](references/intake.md) before interpreting multiple recordings.
 - Read [cli.md](references/cli.md) before invoking the tool; it defines discovery,
-  commands, continuation and recovery for 0.29.0a1, including how to check HTTP/1 compatibility
+  commands, continuation and recovery for 0.30.0a4, including how to check HTTP/1 compatibility
   before import and how to organize the generated JMeter variables.
 - Read [model.md](references/model.md) before authoring a changeset.
 - **JMX delivery requires a private Fiddler Classic `.saz` per final load HAR.**
@@ -126,7 +126,7 @@ whether a common JMX is desired. Reuse decisions already in the user's request.
 Do not make a compulsory questionnaire when one input and the requested output
 are clear. Ask a compact, actionable question when the intent is ambiguous.
 
-**Standard offline workflow (0.29):** read [editable plans](references/plans.md)
+**Standard offline workflow (0.30):** read [editable plans](references/plans.md)
 before scanning a capture or writing helpers. Prefer `inventory` and an explicit
 selection draft, `inspect --output` and `field-map`, `author init/check/prepare`,
 then `verify delivery`. Edit the JSON plans directly instead of generating them
@@ -134,8 +134,8 @@ with Python, scripting repeated CLI calls or assembling a custom XML verifier.
 Use a private helper only for a specific remaining gap; record the reason.
 After compaction reopen the drafts, latest checked hashes, proposal manifest
 and HEAD. Never assume an edited draft is the one previously reviewed.
-Use [the four focused checks](references/plans.md#focused-analysis) instead
-of recurring jq pipelines: `inspect-array`, `suggest loops`, `jmx structure`
+Use [the focused checks](references/plans.md#focused-analysis) instead
+of recurring jq pipelines: `inspect-array`, `suggest loops`, `suggest polling`, `jmx structure`
 and `review issues`. Keep jq for one-off selection or formatting.
 
 For any requested multi-UC common JMX, offer the [shared-step choice](references/intake.md#shared-step-choice)
@@ -207,6 +207,15 @@ idle heartbeats separately from business polling before proposing any exclusions
 A Fiddler display label may cover *all* traffic during a step, not just causal
 requests. Distinguish automatic polling from a user clicking to request status:
 the latter is a separate UI action. Use route evidence; a HAR alone may not tell.
+For repeated status checks use `suggest polling`, then
+[confirm the operation and exit conditions](references/plans.md#wait-for-completion).
+Never repeat creation, assume a literal success token, or fail normal waiting.
+Show the recorded status sequence to the engineer first. Ask which states
+and HTTP codes mean waiting, completion or failure for each loop. Do not
+add speculative failure states or assertions. Prefer a single JSON Extractor
+for a simple status. Confirm each loop's own delay and attempt limit. Use
+the While Controller index and first-entry guard, never a polling Counter
+or reset preprocessor. Keep approved HTTP codes on separate assertion rows.
 
 Treat candidates as hypotheses. Verify the producer, consumer, scalar type,
 location/occurrence and temporal/lifecycle availability. Explain which uses should
@@ -233,7 +242,7 @@ Use `layout.row_loops` and Match No. `-1` when the entire recorded sequence
 supports it. Inspect missing columns across **all** rows; never pair two
 independently shortened lists. Distinguish dynamic fan-out from selecting
 one item, fetching a fixed subset or concatenating all matches. Share a
-single native Counter per loop across all its samplers. Start at 1, use
+single native Counter per **row loop** across all its samplers. Start at 1, use
 `${__V(room_${photoCount})}`; no Groovy or per-sampler increment.
 
 Prefer the [compact author plan](references/plans.md#author-a-revision) for

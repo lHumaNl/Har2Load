@@ -28,8 +28,10 @@ type _Row = dict[str, JSONValue]
 _OLD_CHAINS = ("0.25.0a1", "0.26.0a1", "0.26.0a2", "0.27.0a1")
 _CUSTOM_PRIMARY = ("0.22.0a1", "0.22.0a2", "0.23.0a1", "0.23.0a2", "0.24.0a1", "0.24.0a2",
                    *_OLD_CHAINS)
-CHAIN_PRODUCERS = (*_OLD_CHAINS, "0.28.0a1", "0.29.0a1")
-NATIVE_PRODUCERS = (*_CUSTOM_PRIMARY, "0.28.0a1", "0.29.0a1")
+_HISTORICAL_POLLS = ("0.30.0a1", "0.30.0a2", "0.30.0a3")
+_RECENT = ("0.28.0a1", "0.29.0a1", *_HISTORICAL_POLLS, "0.30.0a4")
+CHAIN_PRODUCERS = (*_OLD_CHAINS, *_RECENT)
+NATIVE_PRODUCERS = (*_CUSTOM_PRIMARY, *_RECENT)
 _DOMAIN = "HTTPSampler.domain"
 _HOST_REF = re.compile(r"\$\{([A-Za-z][A-Za-z0-9_]{0,63})Host\}")
 
@@ -83,6 +85,9 @@ def _plan(snapshot: WorkspaceSnapshot, capture: Capture, grouping: Grouping,
              canonical_bytes([asdict(c) for c in seeds]))
     return replace(generation._environment_plan(plan, capture, scenario),
                    review_indexed_loops=report["producer_version"] == "0.28.0a1",
+                   review_poll_version=(_text(report["producer_version"])
+                                        if report["producer_version"] in _HISTORICAL_POLLS
+                                        else None),
                    review_custom_primary_alias=report["producer_version"] in _CUSTOM_PRIMARY,
                    review_short_fragment_titles=report["producer_version"] in (
                        "0.25.0a1", "0.26.0a1"),

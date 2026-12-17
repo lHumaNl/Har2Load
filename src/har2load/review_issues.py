@@ -6,7 +6,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import cast
 
-from har2load import binding_audit
+from har2load import binding_audit, polling
 from har2load.application import Application
 from har2load.binding_locations import SourceViews
 from har2load.bulk_scan import _body_presence, _framing_gap
@@ -29,6 +29,7 @@ _KINDS = (
     "extraction_failed", "extraction_unverified", "representation_unresolved",
     "capture_error", "http_error", "request_body_gap", "response_body_gap",
     "response_body_conflict", "generation_warning", "generation_error",
+    "polling_timeout", "polling_failed", "polling_http_error", "polling_correlation_review",
 )
 _NON_EXTRACTED = ("external", "literal", "generated", "agent_code")
 # A digest pins the report, but additional diagnostic text and codes can be arbitrary.
@@ -88,6 +89,13 @@ class _Issues:
         self.counts: Counter[str] = Counter()
         self.excluded: Counter[str] = Counter()
         self.rows: list[JSONValue] = []
+        self.allowed_http: dict[str, _Row] = {}
+        layout = evidence.snapshot.scenario.get("jmeter_layout")
+        if isinstance(layout, dict):
+            for poll in _objects(layout.get("polling_loops", [])):
+                width = cast(int, poll["requests_per_attempt"])
+                ids = cast(list[str], poll["exchange_ids"])
+                self.allowed_http.update(dict.fromkeys(ids[width - 1::width], poll))
 
     def coordinates(self, entity: JSONValue, prefix: str = "") -> _Row:
         index = self.indices.get(entity) if isinstance(entity, str) else None
@@ -114,6 +122,19 @@ class _Issues:
             self.add("binding_unverified", consumer, reason=row["reason"], **details)
         if row["timing"] in ("overlap", "unknown"):
             self.add(f"timing_{row['timing']}", consumer, **details)
+
+
+def _polls(issues: _Issues, evidence: _Evidence, bindings: list[_Row]) -> None:
+    checks = polling.reviewed_checks(evidence.snapshot.scenario, evidence.capture, bindings)
+    for i, check in enumerate(_objects(checks)):
+        for slot in cast(list[int], check["review_slots"]):
+            first = cast(int, check["start"]) + slot - 1
+            issues.add("polling_correlation_review", evidence.capture.exchanges[first].id,
+                       polling_index=i, request_slot=slot)
+        if check["outcome"] != "complete":
+            end = cast(int, check["end"])
+            issues.add("polling_" + str(check["outcome"]), evidence.capture.exchanges[end].id,
+                       polling_index=i, ordinal=check["attempts"])
 
 
 def _model(issues: _Issues, app: Application, evidence: _Evidence) -> None:
@@ -173,7 +194,8 @@ def _capture(issues: _Issues, views: SourceViews, exchange: Exchange) -> None:
     entry = _object(exchange.raw)
     request, response = _object(entry.get("request")), _object(entry.get("response"))
     status = response.get("status")
-    if type(status) is int and 400 <= status <= 599:
+    if (type(status) is int and 400 <= status <= 599
+            and not polling.accepts(issues.allowed_http.get(exchange.id, {}), status)):
         issues.add("http_error", exchange.id, code="HTTP_4XX" if status < 500 else "HTTP_5XX")
     diagnostics = (*exchange.diagnostics, *exchange.request_body.diagnostics,
                    *exchange.response_body.diagnostics)
@@ -223,6 +245,7 @@ def _collect(app: Application, evidence: _Evidence, full: bool) -> tuple[_Row, l
     views = SourceViews(evidence.capture, cast(list[JSONValue],
                         evidence.snapshot.scenario.get("representation_selections", [])))
     _loop_timing(issues, evidence, views)
+    _polls(issues, evidence, bindings)
     _model(issues, app, evidence)
     if evidence.generation_status != "not_supplied":
         _generation(issues, evidence.diagnostics)

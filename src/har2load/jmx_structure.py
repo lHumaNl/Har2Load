@@ -31,10 +31,13 @@ _EXTRACTORS = {
 _COMPONENTS = (
     "ThreadGroup", "TestFragmentController", "ModuleController", "TransactionController",
     "GenericController", "LoopController", "HTTPSamplerProxy", "CounterConfig", "Arguments",
+    "WhileController", "IfController", "ConstantTimer", "ResponseAssertion", "UserParameters",
     "JSR223PreProcessor", "JSR223PostProcessor", *_EXTRACTORS,
 )
 _FIELDS = {
     "Scope.variable", "Argument.value", "Header.value", "LoopController.loops",
+    "IfController.condition", "WhileController.condition", "ConstantTimer.delay",
+    "JMESExtractor.jmesPathExpr",
     "HTTPSampler.path", "HTTPSampler.domain", "HTTPSampler.protocol", "HTTPSampler.port",
 }
 _NAME = rf"[\w.-]{{1,{MAX_LABEL_LENGTH}}}"
@@ -45,16 +48,27 @@ _LOOKUP = re.compile(rf"__V\(({_NAME})\)\}}")
 _INDEXED = re.compile(
     rf"__V\(({_NAME})_\$\{{(?:({_NAME})|__intSum\(\$\{{({_NAME})\}},1\))\}}\)\}}"
 )
-_PATTERNS = (("variable", _DIRECT), ("lookup", _LOOKUP), ("indexed", _INDEXED))
+_POLL = re.compile(rf"__regexFunction\(\^pending\$,[$]{{JMeterThread.last_sample_ok}},1,,false,"
+                   rf"{_NAME},({_NAME})\)\}}")
+_POLL_LIMIT = (r"__regexFunction\(\^\(\?:\$\{" + _NAME + r"\}\|1000\)\$,false,1,,"
+               r"\$\{JMeterThread\.last_sample_ok\}," + _NAME + ",")
+_POLL_COUNT = re.compile(_POLL_LIMIT + rf"({_NAME})\)\}}")
+_POLL_STATUS = re.compile(
+    r"__regexFunction\(\^[A-Za-z][A-Za-z0-9_-]{0,63}\(\?!\[\\s\\S\]\),false,1,,\$\{"
+    + _POLL_LIMIT + rf"{_NAME}\)\}},{_NAME},({_NAME})\)\}}")
+_PATTERNS = (("variable", _DIRECT), ("lookup", _LOOKUP), ("indexed", _INDEXED), ("poll", _POLL),
+             ("poll", _POLL_STATUS), ("poll", _POLL_COUNT))
 _NUMBERED = re.compile(rf"({_NAME})_[1-9][0-9]*")
 _BEGIN = re.compile(r"\$\{")
+_POLL_READ = re.compile(r"vars\.get\('([A-Za-z][A-Za-z0-9_]{0,63})'\)")
 _INTEGER = re.compile(r"-?[0-9]{1,19}")
 _BOOL = {"true": True, "false": False}
 _LIMITS = (
     "Physical preorder, including disabled components. Routes are controller label matches, "
     "not expanded calls. Samplers recognized by tag suffix Sampler or SamplerProxy.",
     "Global name candidates only; no scope, order, enabled-state or live availability proof. "
-    "Only UDV, counters, loop indices and four native extractor types define names here.",
+    "UDV, counters, loop indices and four native extractor types define names here. "
+    "JMeterThread.last_sample_ok is an engine variable.",
     "Lexical stringProp references, variable scope and simple __V including generated indexed "
     "forms. No function evaluation, script analysis, plugin loading or external files. "
     f"Names use word characters, dots or hyphens, at most {MAX_LABEL_LENGTH} characters. "
@@ -259,9 +273,14 @@ class _Study:
         key = prop.get("name", "")
         if key.lower().endswith(("script", "comments")):
             return
+        poll = (key == "WhileController.condition" and text.startswith(
+            "${__jexl3(${JMeterThread.last_sample_ok} && ${__jm__WC_"))
+        if poll:
+            for read in _POLL_READ.finditer(text):
+                self._use(node, prop, i, read[1], "poll")
         # Visit every opener separately: nested counters and __jm__ indices are uses too.
         for token in _BEGIN.finditer(text):
-            if _escaped(text, token.start()):
+            if _escaped(text, token.start()) or (poll and token.start() == 0):
                 continue
             for kind, pattern in _PATTERNS:
                 if match := pattern.match(text, token.end()):
@@ -275,7 +294,7 @@ class _Study:
         props = _properties(node.element)
         for i, prop in enumerate(node.element.iter("stringProp")):
             if prop.get("name") == "Scope.variable":
-                if props.get("Sample.scope") != "variable":
+                if props.get("Sample.scope", props.get("Assertion.scope")) != "variable":
                     continue
                 if name := _name(prop.text or ""):
                     self._use(node, prop, i, name, "scope")
@@ -296,12 +315,16 @@ class _Study:
             self._counter(node, _properties(node.element))
         elif tag in _EXTRACTORS:
             self._extractor(node, _properties(node.element))
-        elif tag == "LoopController" and row["name"]:
+        elif tag in ("LoopController", "WhileController") and row["name"]:
             self._define(node, _name(f"__jm__{row['name']}__idx"), "loop_index")
         self._references(node)
 
     def _link(self, i: int, ref: _Row) -> None:
         name = cast(str, ref["name"])
+        if name == "JMeterThread.last_sample_ok" and ref["kind"] != "indexed":
+            ref.update(definition_count=0, possible_unresolved=False, definition_node_id=None,
+                       engine_variable=True)
+            return
         matches = self.index.get((name, ref["kind"] == "indexed"), [])
         if not matches and ref["kind"] != "indexed" and (match := _NUMBERED.fullmatch(name)):
             matches = self.index.get((match[1], True), [])

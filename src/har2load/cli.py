@@ -194,7 +194,11 @@ def parser() -> argparse.ArgumentParser:
     array.add_argument("--index", type=int, required=True, help="Zero-based final HAR index")
     array.add_argument("--pointer", default="", help="RFC 6901 array pointer in response JSON")
     suggest = commands.add_parser("suggest", help="Propose decisions without applying them")
-    loops = suggest.add_subparsers(dest="action", required=True).add_parser(
+    suggestions = suggest.add_subparsers(dest="action", required=True)
+    poll = suggestions.add_parser("polling", help="Find possible asynchronous status checks")
+    _private_view(poll)
+    poll.add_argument("--index", type=int, help="First polling request after its anchor")
+    loops = suggestions.add_parser(
         "loops", help="Find recorded list-to-request patterns suitable for layout.row_loops")
     _private_view(loops)
     loops.add_argument("--index", type=int, help="Limit search to one response index")
@@ -480,6 +484,12 @@ def main(argv: list[str] | None = None) -> int:
 
             result = profile_array(app, args.workspace, args.revision, args.index,
                                    args.pointer, output=args.output)
+        elif operation == "suggest" and args.action == "polling":
+            from har2load.poll_suggestions import suggest_polling
+
+            operation = "suggest.polling"
+            result = suggest_polling(app, args.workspace, args.revision, index=args.index,
+                                     output=args.output)
         elif operation == "suggest":
             from har2load.loop_suggestions import suggest_loops
 

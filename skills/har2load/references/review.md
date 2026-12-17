@@ -122,6 +122,16 @@ Keep the full recording; only an agreed derived load subset omits requests.
   return the supporting evidence, recommended option and question instead.
   For async operations trace the returned identifier to
   the status checks and identify the project-defined terminal success condition.
+  For [polling](plans.md#wait-for-completion) verify a single creation, ID
+  bindings, the timer under the first slot and a decision on the last.
+  Verify the zero-based While index guard on first entry and no polling
+  Counter or User Parameters reset. Row loops use a separate policy.
+  Check independent per-loop inputs and the recorded HTTP codes. Expect no
+  assertion for ordinary waiting. Only a confirmed `allowed_http_codes`
+  exception may override HTTP status on the decision sampler; verify exact
+  scope and separate Contains + Or rows. `assert_outcome` is a separate strict opt-in. Confirm
+  failure wins over success. Inspect the remaining steps under the
+  actual Thread Group error policy, including after a timeout.
   For a required final field (e.g. a chosen manager), trace the selected value
   to the final write and check the same object's returned field, subsequent
   readback or specific UI display. Cite entry/field and distinguish “sent” from

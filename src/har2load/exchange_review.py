@@ -47,9 +47,21 @@ def _sha(data: bytes) -> str:
 
 def _check_features(report: _Row, scenario: _Row) -> None:
     version = report["producer_version"]
-    if version == "0.29.0a1":
+    if version in ("0.30.0a3", "0.30.0a4"):
         return
     layout = scenario.get("jmeter_layout")
+    if version in ("0.30.0a1", "0.30.0a2"):
+        for poll in _objects(layout.get("polling_loops", []) if isinstance(layout, dict) else []):
+            codes = poll.get("allowed_http_codes", [])
+            if "counter" not in poll or (isinstance(codes, list) and codes and codes[0] != "2xx"):
+                raise _bad()
+            if version == "0.30.0a1" and ("assert_outcome" in poll or "allowed_http_codes" in poll):
+                raise _bad()
+        return
+    if isinstance(layout, dict) and "polling_loops" in layout:
+        raise _bad()
+    if version == "0.29.0a1":
+        return
     if version == "0.28.0a1":
         if isinstance(layout, dict) and any(
             "requests" in loop or "counter" in loop

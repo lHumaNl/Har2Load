@@ -137,6 +137,8 @@ def _partition(value: JSONValue) -> list[str]:
     named = isinstance(value, dict) and "fragments" in value
     keys = _LAYOUT_KEYS | {"fragments"} if named else _LAYOUT_KEYS
     loops = isinstance(value, dict) and "row_loops" in value
+    if isinstance(value, dict) and "polling_loops" in value:
+        keys = keys | {"polling_loops"}
     layout = _record(value, keys | {"row_loops"} if loops else keys)
     uc_id = layout["uc_id"]
     _require(isinstance(uc_id, str) and len(uc_id) <= _MAX_UC_ID
@@ -155,6 +157,10 @@ def _partition(value: JSONValue) -> list[str]:
         from har2load.row_loop_model import validate
 
         validate(layout["row_loops"], ordered)
+    if "polling_loops" in layout:
+        from har2load import polling
+
+        polling.validate(layout, ordered)
     _require(uc_id not in seen, "Layout node IDs must be distinct from the UC ID.")
     return ordered
 

@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import cast
 from xml.etree import ElementTree as ET
 
-from har2load import binding_audit
+from har2load import binding_audit, polling
 from har2load.application import Application
 from har2load.cookies import COOKIE_POLICY
 from har2load.domain import Capture, Har2LoadError, JSONValue
@@ -31,7 +31,8 @@ _MANIFEST_KEYS = {
 _COMPONENTS = (
     "HTTPSamplerProxy", "TestFragmentController", "ModuleController", "TransactionController",
     "GenericController", "LoopController", "CounterConfig", "ThreadGroup", "Arguments",
-    "CookieManager", "CacheManager",
+    "CookieManager", "CacheManager", "WhileController", "ConstantTimer", "ResponseAssertion",
+    "IfController", "UserParameters",
     "JSONPostProcessor", "JMESPathExtractor", "BoundaryExtractor", "RegexExtractor",
     "JSR223PreProcessor", "JSR223PostProcessor",
 )
@@ -159,6 +160,7 @@ def _summary(app: Application, review: VerifiedReview, saz: _Row, audit: _Row) -
         **review.pins, **saz, "index_base": 0, "total": len(review.capture.exchanges),
         **app._parameter_counts(review.snapshot.scenario),
         "row_loop_count": len(review.bundle.root.findall(".//LoopController")),
+        "polling_loop_count": len(review.bundle.root.findall(".//WhileController")),
         "bundle_producer_version": review.bundle.report["producer_version"],
         "generation_status": generation, "jmeter_status": "regenerated_and_verified",
         "status": "verified_with_warnings" if warnings else "verified", "warnings": warnings,
@@ -205,9 +207,16 @@ def verify_delivery(app: Application, workspace: Path, bundle: Path, saz: Path, 
     bindings = binding_audit._rows(app, review.snapshot.scenario, review.capture)
     audit = binding_audit._data(bindings, 0, len(bindings))
     summary = _summary(app, review, archive, audit)
+    checks = polling.reviewed_checks(review.snapshot.scenario, review.capture, bindings)
+    if any(_obj(row)["review_slots"] for row in checks):
+        cast(list[JSONValue], summary["warnings"]).append("POLLING_CORRELATION_REVIEW")
+        summary["status"] = "verified_with_warnings"
+    if any(_obj(row)["outcome"] != "complete" for row in checks):
+        cast(list[JSONValue], summary["warnings"]).append("POLLING_NOT_COMPLETED")
+        summary["status"] = "verified_with_warnings"
     if output is not None:
         inputs = (bundle, saz, source, selection, before_http1)
         return publish_review(_OPERATION, review, workspace, output, inputs, summary,
-                              _details(parameters, audit))
+                              {**_details(parameters, audit), "polling_checks": checks})
     return envelope(_OPERATION, {**summary, "write_performed": False},
                     workspace_id=review.snapshot.workspace_id, scenario_revision=revision)

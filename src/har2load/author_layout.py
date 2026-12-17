@@ -120,7 +120,7 @@ def _steps(value: JSONValue, ids: list[str], start: int, prefix: str,
 
 
 def _layout(value: Row, capture: Capture) -> Row:
-    require(value.keys() - {"row_loops"} == {"uc_id", "name", "auth", "steps"},
+    require(value.keys() - {"row_loops", "polling_loops"} == {"uc_id", "name", "auth", "steps"},
             "Invalid layout keys.")
     ids = [e.id for e in capture.exchanges]
     auth, cursor = _steps(value["auth"], ids, 0, "auth")
@@ -138,6 +138,10 @@ def _layout(value: Row, capture: Capture) -> Row:
         from har2load.row_loop_model import expand
 
         result["row_loops"] = expand(value["row_loops"], capture)
+    if "polling_loops" in value:
+        from har2load import polling
+
+        result["polling_loops"] = polling.expand(value["polling_loops"], capture)
     return result
 
 

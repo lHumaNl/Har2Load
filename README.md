@@ -66,7 +66,7 @@ extraction, complete verified VuGen projects,
 runnable bundle export/handoff/redaction,
 per-workspace native validation, and replay. Both JMeter and LoadRunner
 remain required for the first complete release. Alpha workspaces are not a stable
-interchange format. Version `0.29.0a1` writes workspace schema `2.1` with scenario
+interchange format. Version `0.30.0a4` writes workspace schema `2.1` with scenario
 schema `1.5` by default; declaring a [JMeter business layout](#declared-jmeter-business-layout)
 requires an explicit upgrade to scenario `1.6`. Existing `0.2.0a1` workspaces/scenario `1.1` remain readable and support
 their previous edits; parameters require an explicit `upgrade_parameters` change.
@@ -213,6 +213,7 @@ and zero-based final HAR indices. Output files contain private evidence.
 ```sh
 har2load inspect-array --workspace ws --revision 2 --index 5 --pointer /content --output array.json
 har2load suggest loops --workspace ws --revision 2 --output proposals.json
+har2load suggest polling --workspace ws --revision 2 --output polling.json
 har2load jmx structure generated/jmeter/scenario.jmx --output structure.json
 har2load review issues --workspace ws --revision 4 --bundle generated --output issues.json
 ```
@@ -241,6 +242,54 @@ har2load review issues --workspace ws --revision 4 --bundle generated --output i
 
 See [focused analysis](skills/har2load/references/plans.md#focused-analysis)
 for the workflow and limits.
+
+### Wait for an asynchronous operation
+
+Use `suggest polling` to find adjacent repetitions, not to authorize them.
+Check the trigger and operation ID, distinguish automatic status checks
+from background refreshes and manual retries, and confirm the delay and
+terminal conditions. `--index N` starts at a specific first status check.
+Only the private file includes `candidates[].hypothesis`. Missing delay or
+condition means a human decision is needed. No hypothesis is applied.
+
+For ordinary editable JMeter, declare
+[`layout.polling_loops`](skills/har2load/references/plans.md#wait-for-completion)
+and bind the operation ID to **every** recorded consumer. Creation stays
+outside the While Controller. One attempt contains 1–8 ordered HTTP requests;
+a Constant Timer delays just the first request of every attempt, including
+the first attempt. The last response supplies the decision. Delay and maximum
+attempts (default 30) are independent per loop in `UDV Inputs`, e.g.
+`ExportDelayMs` / `ExportMaxAttempts` and `ImportDelayMs` / `ImportMaxAttempts`.
+Polling uses a short `__jexl3` condition with the While Controller's own
+zero-based index, not a Counter or a reset preprocessor. At index zero it
+ignores a previous iteration's status, but still requires the preceding
+sample to have passed. The expression reads the live status via `vars.get`;
+response text is not interpolated into code. Row loops keep their Counter.
+
+Start from the recorded states and confirm their meaning with the engineer.
+For simple string status equality the default is one JSON Extractor, no
+JMESPath and no Response Assertion. For `Export` it writes `exportStatus`
+with default `ERROR_exportStatus`; the While condition reads the same name.
+A missing match retries up to the
+limit. Typed or compound rules can require JMESPath. Do not invent a
+`fail_when` rule. By default the limit stops polling without turning an
+otherwise successful sample red. Explicit `assert_outcome: true` requests
+the stricter business assertion, including failure on timeout.
+
+An intermediate HTTP 202 needs no exception. If a recorded 404 is expected
+while waiting for a 200, confirm it before setting `"allowed_http_codes":[404,200]`.
+Only then does a code assertion replace native status handling on the
+decision request (main sample only, Response Code, Ignore Status, Contains
+and Or, one row per code). Use `["2xx",404]` only for the whole 2xx class.
+`["2xx","4xx"]` allows **all** client errors there, including authentication
+errors; never infer that policy from a single example. No 5xx exceptions.
+The Thread Group error policy still applies after exit. Verification of
+0.30.0a1/a2 artifacts preserves their original controllers and assertions.
+
+Review `polling_checks` in the private `author check --report` and
+`verify delivery --output` files. The physical JMX uses one sampler per
+slot; the source map and SAZ retain every recorded request. This is offline
+evidence, not a native execution test. No polling translation for LoadRunner.
 
 ### Repeat one or more JSON POSTs per response row
 
@@ -1375,7 +1424,7 @@ uniqueness across the whole recording.
 
 ### Compose independent JMeter use cases
 
-Use the `0.29.0a1` CLI with 2–16 **trusted local static output directories** from `generate --output`,
+Use the `0.30.0a4` CLI with 2–16 **trusted local static output directories** from `generate --output`,
 each containing a generated JMeter plan, its report and completion manifest. For a common
 plan, generate these source bundles specifically with `--host-layout defaults` or `literal`;
 the composer does not combine independently editable Target/Base panels. For example,
@@ -2292,7 +2341,7 @@ include the development wheels only if needed. In the disconnected environment:
 ```sh
 python -m venv .venv
 # Activate the environment, then:
-python -m pip install --no-index --find-links wheelhouse har2load==0.29.0a1
+python -m pip install --no-index --find-links wheelhouse har2load==0.30.0a4
 # Optional development installation:
 python -m pip install --no-index --find-links wheelhouse -r requirements-dev.txt
 python -m pip install --no-index --no-build-isolation --no-deps -e .

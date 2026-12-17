@@ -295,6 +295,124 @@ same export name for the same required source shares one JSON Extractor.
   ]}]}
 ```
 
+## Wait for completion
+
+```text
+har2load suggest polling --workspace ws --revision 2 --output polling.json
+har2load suggest polling --workspace ws --revision 2 --index 1
+```
+
+After resolving representations, look for a creation response, reuse of its
+ID, pauses, a change in the final response and a dependent action afterwards.
+One repeated endpoint is not proof: rule out background refreshes, manual
+actions and per-row requests. Never repeat the command that created the job.
+For each loop show the actual status path, recorded states and
+`decision_http_codes` from the private file. Ask the engineer which mean
+waiting and completion, whether a distinct failure was observed or specified,
+and which delay and limit to use. Do not invent `failed` or `cancelled`.
+With only null → ready and HTTP 200, propose just `until`, no assertions.
+
+The optional `--index` is the first **check**, not creation. Discovery looks
+for at least two adjacent repetitions. It prefers the longest complete
+span and then the smallest period. Its delay suggestion is the median of
+usable positive gaps from the preceding response end to the first request
+of each attempt, including the first. Inspect `uncertainty`, `partial`,
+`skipped` and `limit_reached` (1,000 exchanges, 100,000 comparisons,
+16 MiB text, 128 candidates, 20 preview rows). A private
+`candidates[].hypothesis` may propose a changed status code or an unambiguous
+known state. A null `until` or `delay_ms` is **not** an executable default.
+Review all proposals; no automatic changes or inferred consent.
+
+Example fields for an `author init` draft with creation at 0, three GET
+checks at 1–3 and a result at 4. Set real author and evidence separately.
+Here the first query value on each check is the ID; use the actual location
+and only opt into `unreserved_v1` for verified safe tokens.
+
+```json
+{
+  "layout":{"uc_id":"UC1","name":"Export","auth":[],
+    "steps":[{"name":"Create","end":0},{"name":"Wait","end":3},{"name":"Result","end":4}],
+    "polling_loops":[{"name":"WaitForTask","start":1,"end":3,
+      "requests_per_attempt":1,"delay_ms":2000,"max_attempts":30,
+      "until":{"source":"response_json","path":"$.state","operator":"equals","value":"ready"}}]},
+  "variables":[{"name":"taskId","from":{"exchange":0,"json_path":"$.id"},
+    "to":[{"exchange":[1,2,3],"area":"request_query","index":0,"url_encoding":"unreserved_v1"}]}]
+}
+```
+
+- `until` is required. Optional `fail_when` takes priority. Use `response_json`
+  with `$` or simple `$.a.b` and `equals`, `not_equals`, `in`, `gt`, `gte`,
+  `lt`, `lte`, `length_gt` (array), `exists` or `not_null`. The last two
+  mean non-null and omit `value`. A missing path behaves as null. Use
+  `response_code` with `equals`, `not_equals` or `in` and integer codes;
+  `response_text` with `contains` takes a literal nonempty substring.
+  An explicitly empty response is a negative text match, unlike missing
+  recorded content. Empty or malformed JSON is not JSON `null`. No
+  caller regex, expression, or script. `in` takes 1–16 non-null scalars.
+  Compare integer numbers only (absolute value ≤ 2^53−1); strings up to
+  256 printable characters, no interpolation, and no backticks, double
+  quotes or backslashes for JSON. Recorded decision text is limited to 1 MiB.
+- Keep each inclusive span in one controller after a separate successful
+  HTTP request. Each of up to 64 polls uses the While Controller index
+  `__jm__WC_<name>__idx` starting at zero. Do not add a Reset element or
+  Counter. An old `counter` field is accepted as a reserved name only.
+  The generated `__jexl3` condition requires a successful preceding sample
+  and index below the limit. It ignores stale status only on first entry:
+  thread variables can survive a Thread Group iteration. Read live status
+  via `vars.get`, never substitute a response into an expression.
+  Use 1–8 fixed slots per attempt
+  (default 1), e.g. A1 B1 A2 B2. Bind every recorded use, not just A1.
+  At most 1,000 recorded requests per poll. Do not overlap another loop,
+  attach ordinary response producers or custom code to folded requests,
+  or rely on re-entering the loop in the same Thread Group iteration.
+- `UDV Inputs` exposes separate settings for each named loop:
+  `<name>DelayMs` (required, 1–3,600,000 ms) and
+  `<name>MaxAttempts` (1–1,000, default 30 including the first attempt).
+  For instance `ExportDelayMs=2000`, `ExportMaxAttempts=30` can coexist
+  with `ImportDelayMs=500`, `ImportMaxAttempts=12`. Keep positive decimal
+  integers without leading zeros. A Constant Timer delays the first
+  slot of **every** attempt. Later slots require preceding HTTP success.
+  The last response determines the decision.
+- Simple `equals` with a string token (ASCII letter then up to 63 letters,
+  digits, underscores or hyphens, excluding `true`, `false`, `null`), no
+  `fail_when` and no strict outcome check uses one JSON Extractor. Lowercase
+  the initial letter for the status variable only: `Export` produces
+  `exportStatus <<< JSON Extractor`, default `ERROR_exportStatus`, and
+  `vars.get('exportStatus')` in the While condition. A missing or unreadable
+  live status cannot match and retries up to the limit. Typed comparisons,
+  failure branches, strict checks, name collisions or a terminal token equal
+  to the error marker use native decision extractors as needed.
+  Success on the last attempt wins over timeout.
+- No assertion by default. Timeout and `fail_when` stop the loop without
+  changing a successful HTTP sample. Only if the engineer requires those
+  outcomes to fail the sample use `"assert_outcome":true`. That separate
+  variable assertion accepts `pending` and `complete`. Thread Group policy
+  applies after exit; later steps are not automatically gated on completion.
+- For a recorded `404 → 404 → 200`, **ask before allowing 404**. Only
+  after confirmation add `"allowed_http_codes":[404,200]` on that loop.
+  List 2–16 distinct observed codes including both 2xx and 4xx. Use
+  `["2xx",404]` for all 2xx and a confirmed 404; use `["2xx","4xx"]` only
+  on explicit approval of the entire class, including 401/403. Never 5xx.
+  The native assertion uses Main sample only, Response Code, Ignore Status,
+  Contains and Or, one row per approved code or class, on the decision
+  sampler only, before any business assertion. It changes
+  which codes pass, not the `until` rule. A 202 is already successful and
+  needs no assertion. For a bodyless waiting response prefer a confirmed
+  `response_code` condition rather than assuming an available JSON document.
+- Check `polling_checks` in private author and delivery files. The recorded
+  span must end at the first terminal outcome, even for one immediate
+  success. If it does not, review the rule and capture completeness; do
+  not invent a successful response or silently shorten the limit.
+  `JMETER_POLLING_TEMPLATE_MISMATCH` means a slot or scope differs after
+  native binding. Check URLs, headers, bodies and controller boundaries.
+  Review `polling_loop.ordinal`, `request_slot` (one-based) and
+  `template_exchange_id` against the full HAR and SAZ. `review issues`
+  flags recorded failures. Inspect `polling_review_count` and `review_slots`:
+  no equal extracted scalar or unequal coverage across slots requires
+  manual correlation review. This does not identify which value is the
+  operation ID or prove that every use is bound. `verify delivery` can verify an unsuccessful
+  scenario with warnings. Structural checks are not live execution.
+
 ## Verify the pair
 
 Run the normal pinned validation and generation checks. Export the SAZ from

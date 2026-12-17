@@ -6,7 +6,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import cast
 
-from har2load import binding_audit, extractor_chain, generation
+from har2load import binding_audit, extractor_chain, generation, polling
 from har2load.application import Application
 from har2load.author_layout import Row, candidates, exchange, require, rows, setup_operations
 from har2load.author_variables import check_copied_forms, compile_variables
@@ -208,6 +208,7 @@ class _Proposal:
     def preview(self) -> tuple[Row, Row]:
         checks = self.app._extraction_checks(self.model, self.capture)
         audit = binding_audit._rows(self.app, self.model, self.capture)
+        polls = polling.reviewed_checks(self.model, self.capture, audit)
         evidence = binding_audit._data(audit, 0, len(audit))
         plan = GenerationPlanner().build(self.capture, self.grouping, self.model)
         if not any(d.severity == "error" for d in plan.diagnostics):
@@ -226,6 +227,9 @@ class _Proposal:
             **self.app._conflict_counts(self.capture, self.model),
             **self.app._parameter_counts(self.model), "jmeter_preview": target.status,
             "row_loop_count": target.metadata.get("row_loop_count", 0),
+            "polling_loop_count": target.metadata.get("polling_loop_count", 0),
+            "polling_review_count": sum(len(cast(list[int], cast(Row, p)["review_slots"]))
+                                        for p in polls),
             "preview_options": "editable_default_services_no_seeds",
             "diagnostic_codes": cast(JSONValue, sorted({d.code for d in target.diagnostics})),
             "partial_checks": sum(c["status"] == "partial" for c in cast(list[Row], checks)),
@@ -233,6 +237,7 @@ class _Proposal:
             "native_validation": "not_run", "execution": "not_run",
         }
         return summary, {**summary, "checks": checks, "audit": evidence,
+                         "polling_checks": polls,
                          "diagnostics": [self._explain(record(d)) for d in target.diagnostics],
                          "proposed_model": self.model}
 

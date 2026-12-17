@@ -3,7 +3,7 @@
 Contents: [Discovery](#locate-the-executable) · [Recipes](#exact-command-recipes) ·
 [Responses](#read-responses-accurately) · [Recovery](#writes-failures-and-resuming)
 
-Baseline: Har2Load **0.29.0a1**, new workspace schema 2.1, default scenario schema 1.5;
+Baseline: Har2Load **0.30.0a4**, new workspace schema 2.1, default scenario schema 1.5;
 `upgrade_jmeter_layout` explicitly enables 1.6.
 Existing 0.11.0a1/0.12.0a1 workspaces need no migration. The 0.11.0a1 CLI
 cannot compose; 0.12.0a1 can compose but has no `--shared-steps FILE`.
@@ -106,6 +106,8 @@ Start with [editable plans and complete private files](plans.md) for ordinary
 authoring. Keep the lower-level commands for individual checks and exceptions.
 For array profiles, loop discovery, the generated component tree or an
 issue-only report, see [focused analysis](plans.md#focused-analysis).
+For `suggest polling` and bounded `layout.polling_loops`, see
+[wait for completion](plans.md#wait-for-completion).
 
 ```sh
 "$H2L" --version

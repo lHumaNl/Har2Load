@@ -350,6 +350,7 @@ def _row(exchange: Exchange, fact: _Facts, sampler: _Sampler, mapping: _Row, ind
     locator = _obj(mapping["locator"])
     return {"exchange_id": exchange.id, "import_index": exchange.index, "source_index": index,
             **({"row_loop": locator["row_loop"]} if "row_loop" in locator else {}),
+            **({"polling_loop": locator["polling_loop"]} if "polling_loop" in locator else {}),
             "step_ordinal": fact.step, "group_id": fact.group, "method": method, **paths,
             **({"layout": fact.layout} if fact.layout else {}),
             **_body(exchange, fact, request, emitted, method),
@@ -387,7 +388,8 @@ def _logical_samplers(maps: list[_Row], samplers: list[_Sampler], verified: bool
     position = 0
     by_template: dict[str, _Sampler] = {}
     for row in maps:
-        loop = _obj(row["locator"]).get("row_loop")
+        loc = _obj(row["locator"])
+        loop = loc.get("row_loop", loc.get("polling_loop"))
         if loop is not None:
             _require(verified)
         if loop is None or _obj(loop)["ordinal"] == 1:

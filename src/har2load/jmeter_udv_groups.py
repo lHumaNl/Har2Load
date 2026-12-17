@@ -42,6 +42,18 @@ def panel_name(label: str) -> str:
 def _panel(branch: ET.Element, label: str, values: dict[str, str]) -> None:
     panel, _ = jmeter._component(branch, "Arguments", "ArgumentsPanel", panel_name(label))
     collection = ET.SubElement(panel, "collectionProp", name="Arguments.arguments")
+    _append(collection, values)
+
+
+def add_inputs(branch: ET.Element, values: dict[str, str]) -> None:
+    collection = branch.find("Arguments[@testname='UDV Inputs']/collectionProp")
+    if collection is None:
+        prepend(branch, {INPUTS: values})
+    else:
+        _append(collection, values)
+
+
+def _append(collection: ET.Element, values: dict[str, str]) -> None:
     for name, value in values.items():
         entry = ET.SubElement(collection, "elementProp", name=name, elementType="Argument")
         for key, text in (("name", name), ("value", value), ("metadata", "=")):

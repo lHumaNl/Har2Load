@@ -142,9 +142,18 @@ def test_documented_resumable_plans_compile_without_custom_helpers(tmp_path, cap
     from har2load.importer import HarImporter
     from har2load.row_loop_model import expand
 
+    polling = examples.pop()
     assert len(examples) == 2
     for loops in examples:
         assert len(expand(loops["row_loops"], HarImporter().parse(capture.read_bytes()))) == 1
+    from tests.test_polling_delivery import _case
+
+    folder = tmp_path / "async"
+    folder.mkdir()
+    _, workspace, path, document, _ = _case(folder, capsys)
+    path.write_text(json.dumps({**document, **polling}))
+    check = invoke(capsys, "author", "check", str(path), "--workspace", str(workspace))["data"]
+    assert check["polling_loop_count"] == 1 and check["counts"]["equal"] == 3
 
 
 def test_documented_changeset_and_pinned_cli_round_trip(tmp_path, capsys):

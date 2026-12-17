@@ -52,6 +52,7 @@ class RequestPlan:
     review_short_fragment_titles: bool = False  # Only for pinned pre-0.26.0a2 bundle verification.
     review_custom_primary_alias: bool = False  # Only during pre-0.28 artifact verification.
     review_indexed_loops: bool = False  # Original 0.28 __jm__ / __intSum expression.
+    review_poll_version: str | None = None  # Reproduce historical polling bundles only.
 
 
 @dataclass(frozen=True)

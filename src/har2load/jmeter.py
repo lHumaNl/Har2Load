@@ -164,6 +164,9 @@ class JMeterGenerator:
                 raise _Rejected("JMETER_LAYOUT_INVALID")
             native = aliases is not None
             loops = (plan.jmeter_layout or {}).get("row_loops")
+            polls = (plan.jmeter_layout or {}).get("polling_loops")
+            if polls and not native:
+                raise _Rejected("JMETER_POLLING_REQUIRES_NATIVE_LAYOUT")
             if loops and not native:
                 raise _Rejected("JMETER_ROW_LOOP_REQUIRES_NATIVE_LAYOUT")
             if plan.runtime and not native:
@@ -239,6 +242,12 @@ class JMeterGenerator:
 
                     install(root, mappings, cast(list[dict[str, JSONValue]], loops), metadata,
                             legacy=plan.review_indexed_loops, reserved=plan.jmeter_reserved_names)
+                if polls:
+                    from har2load import jmeter_polling
+
+                    jmeter_polling.install(root, mappings, cast(list[dict[str, JSONValue]], polls),
+                                           metadata, plan.jmeter_reserved_names,
+                                           historical=plan.review_poll_version)
                 if sum(1 for _ in root.iter()) > MAX_DOCUMENT_NODES:
                     raise _Rejected("JMETER_OUTPUT_LIMIT")
             elif self.host_defaults:

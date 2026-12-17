@@ -476,6 +476,10 @@ class ScenarioEditor:
                 from har2load.row_loop_model import check_evidence
 
                 check_evidence(layout["row_loops"], capture, value)
+            if isinstance(layout, dict) and "polling_loops" in layout:
+                from har2load import polling
+
+                polling.checks(value, capture)
             immutable["jmeter_layout"] = None
         _require(_same(immutable, expected))
 
