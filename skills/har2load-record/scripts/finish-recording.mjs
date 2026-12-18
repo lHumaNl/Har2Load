@@ -1,49 +1,30 @@
 // Offline only. A window is a display bucket, not evidence that a step caused a request.
 import { randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
-import { link, lstat, mkdir, open, opendir, realpath, rm, unlink, writeFile } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { lstat, mkdir, open, opendir, rm } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { MAX_REQUESTS, MAX_STEPS, MiB, digest, json, validLabel, validRecorderMode,
   validTfSequence } from './recorder-common.mjs';
 import { renderAnnotation, validateHarBytes } from './annotation.mjs';
 import { auditBodies } from './body-audit.mjs';
-import windowsProject from './windows-project.cjs';
+import { directory, fileStat, readChecked, writeNew } from './mcp-store.mjs';
 
 const LIMIT = { har: 64 * MiB, state: 6 * MiB, map: MiB, tfMap: 8 * MiB, manifest: 64 * 1024 };
 const GENERATION = '.finish-';
 const STAGE_NAME = /^\.finish-[a-zA-Z0-9]{6}$/;
-const WINDOWS = process.platform === 'win32';
 const failure = () => new Error('Offline finalization failed; preserve the recording directory.');
 const check = ok => { if (!ok) throw failure(); };
 const parse = bytes => JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
 const natural = value => Number.isSafeInteger(value) && value >= 0;
 const epoch = value => natural(value) && Number.isFinite(new Date(value).getTime());
 
-async function checkDir(dir) {
-  check(isAbsolute(dir) && !/^[/\\]{2}/.test(dir) && resolve(dir) === dir);
-  if (WINDOWS) return windowsProject.assertPath(dir, 'directory');
-  const resolved = await realpath(dir);
-  // macOS's system temporary directory has an OS-owned /var -> /private/var alias.
-  check(resolved === dir || (process.platform === 'darwin' && /^\/(?:tmp|var)\//.test(dir) &&
-    resolved === `/private${dir}`));
-  check((await lstat(dir)).isDirectory());
-}
-
 async function createStage(dir) {
   // Match historical stage names without mkdtemp's owner-only mode.
   const stage = join(dir, GENERATION + randomBytes(3).toString('hex'));
   await mkdir(stage);
   return stage;
-}
-
-async function writeNew(path, bytes) {
-  if (WINDOWS) return windowsProject.writeNewFile(path, bytes);
-  await writeFile(path, bytes, { flag: 'wx' });
-}
-
-async function commit(source, dest) {
-  return WINDOWS ? windowsProject.moveNewFile(source, dest) : link(source, dest);
 }
 
 async function boundedBytes(file, limit, maxLinks) {
@@ -64,11 +45,11 @@ async function boundedBytes(file, limit, maxLinks) {
 }
 
 async function read(path, limit, maxLinks = 1, expected) {
-  check((await lstat(path)).isFile());
-  if (WINDOWS) windowsProject.assertPath(path, 'file');
+  const before = fileStat(path, BigInt(maxLinks));
+  if (expected) check(sameManifest(expected, before));
   const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
   try {
-    if (expected) check(sameManifest(expected, await file.stat({ bigint: true })));
+    check(sameManifest(before, await file.stat({ bigint: true })));
     return await boundedBytes(file, limit, maxLinks);
   } finally { await file.close(); }
 }
@@ -217,8 +198,9 @@ async function derivedDigest(plan, paths) {
 }
 
 async function annotate(plan, paths) {
-  await writeNew(paths.steps, plan.map);
-  await writeNew(paths.annotated, plan.rendered.bytes);
+  const stage = dirname(paths.steps);
+  writeNew(stage, 'steps.json', plan.map);
+  writeNew(stage, 'annotated.har', plan.rendered.bytes);
   return derivedDigest(plan, paths);
 }
 
@@ -232,15 +214,32 @@ function sameManifest(before, after) {
   return after.isFile() && before.ino > 0n && after.ino === before.ino && after.dev === before.dev &&
     after.size === before.size && after.mtimeNs === before.mtimeNs &&
     ((after.ctimeNs === before.ctimeNs && after.birthtimeNs === before.birthtimeNs && after.nlink === before.nlink) ||
-      (!WINDOWS && before.nlink === 2n && after.nlink === 1n));
+      (before.nlink === 2n && after.nlink === 1n));
 }
 
 async function terminal(path) {
   let info;
   try { info = await lstat(path, { bigint: true }); }
   catch (error) { if (error.code === 'ENOENT') return undefined; throw error; }
-  check(info.isFile());
-  return { bytes: await read(path, LIMIT.manifest, WINDOWS ? 1 : 2, info), info };
+  // A concurrent wx writer can be visible before it finishes. Only reread
+  // the same file, briefly; an incomplete claim never permits a new write.
+  for (const wait of [0, 5, 15, 45]) {
+    if (wait) {
+      await delay(wait);
+      const current = await lstat(path, { bigint: true });
+      check(current.dev === info.dev && current.ino === info.ino && current.birthtimeNs === info.birthtimeNs);
+      info = current;
+    }
+    check(info.isFile() && info.size <= BigInt(LIMIT.manifest));
+    try {
+      const bytes = await read(path, LIMIT.manifest, 2, info);
+      if (bytes.at(-1) === 10) return { bytes, info };
+    } catch (error) {
+      // Only a writer extending the file can explain a short snapshot.
+      if ((await lstat(path, { bigint: true })).size <= info.size) throw error;
+    }
+  }
+  throw failure();
 }
 
 async function sameStagedManifest(stage, info) {
@@ -266,9 +265,9 @@ async function checkProjectManifestLinks(dir, stage, original) {
   const info = await lstat(path, { bigint: true });
   check(sameManifest(original, info));
   if (info.nlink === 1n) return;
-  // POSIX link-then-unlink can briefly (or after interruption, persistently)
-  // leave the winner's staging name. Never accept an unrelated second link.
-  check(!WINDOWS && info.nlink === 2n);
+  // Older publishers could leave the winner's staging name on interruption.
+  // Never accept an unrelated second link.
+  check(info.nlink === 2n);
   if (stage ? await sameStagedManifest(stage, info) : await hasMaplessStage(dir, info)) return;
   const after = await lstat(path, { bigint: true });
   check(sameManifest(info, after) && after.nlink === 1n);
@@ -281,7 +280,7 @@ async function verify(plan, { bytes: manifestBytes, info }) {
   if (plan.map || plan.tfMap) {
     stage = dirname(plan.map ? found.paths.steps : found.paths.tf_map);
     check(dirname(stage) === dir && STAGE_NAME.test(basename(stage)));
-    await checkDir(stage);
+    directory(stage);
   }
   const paths = pathsFor(plan, stage);
   check(isDeepStrictEqual(paths, found.paths));
@@ -294,36 +293,38 @@ async function verify(plan, { bytes: manifestBytes, info }) {
   return expected;
 }
 
-async function stageManifest(plan, stage) {
-  await checkDir(stage);
+async function prepareManifest(plan, stage) {
+  directory(stage);
   const paths = pathsFor(plan, stage);
   const annotated_sha256 = plan.map ? await annotate(plan, paths) : null;
   if (plan.tfMap) {
-    await writeNew(paths.tf_map, plan.tfMap);
+    writeNew(stage, 'tf-map.json', plan.tfMap);
     await verifyTfMap(plan, paths);
   }
-  const result = { ...plan.base, paths, annotated_sha256 };
-  const pending = join(stage, 'manifest.json');
-  await writeNew(pending, json(result));
   await unchanged(plan);
-  return { result, pending };
+  return { ...plan.base, paths, annotated_sha256 };
 }
 
 async function publish(plan, dest) {
-  const stage = await createStage(plan.base.directory);
+  const dir = plan.base.directory;
+  const stage = await createStage(dir);
   let keepStage = false;
   try {
-    const { result, pending } = await stageManifest(plan, stage);
-    try { await commit(pending, dest); }
-    catch (err) {
-      if (err.code === 'EEXIST') return await verify(plan, await terminal(dest));
-      // The helper could have moved the manifest before its acknowledgement
-      // was lost. Never delete outputs referenced by a possible winner.
-      keepStage = WINDOWS;
-      throw err;
-    }
+    const result = await prepareManifest(plan, stage);
+    const bytes = json(result);
+    check(bytes.length <= LIMIT.manifest);
+    directory(stage);
+    // Claim the final name with wx. Never replace or truncate a winner,
+    // even if its write was interrupted or acknowledgement was lost.
     keepStage = !!(plan.map || plan.tfMap);
-    if (!WINDOWS) await unlink(pending).catch(() => {});
+    try { writeNew(dir, 'manifest.json', bytes); }
+    catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+      const winner = await verify(plan, await terminal(dest));
+      keepStage = isDeepStrictEqual(winner.paths, result.paths) && keepStage;
+      return winner;
+    }
+    check(readChecked(dir, 'manifest.json', LIMIT.manifest).equals(bytes));
     return result;
   } finally {
     if (!keepStage) await rm(stage, { recursive: true, force: true }).catch(() => {});
@@ -335,11 +336,11 @@ async function sealedPlan(dir, state) {
   return prepare(dir, source.state, source.state_sha256);
 }
 
-// Strict read-only fallback for discovery during a POSIX link-then-unlink
-// commit. Absence or invalid evidence never enters the publisher.
+// Read-only fallback for a historical two-name publication or a changing
+// snapshot. Absence or invalid evidence never enters the publisher.
 export async function inspectStagedPublication(dir, state) {
   try {
-    await checkDir(dir);
+    directory(dir);
     const published = await terminal(join(dir, 'manifest.json'));
     check(published !== undefined);
     return await verify(await sealedPlan(dir, state), published);
@@ -348,10 +349,10 @@ export async function inspectStagedPublication(dir, state) {
 
 export async function finishRecording(dir, state) {
   try {
-    await checkDir(dir);
+    directory(dir);
     const plan = await sealedPlan(dir, state);
     const dest = join(dir, 'manifest.json');
     const found = await terminal(dest);
     return found === undefined ? await publish(plan, dest) : await verify(plan, found);
-  } catch { throw failure(); } // Parser, subprocess and filesystem messages may contain private data.
+  } catch { throw failure(); } // Parser and filesystem messages may contain private data.
 }

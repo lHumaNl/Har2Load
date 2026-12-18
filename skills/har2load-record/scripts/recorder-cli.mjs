@@ -16,7 +16,7 @@ const help = `har2load-record — mark steps in the existing Playwright MCP cont
 Use the same writable, trusted local project directory for all commands.
 Omit --id for one unfinished recording. Otherwise use list and --id with the full
 recording ID or a unique prefix of 6–32 lowercase hex digits (rec_ optional).
-Prefer --id on Windows in projects with history to avoid scanning old journals.
+Use --id to skip reading old journals in large projects.
 Only start can opt into TF tags. Each step inherits the current TF; use --tf to switch.
 Each TF must be one contiguous run.
 TF names must match ^TF_[A-Za-z][A-Za-z0-9_.-]{0,59}$ (63 characters maximum).

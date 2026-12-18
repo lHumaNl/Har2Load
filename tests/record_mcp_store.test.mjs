@@ -71,13 +71,19 @@ test('registry and indexed directory replacement are not treated as unknown IDs'
   assert.throws(() => listSessionIds());
 });
 
-test('absent index requires no writes; a redirected project with an index is refused', t => {
+test('a redirected project cannot create an index or use an existing index', t => {
   const root = fixture(t), alias = path.join(root, 'alias'), actual = path.join(root, 'actual');
   fs.mkdirSync(actual, { mode: 0o700 }); makeAlias(actual, alias);
   t.mock.method(process, 'cwd', () => alias);
-  assert.deepEqual(listSessionIds(), []);
-  assert.equal(resolveSession(ID), null);
   const unsafe = /UNSAFE_(?:WINDOWS_)?PATH/;
+  if (WIN) {
+    // Validate the working directory before probing even an absent index.
+    assert.throws(() => listSessionIds(), unsafe);
+    assert.throws(() => resolveSession(ID), unsafe);
+  } else {
+    assert.deepEqual(listSessionIds(), []);
+    assert.equal(resolveSession(ID), null);
+  }
   assert.throws(() => createSession(path.join(root, 'output'), CTX), unsafe);
   absent(path.join(actual, INDEX)); absent(path.join(root, 'output'));
   fs.mkdirSync(path.join(actual, INDEX), { mode: 0o700 });

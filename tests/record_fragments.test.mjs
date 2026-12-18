@@ -282,10 +282,8 @@ test('concurrent all-unassigned finishes keep the single winning TF-only stage',
   const stage = dirname(results[0].paths.tf_map);
   assert.deepEqual((await readdir(f.dir)).filter(n=>n.startsWith('.finish-')),[basename(stage)]);
   assert.deepEqual(await readdir(stage),['tf-map.json']);
-  if (process.platform !== 'win32') {
-    // POSIX publication may be interrupted between linking and unlinking the staged manifest.
-    await link(join(f.dir,'manifest.json'),join(stage,'manifest.json'));
-    assert.equal((await f.cmd(0,'status')).status,'review_required');
-    assert.deepEqual(await f.cmd(3,'finish'),results[0]);
-  }
+  // Publication may be interrupted between linking and unlinking the staged manifest.
+  await link(join(f.dir,'manifest.json'),join(stage,'manifest.json'));
+  assert.equal((await f.cmd(0,'status')).status,'review_required');
+  assert.deepEqual(await f.cmd(3,'finish'),results[0]);
 });

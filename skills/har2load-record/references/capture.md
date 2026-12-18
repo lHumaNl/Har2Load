@@ -21,9 +21,8 @@ This is a journal lookup, not a browser liveness probe. Keep the full
   on every command for that recording. Use `list` to match context, ID and
   scenario. `--id a1b2c3`, `--id rec_a1b2c3` or a longer unique prefix
   selects a recording by 6–32 lowercase hex digits across **all** project IDs.
-- On Windows/VDI, start in a fresh project directory or use `--id` for each
-  command in a project with history. Automatic selection checks every journal
-  with PowerShell path validation. A unique prefix scans index names only
+- In a large project, use `--id` to skip reading old journals. Automatic
+  selection checks every journal. A unique prefix scans index names only
   before opening the selected recording; a full ID skips even that scan.
 - `AMBIGUOUS_RECORDING`: check the candidate IDs and specify a longer prefix
   or full ID. `INCOMPLETE_RECORDING_INDEX`: verify and use the full ID.
@@ -34,9 +33,12 @@ This is a journal lookup, not a browser liveness probe. Keep the full
 `NEW_DIRECTORY` must not exist; its parent must exist.
 Ordinary project permissions are sufficient. The CLI does not require exclusive
 ownership, inspect the DACL for confidentiality, or change permissions on existing
-files. On Windows the bundled `windows-project.ps1` must be allowed to check local
-path types and perform no-replace manifest publication. Use a fixed local NTFS
-volume, not a network share or junction. MCP and CLI must share a clock and filesystem.
+files. MCP and CLI must share a clock and filesystem.
+
+On Windows, use a writable local folder for both project and output. Use the
+actual directory names and case, not a network share, mapped or substituted
+drive, sync folder, junction or symlink. The CLI checks path components and
+canonical names. Do not run a separate disk or filesystem check.
 
 Trust the project writers not to alter the index or capture while it is in use;
 this is not isolation from hostile writers. HARs can contain credentials. Choose
@@ -51,7 +53,7 @@ node "C:\Load Tools\har2load-record\bin\har2load-record" step "Choose room"
 node "C:\Load Tools\har2load-record\bin\har2load-record" finish
 ```
 
-PowerShell equivalent:
+If you already use PowerShell, the equivalent is (the CLI does not launch it):
 
 ```powershell
 $launcher = 'C:\Load Tools\har2load-record\bin\har2load-record'
@@ -286,7 +288,11 @@ export while the context is still open, as described in step 4.
    there are trustworthy assignments. A repeat with the same ID verifies the
    same publication, not a new capture. Exit `0` means verified publication,
    `3` means `review_required` (preserve evidence and inspect gaps), and `2`
-   means refused/error. The manifest is published last; no trustworthy
+   means refused/error. `finish` creates `manifest.json` last, without
+   replacing an existing file, and checks its contents. Its presence alone
+   does not prove that the write finished. If a retry rejects a partial file,
+   preserve the whole directory and report the interruption; never delete or
+   repair the manifest automatically. No trustworthy
    assignments means no `steps.json` or `annotated.har`. A tagged run still
    publishes `tf-map.json`: retain it and `tf_map_sha256`, but empty `entries`
    do not assign any request. The annotator accepts UTF-8 HAR

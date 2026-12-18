@@ -35,16 +35,21 @@ To check the **same CLI** without a browser, run the following from the
 repository root on Windows, macOS or Linux:
 
 ```sh
-node --test tests/record_mcp_roundtrip.test.mjs tests/record_finish_cli.test.mjs
+node --test tests/record_mcp_cli.test.mjs tests/record_mcp_roundtrip.test.mjs tests/record_finish_cli.test.mjs tests/record_mcp_store.test.mjs tests/record_windows_project.test.mjs tests/record_fragments.test.mjs
 ```
 
 The round-trip test uses two mocked contexts, separate output folders and a
 new CLI process for each command. It checks matching receipts, the late body's
 step label, repeat `finish` and rejection of a swapped HAR. It never uses live
-MCP. Passing on one OS does not attest to the others.
+MCP. On Node versions with `--permission`, the CLI test also forbids child
+processes and exercises `step` with automatic, short and full IDs. The full
+suite creates hard links to simulate tampering and interrupted older commits.
+They are not needed for recording. To test publication with link creation
+disabled, run `node --test --test-name-pattern "without hard links" tests/record_finish_cli.test.mjs tests/record_annotation.test.mjs`.
+Passing on one OS does not attest to the others.
 
 When distributing the skill in an archive rather than from Git, retain the
-adjacent `scripts/` (including the structural helper `windows-project.ps1`) and store
+adjacent `scripts/` (including `windows-path.mjs`) and store
 `bin/har2load-record` with Unix mode `0755` and LF bytes. A ZIP created by a
 generic Windows archiver may lose the executable bit. On a POSIX release
 runner, unpack it and invoke `bin/har2load-record bootstrap-path` **directly**,

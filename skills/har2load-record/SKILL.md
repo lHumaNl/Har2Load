@@ -153,7 +153,9 @@ to describe secrets or paste response bodies as proof.
 
 Use the [no-config capture recipe](references/capture.md) with one stock MCP and
 your own fresh isolated `about:blank` context. From the same trusted local project
-working directory, run `bootstrap-path`. Prefer passing the installed
+working directory, run `bootstrap-path`. On Windows, use Node.js directly
+and a writable local folder without junctions or redirected paths. No
+PowerShell or disk type check is needed. Prefer passing the installed
 `mcp-bootstrap.js` directly as `filename` to `browser_run_code_unsafe`.
 If the installation is outside the MCP file roots, use a project-local copy
 only with explicit project-owner approval and where local policy permits it.

@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
-import windows from './windows-project.cjs';
+import { legalWindowsPart, windowsPathStat } from './windows-path.mjs';
 import { renderMcpAction } from './mcp-actions.mjs';
 import { digest, json, MiB } from './recorder-common.mjs';
 
@@ -14,7 +14,6 @@ const JOURNAL = 'state.json', NATIVE = /^native-[a-f0-9]{32}\.har$/;
 const MAX_HAR = 64 * MiB, MAX_META = 256 * 1024;
 const STATS = { bigint: true };
 const ID = /^rec_[0-9a-f]{32}$/, CONTEXT = /^ctx_[0-9a-f]{32}$/;
-const DEVICE = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|CLOCK\$|(?:COM|LPT)[0-9¹²³]) *(?:\.|$)/i;
 const token = () => randomBytes(16).toString('hex');
 const locks = new Map();
 const knownSessions = new Map();
@@ -28,17 +27,13 @@ function io(action) {
   catch (e) {
     // Filesystem diagnostics can include private paths. Preserve collision and
     // absence codes without leaking the diagnostic through CLI errors.
-    const code = e.code || (e.message === 'UNSAFE_WINDOWS_PATH' ? e.message : 'STORE_FAILURE');
+    const code = e.code || 'STORE_FAILURE';
     throw Object.assign(new Error(code), { code });
   }
 }
 
 function optionalStat(name) {
   return fs.lstatSync(name, { ...STATS, throwIfNoEntry: false });
-}
-
-function legalWindowsPart(s) {
-  return s && !/[<>:"/\\|?*\x00-\x1f\p{Cs}]/u.test(s) && !/[. ]$/.test(s) && !DEVICE.test(s);
 }
 
 function outputPath(input) {
@@ -80,20 +75,19 @@ function posixDirectory(dir) {
   }
 }
 
-function directory(dir) {
+export function directory(dir) {
   need(typeof dir === 'string' && path.isAbsolute(dir) && path.resolve(dir) === dir);
   const canonical = systemAlias(dir);
-  if (WIN) windows.assertPath(canonical, 'directory');
+  if (WIN) windowsPathStat(canonical, 'directory');
   else posixDirectory(canonical);
   const pinned = knownSessions.get(canonical);
   if (pinned) need(identity(fs.lstatSync(canonical, STATS)) === pinned, 'DIRECTORY_CHANGED');
   return canonical;
 }
 
-function fileStat(file) {
-  if (WIN) windows.assertPath(file, 'file');
-  const st = fs.lstatSync(file, STATS);
-  need(st.isFile() && st.nlink === 1n && st.ino > 0n, 'UNSAFE_FILE');
+export function fileStat(file, maxLinks = 1n) {
+  const st = WIN ? windowsPathStat(file,'file') : fs.lstatSync(file, STATS);
+  need(st.isFile() && st.nlink >= 1n && st.nlink <= maxLinks && st.ino > 0n, 'UNSAFE_FILE');
   return st;
 }
 
@@ -194,8 +188,9 @@ function registry(create) {
   const cwd = process.cwd();
   // A read-only lookup in a new project does not create an index.
   // lstat also detects a dangling index link; never treat it as absent.
-  if (!create && !optionalStat(path.join(cwd, INDEX))) return null;
+  if (!create && !WIN && !optionalStat(path.join(cwd, INDEX))) return null;
   const root = path.join(directory(cwd), INDEX);
+  if (!create && WIN && !optionalStat(root)) return null;
   if (create && !optionalStat(root)) {
     try { fs.mkdirSync(root); }
     catch (e) { if (e.code !== 'EEXIST') throw e; }
@@ -338,7 +333,7 @@ export function sealNativeRaw(dir, name) {
     const info = captureInfo(native.bytes), raw = createFile(dir, RAW, native.bytes);
     const copy = snapshot(dir, RAW, MAX_HAR);
     need(copy.stamp === raw && copy.bytes.equals(native.bytes), 'FILE_CHANGED');
-    need(stamp(fileStat(file, true)) === native.stamp, 'FILE_CHANGED');
+    need(stamp(fileStat(file)) === native.stamp, 'FILE_CHANGED');
     // Publish proof last. Ambiguous partial output is preserved, never adopted.
     createFile(dir, SEAL, json({ name, native: native.stamp, raw, ...info }));
     return info;

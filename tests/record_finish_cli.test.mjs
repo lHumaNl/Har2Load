@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
-import childProcess, { execFile } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { access, link, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, truncate, writeFile } from 'node:fs/promises';
+import fs from 'node:fs';
+import fsPromises, { access, link, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, truncate, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -288,9 +290,7 @@ test('independent processes converge on one terminal generation and leave no dup
     assert.equal((await readdir(f.dir)).filter(n => n.startsWith('.finish-')).length, 1);
   });
 
-test('Windows commit leaves exactly one manifest name; unexpected links block retries', {
-  skip: process.platform !== 'win32',
-}, async t => {
+test('commit leaves exactly one manifest name; unexpected links block retries', async t => {
   const f = await fixture(t, [entry(1)]);
   const result = await f.finish();
   assert.deepEqual((await readdir(dirname(result.paths.steps))).sort(), ['annotated.har', 'steps.json']);
@@ -301,18 +301,87 @@ test('Windows commit leaves exactly one manifest name; unexpected links block re
   assert.deepEqual(await f.finish(), result);
 });
 
-test('Windows finish retry verifies the winner after losing its move acknowledgement', {
-  skip: process.platform !== 'win32',
-}, async t => {
+test('finish and retry work without hard links, including mapless output', async t => {
+  const unavailable = () => { throw Object.assign(new Error(), { code: 'ENOTSUP' }); };
+  const sync = t.mock.method(fs, 'linkSync', unavailable);
+  const asyncLink = t.mock.method(fsPromises, 'link', unavailable);
+  try {
+    syncBuiltinESMExports();
+    for (const rows of [[entry(1)], []]) {
+      const f = await fixture(t, rows);
+      const published = await f.finish();
+      assert.deepEqual(await f.finish(), published);
+      assert.deepEqual(await readJson(f.terminal), published);
+    }
+    assert.equal(sync.mock.callCount() + asyncLink.mock.callCount(), 0);
+  } finally {
+    asyncLink.mock.restore();
+    sync.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+function interceptManifest(t, f, write) {
+  const open = fs.openSync, original = fs.writeFileSync;
+  const target = join(fs.realpathSync.native(f.dir), 'manifest.json');
+  let manifest;
+  t.mock.method(fs, 'openSync', (path, flags, ...rest) => {
+    const fd = open(path, flags, ...rest);
+    if ((path === target || path === f.terminal) && flags === 'wx') manifest = fd;
+    return fd;
+  });
+  return t.mock.method(fs, 'writeFileSync', (fd, bytes, ...rest) => {
+    if (fd !== manifest) return original(fd, bytes, ...rest);
+    manifest = undefined;
+    return write(data => original(fd, data, ...rest), bytes);
+  });
+}
+
+test('a lost write acknowledgement preserves the published stage for a verified retry', async t => {
   const f = await fixture(t, [entry(1)]);
-  const spawn = childProcess.spawnSync;
-  const simulated = t.mock.method(childProcess, 'spawnSync', (exe, args, options) => {
-    const result = spawn(exe, args, options);
-    return args.includes('-MoveManifest') ? { ...result, stdout: '' } : result;
+  interceptManifest(t, f, (write, bytes) => {
+    write(bytes);
+    throw Object.assign(new Error('lost acknowledgement'), { code: 'EIO' });
   });
   await assert.rejects(f.finish(), rejection);
-  simulated.mock.restore();
-  await matchesBytes(f, await f.finish());
+  const published = await readJson(f.terminal);
+  const before = await stat(f.terminal, { bigint: true });
+  assert.equal(before.nlink, 1n);
+  await matchesBytes(f, published);
+  assert.deepEqual(await f.finish(), published);
+  assert.equal((await stat(f.terminal, { bigint: true })).ino, before.ino);
+});
+
+test('partial and same-size damaged writes cannot report success or be overwritten on retry', async t => {
+  for (const partial of [true, false]) {
+    const f = await fixture(t, [entry(1)]);
+    let damaged;
+    const simulated = interceptManifest(t, f, (write, bytes) => {
+      damaged = partial ? bytes.subarray(0, -1) : Buffer.alloc(bytes.length, 32);
+      write(damaged);
+      if (partial) throw Object.assign(new Error('interrupted'), { code: 'ENOSPC' });
+    });
+    await assert.rejects(f.finish(), rejection);
+    simulated.mock.restore();
+    assert.ok(damaged);
+    await assert.rejects(f.finish(), rejection);
+    assert.deepEqual(await readFile(f.terminal), damaged);
+    assert.deepEqual(await readFile(join(f.dir, 'raw.har')), f.raw);
+    assert.equal((await readdir(f.dir)).filter(n => n.startsWith('.finish-')).length, 1);
+  }
+});
+
+test('a different existing manifest is never replaced, even on retry', async t => {
+  const f = await fixture(t, [entry(1)]);
+  const manual = Buffer.from('{"manual":true}\n');
+  await writeFile(f.terminal,manual,{flag:'wx'});
+  const before = await stat(f.terminal,{bigint:true});
+  for (let attempt=0;attempt<2;attempt++) {
+    await assert.rejects(f.finish(),rejection);
+    assert.deepEqual(await readFile(f.terminal),manual);
+    assert.equal((await stat(f.terminal,{bigint:true})).ino,before.ino);
+    assert.deepEqual((await readdir(f.dir)).sort(),['manifest.json','raw.har','state.json']);
+  }
 });
 
 test('ordinary folder uses its standard creation permissions', { skip: process.platform === 'win32' }, async t => {
@@ -366,9 +435,7 @@ test('project finish rejects aliased directories and hardlinked derived artifact
   assert.deepEqual(await readJson(f.terminal), m);
 });
 
-test('interrupted POSIX project commit accepts only its staging alias, including mapless output', {
-  skip: process.platform === 'win32',
-}, async t => {
+test('interrupted project commit accepts only its staging alias, including mapless output', async t => {
   for (const rows of [[entry(1)], []]) {
     const f = await fixture(t, rows);
     const m = await f.finish();

@@ -9,6 +9,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { runInNewContext } from 'node:vm';
+import { mcpCommand } from '../skills/har2load-record/scripts/mcp-recording.mjs';
 
 const bin = fileURLToPath(new URL('../skills/har2load-record/bin/har2load-record', import.meta.url));
 const run = promisify(execFile);
@@ -142,7 +143,7 @@ test('abandon one session without id and refuse automatic selection on a partial
   await writeFile(journal,'{}');
   assert.equal((await cli(2,'status')).error,'INCOMPLETE_RECORDING_INDEX');
   assert.equal((await cli(0,'status','--id',other.id)).id,other.id);
-  // An explicit Windows-friendly prefix checks index names but need not open old journals.
+  // An explicit prefix checks index names but need not open old journals.
   assert.equal((await cli(0,'step','Two','--id',other.id.slice(4,16),
     '--receipt',`h2l1:${second.ticket.nonce}:start:${second.ticket.at}`)).id,other.id);
   const root = join(dirname(dir),'.har2load-record-index');
@@ -177,9 +178,31 @@ async function assertRefused({ cli, args }) {
   await cli(2, 'finish', ...args);
 }
 
-test('POSIX discovery verifies an interrupted mapless commit beyond unrelated entries without writing', {
-  skip: process.platform === 'win32',
-}, async t => {
+test('discovery tolerates an exclusive writer still filling its manifest', async t => {
+  const f = await sealedFixture(t, true);
+  const { id, context } = await f.cli(0, 'finish');
+  const manifest = join(f.dir, 'manifest.json'), complete = await readFile(manifest);
+  await writeFile(manifest, '');
+  const status = mcpCommand({ id, context, dir: f.dir }, 'status', {});
+  const fill = new Promise(resolve => setImmediate(resolve))
+    .then(() => writeFile(manifest, complete, { flag: 'a' }));
+  const [result] = await Promise.all([status, fill]);
+  assert.equal(result.status, 'recorded');
+  assert.deepEqual(await readFile(manifest), complete);
+});
+
+test('a truncated manifest is not a completed recording, even if it parses as JSON', async t => {
+  const f = await sealedFixture(t, true);
+  const manifest = join(f.dir, 'manifest.json');
+  await f.cli(0, 'finish');
+  const partial = (await readFile(manifest)).subarray(0, -1);
+  assert.equal(JSON.parse(partial).status, 'recorded');
+  await writeFile(manifest, partial);
+  await assertRefused(f);
+  assert.deepEqual(await readFile(manifest), partial);
+});
+
+test('discovery verifies an interrupted mapless legacy commit beyond unrelated entries without writing', async t => {
   const f = await sealedFixture(t, false), manifest = join(f.dir, 'manifest.json');
   const before = await readdir(f.dir);
   await assertVisible(f, 'closed');
@@ -194,9 +217,7 @@ test('POSIX discovery verifies an interrupted mapless commit beyond unrelated en
   assert.deepEqual(await json(manifest), m);
 });
 
-test('POSIX discovery verifies an interrupted mapped commit but refuses a redirected stage', {
-  skip: process.platform === 'win32',
-}, async t => {
+test('discovery verifies an interrupted mapped commit but refuses a redirected stage', async t => {
   const f = await sealedFixture(t, true);
   const m = await f.cli(0, 'finish', ...f.args), manifest = join(f.dir, 'manifest.json');
   const stage = dirname(m.paths.steps), moved = join(dirname(f.dir), 'moved-stage');

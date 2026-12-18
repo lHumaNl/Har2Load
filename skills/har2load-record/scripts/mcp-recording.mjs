@@ -2,7 +2,7 @@
 // Neither side invents a successful operation on behalf of the other.
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
-import { RECORDING_PROFILE, MAX_REQUESTS, MAX_STEPS, MiB, checkNextTf, digest,
+import { RECORDING_PROFILE, MAX_REQUESTS, MAX_STEPS, MiB, checkNextTf, digest, json,
   validLabel, validRecorderMode, validTf, validTfSequence } from './recorder-common.mjs';
 import { finishRecording, inspectStagedPublication } from './finish-recording.mjs';
 import { renderMcpAction } from './mcp-actions.mjs';
@@ -70,16 +70,22 @@ function issuedCode(session,s) {
 }
 
 async function publishedManifest(dir, s) {
-  try { return JSON.parse(readChecked(dir,'manifest.json',64*1024)); }
-  catch (error) {
+  try {
+    const bytes = readChecked(dir,'manifest.json',64*1024);
+    // Missing LF can mean a concurrent write, even if the JSON parses.
+    if (bytes.at(-1) === 10) {
+      const manifest = JSON.parse(bytes);
+      check(bytes.equals(json(manifest)), 'INVALID_MANIFEST');
+      return manifest;
+    }
+  } catch (error) {
     if (error.code === 'ENOENT') return undefined;
-    if (process.platform === 'win32' || !['UNSAFE_FILE','FILE_CHANGED'].includes(error.code)) throw error;
-    // The ordinary metadata reader permits only one name. Verify the complete
-    // publication, then recheck its indexed directory and journal identity.
-    const manifest = await inspectStagedPublication(dir,s);
-    check(digest(readChecked(dir,file,6*MiB)) === manifest.state_sha256,'INVALID_MANIFEST');
-    return manifest;
+    if (!['UNSAFE_FILE','FILE_CHANGED'].includes(error.code)) throw error;
   }
+  // Verify a changing snapshot or historical two-name publication in full.
+  const manifest = await inspectStagedPublication(dir,s);
+  check(digest(readChecked(dir,file,6*MiB)) === manifest.state_sha256,'INVALID_MANIFEST');
+  return manifest;
 }
 
 async function view(session,s) {

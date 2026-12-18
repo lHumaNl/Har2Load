@@ -440,7 +440,10 @@ context and the skill's local Node CLI (not part of the Python wheel). No MCP
 configuration changes are needed. Follow the
 [capture recipe](skills/har2load-record/references/capture.md) from one trusted
 local project directory. The recorder needs write access, not an owner-only
-directory or private ACL. Before navigation, run the installed file from
+directory or private ACL. On Windows the recorder runs in Node.js without
+PowerShell. Use a writable local folder without redirected paths. Unlike the
+standalone Python `annotate` command, recording does not require hard links.
+Before navigation, run the installed file from
 `bootstrap-path` in MCP by filename. Start with `--output-dir NEW_DIRECTORY`
 for a fresh recording folder. Pass the trusted CLI's returned `mcp_action.code`
 directly to MCP. Require the matching ID and `recording` from MCP before
@@ -467,7 +470,10 @@ with the exact matching value: start on the first `step`, `prepare-close`
 or `abort`; cancellation on `abort --id REC`; stop on `finish`.
 Check `recorded` or `review_required`,
 then close only your own tab/context. Retry `finish --id REC` without a
-receipt once the raw bytes are pinned.
+receipt once the raw bytes are pinned. `finish` creates `manifest.json`
+exclusively and checks its contents. A crash can leave a partial file; its
+presence alone does not mean success. If verification fails, preserve the
+directory rather than deleting or replacing the manifest.
 
 Finish active recordings before replacing the recorder. Unsupported journals
 are rejected, not migrated.

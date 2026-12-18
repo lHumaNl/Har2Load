@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, symlink, writeFile } from 'node:fs/promises';
+import fsPromises, { lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, symlink, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -139,11 +140,20 @@ test('byte and step ceilings reject oversized inputs and expansion past the HAR 
   refuses(raw, steps(raw, rows), 'ANNOTATION_MAP_INVALID');
 });
 
-test('publish atomically claims one private destination and cleans stages for concurrent writers', async t => {
+test('publish exclusively claims one private destination without hard links', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'h2l-annotate-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const dest = join(dir, 'result');
-  const results = await Promise.allSettled(['first', 'second'].map(s => publishAnnotation(dest, Buffer.from(s))));
+  const unavailable = t.mock.method(fsPromises, 'link', () => { throw new Error('unsupported'); });
+  let results;
+  try {
+    syncBuiltinESMExports();
+    results = await Promise.allSettled(['first', 'second'].map(s => publishAnnotation(dest, Buffer.from(s))));
+    assert.equal(unavailable.mock.callCount(), 0);
+  } finally {
+    unavailable.mock.restore();
+    syncBuiltinESMExports();
+  }
   const winner = results.findIndex(r => r.status === 'fulfilled');
   assert.notEqual(winner, -1);
   assert.equal(results[1 - winner].reason.code, 'ANNOTATION_DESTINATION_EXISTS');
@@ -168,7 +178,7 @@ test('publish refuses live and dangling symlinks, with fixed diagnostics', { ski
     { code: 'ANNOTATION_WRITE_FAILED', message: 'Could not publish the output file.' });
 });
 
-test('stage follows the actual destination parent, not a lexically collapsed alias', { skip: process.platform === 'win32' }, async t => {
+test('output follows the actual destination parent, not a lexically collapsed alias', { skip: process.platform === 'win32' }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'h2l-annotate-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   await mkdir(join(dir, 'real', 'child'), { recursive: true });

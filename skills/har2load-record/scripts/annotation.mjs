@@ -1,8 +1,7 @@
 // Offline byte-splicing counterpart to har2load.annotation for recorder-produced maps.
 import { isUtf8 } from 'node:buffer';
-import { createHash, randomUUID } from 'node:crypto';
-import { link, open, unlink } from 'node:fs/promises';
-import { format, parse } from 'node:path';
+import { createHash } from 'node:crypto';
+import { open } from 'node:fs/promises';
 
 const MiB = 1024 * 1024;
 const MAX_CAPTURE = 64 * MiB;
@@ -27,8 +26,6 @@ const messages = {
   INPUT_TOO_LARGE: 'Input exceeds the configured size limit.',
   ANNOTATION_DESTINATION_EXISTS: 'Output must be a new file.',
   ANNOTATION_WRITE_FAILED: 'Could not publish the output file.',
-  ANNOTATION_CLEANUP_INCOMPLETE: 'Output published; private staging cleanup incomplete.',
-  ANNOTATION_STAGING_CLEANUP_INCOMPLETE: 'Output not published; private staging cleanup incomplete.',
 };
 
 function fail(code) {
@@ -330,31 +327,20 @@ export function renderAnnotation(rawBytes, mapBytes) {
     entry_count: edits.total, step_count, assigned_count: assignments.size, changed_count: edits.ranges.length };
 }
 
-async function writeStage(file, bytes) {
-  try {
-    await file.writeFile(bytes);
-    await file.sync();
-  } finally { await file.close(); }
-}
-
-/** Publish in a trusted local directory. link(), not an existence check, claims the destination. */
+/** Claim a new private file. A failed write may leave an incomplete output;
+ * preserve it and use a fresh name, never truncate or unlink an existing path. */
 export async function publishAnnotation(outputPath, bytes) {
   if (typeof outputPath !== 'string' || !Buffer.isBuffer(bytes)) fail('ANNOTATION_WRITE_FAILED');
   if (bytes.length > MAX_CAPTURE) fail('ANNOTATION_LIMIT');
-  let stage, owned = false, published = false;
+  let file;
   try {
-    // Replace only the basename: normalizing a symlink ancestor followed by ".."
-    // could put staging data in an unrelated directory or on another filesystem.
-    stage = format({ ...parse(outputPath), base: `.annotation-${randomUUID()}` });
-    const file = await open(stage, 'wx', 0o600);
-    owned = true;
-    await writeStage(file, bytes);
-    await link(stage, outputPath);
-    published = true;
+    file = await open(outputPath, 'wx', 0o600);
+    try {
+      await file.writeFile(bytes);
+      await file.sync();
+      if ((await file.stat()).size !== bytes.length) fail('ANNOTATION_WRITE_FAILED');
+    } finally { await file.close(); }
   } catch (error) {
-    fail(owned && error.code === 'EEXIST' ? 'ANNOTATION_DESTINATION_EXISTS' : 'ANNOTATION_WRITE_FAILED');
-  } finally {
-    if (owned) await unlink(stage).catch(() =>
-      fail(published ? 'ANNOTATION_CLEANUP_INCOMPLETE' : 'ANNOTATION_STAGING_CLEANUP_INCOMPLETE'));
+    fail(!file && error.code === 'EEXIST' ? 'ANNOTATION_DESTINATION_EXISTS' : 'ANNOTATION_WRITE_FAILED');
   }
 }

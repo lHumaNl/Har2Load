@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1] / "skills" / "har2load-record"
 def test_record_skill_package_is_self_contained():
     expected = {"SKILL.md", "references/capture.md", "references/review.md",
                 "scripts/recorder-common.mjs", "scripts/check-bodies.mjs", "bin/har2load-record",
-                "scripts/windows-project.cjs", "scripts/windows-project.ps1",
+                "scripts/windows-path.mjs",
                 "scripts/mcp-recording.mjs", "scripts/mcp-store.mjs",
                 "scripts/mcp-bootstrap.js", "scripts/mcp-actions.mjs",
                 "scripts/recorder-cli.mjs", "scripts/finish-recording.mjs",
@@ -30,14 +30,16 @@ def test_record_skill_package_is_self_contained():
         assert target in expected and (ROOT / target).is_file()
     capture = (ROOT / "references/capture.md").read_text(encoding="utf-8")
     assert "har2load-record start --context" in capture and "har2load-record finish --id" in capture
+    assert "NTFS" not in capture + index
     legacy = ("recordUC", "startSession", "legacy_adapter", "./record.mjs", "./session.mjs")
     for path in files:
         content = (ROOT / path).read_text(encoding="utf-8")
         assert not any(term in content for term in legacy), path
-        if path.startswith("scripts/"):
+        if path.startswith(("scripts/", "bin/")):
             assert not any(term in content for term in (
                 "HAR2LOAD_RECORD_HOME", "GetAccessControl(", "./context-rpc.mjs",
-                "./context-hook.cjs", "./registry.mjs",
+                "./context-hook.cjs", "./registry.mjs", "child_process",
+                "powershell.exe", "mountvol.exe", "windows-project.ps1",
             )), path
     for doc in ROOT.rglob("*.md"):
         content = doc.read_text(encoding="utf-8")

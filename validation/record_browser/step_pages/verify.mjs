@@ -1,19 +1,18 @@
 // For this two-page synthetic fixture only; not a substitute for CLI finish.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFileSync, writeFileSync, statSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { assignStepIntervals } from '../../../skills/har2load-record/scripts/finish-recording.mjs';
 import { renderAnnotation } from '../../../skills/har2load-record/scripts/annotation.mjs';
 import { auditBodies } from '../../../skills/har2load-record/scripts/body-audit.mjs';
-import windows from '../../../skills/har2load-record/scripts/windows-project.cjs';
+import { directory as checkDirectory, writeNew } from '../../../skills/har2load-record/scripts/mcp-store.mjs';
 
 const published = process.argv[2] === '--published';
 const [directory, first, second, stop] = process.argv.slice(published ? 3 : 2);
 const dir = resolve(directory), path = name => join(dir, name);
-if (process.platform === 'win32') windows.assertPath(dir, 'directory');
-else assert.ok(statSync(dir).isDirectory());
-const put = (name, data) => process.platform === 'win32' ? windows.writeNewFile(path(name),data) :
+checkDirectory(dir);
+const put = (name, data) => process.platform === 'win32' ? writeNew(dir,name,data) :
   writeFileSync(path(name),data,{flag:'wx',mode:0o600});
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const state = published && JSON.parse(readFileSync(path('state.json')));
