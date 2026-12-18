@@ -63,7 +63,9 @@ if (published) {
   assert.match(basename(stage),/^\.finish-[a-zA-Z0-9]{6}$/);
   assert.deepEqual(m.paths,{raw:path('raw.har'),steps:join(stage,'steps.json'),annotated:join(stage,'annotated.har')});
   assert.deepEqual(state.steps,steps);
-  assert.ok(['project_export_at_stop_ack_v1','private_export_at_stop_ack_v1'].includes(m.capture_identity_policy));
+  assert.equal(state.mode,'mcp_native_v2');
+  assert.equal(m.clock_policy,'mcp_start_stop_cli_steps_v1');
+  assert.equal(m.capture_identity_policy,'project_export_at_stop_ack_v1');
   assert.equal(m.status,'recorded');
   assert.equal(m.capture_sha256,sha(src));
   assert.equal(m.request_count,8);

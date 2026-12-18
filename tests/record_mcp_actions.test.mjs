@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, webcrypto } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
@@ -9,7 +9,7 @@ import { renderMcpAction } from '../skills/har2load-record/scripts/mcp-actions.m
 const script = new URL('../skills/har2load-record/scripts/mcp-bootstrap.js', import.meta.url);
 const bootstrap = await readFile(script, 'utf8');
 const id = `rec_${'a'.repeat(32)}`;
-const nonce = op => ({ start: '1', stop: '2', abort: '3', step: '4' })[op].repeat(32);
+const nonce = op => ({ start: '1', stop: '2', abort: '3' })[op].repeat(32);
 const raw = '/synthetic private/raw.har';
 const denied = /^Error: CAPTURE_UNAVAILABLE$/;
 const gate = () => {
@@ -101,8 +101,9 @@ test('identical start recovers its before-native timestamp; identity, path and n
     f.clock.now++;
   });
   const receipt = `h2l1:${nonce('start')}:start:100`;
-  assert.equal(await f.action('start', { raw: path }), receipt);
-  assert.equal(await f.action('start', { raw: path }), receipt);
+  const started = await f.action('start', { raw: path });
+  assert.deepEqual({...started},{id,status:'recording',local_receipt:false,receipt});
+  assert.deepEqual(await f.action('start', { raw: path }), started);
   for (const change of [{ id: `rec_${'9'.repeat(32)}` }, { raw }, { nonce: '0'.repeat(32) }])
     await assert.rejects(f.action('start', { raw: path, ...change }), denied);
   await assert.rejects(b.action('stop', { context: f.context }), denied);
@@ -150,7 +151,7 @@ test('overlapping starts, rejected foreign recordings and taint during native st
     await entered.wait;
     for (const op of ['start', 'stop', 'abort']) await assert.rejects(f.action(op), denied);
     proceed.release();
-    if (variant === 'success') assert.match(await first, /:start:100$/);
+    if (variant === 'success') assert.match((await first).receipt, /:start:100$/);
     else {
       await assert.rejects(first, denied);
       await assert.rejects(f.action('start'), denied);
@@ -216,8 +217,9 @@ test('abort releases only an owned recording and replay has no side effects', as
   await assert.rejects(f.action('abort'), denied);
   await f.action('start');
   f.ctx.emit('requestfailed', {}); // Cannot attest capture but may explicitly abandon it.
-  assert.equal(await f.action('abort'), `h2l1:${nonce('abort')}:abort`);
-  assert.equal(await f.action('abort'), `h2l1:${nonce('abort')}:abort`);
+  const aborted = await f.action('abort');
+  assert.deepEqual({...aborted},{id,status:'aborted',local_receipt:false,receipt:`h2l1:${nonce('abort')}:abort`});
+  assert.deepEqual(await f.action('abort'),aborted);
   await assert.rejects(f.action('abort', { nonce: '0'.repeat(32) }), denied);
   await assert.rejects(f.action('stop'), denied);
   assert.equal(f.ctx.tracing.stopHar.mock.callCount(), 1);
@@ -245,7 +247,7 @@ test('start timeout permanently tombstones claim and stops only a later confirme
 
 test('generator accepts only a closed operation vocabulary, exact tokens and local raw filenames', () => {
   const args = { op: 'start', context: `ctx_${'c'.repeat(32)}`, id, nonce: nonce('start'), raw };
-  for (const bad of [{ op: 'finish' }, { context: `${args.context}\n` }, { id: `${id}"` },
+  for (const bad of [{ op: 'finish' }, { op: 'step', raw: undefined }, { context: `${args.context}\n` }, { id: `${id}"` },
     { nonce: nonce('start').slice(1) }, { nonce: 'A'.repeat(32) }, { op: 'stop' }, { op: 'abort' }, { op: 'step' },
     ...['../raw.har', '/raw.har', '/private/../raw.har', '/private/foo.har', '/private//raw.har',
       'C:private\\raw.har', '\\\\server\\dir\\raw.har', '//server/dir/raw.har', 'C:\\private:stream\\raw.har',
@@ -255,75 +257,178 @@ test('generator accepts only a closed operation vocabulary, exact tokens and loc
   assert.equal(typeof renderMcpAction({ ...args, raw: `/synthetic/native-${'9'.repeat(32)}.har` }), 'string');
 });
 
-test('a clock rollback at step after a request permanently invalidates the capture', async t => {
+test('a clock rollback between request events permanently invalidates the capture', async t => {
   const f = fixture(t);
   await f.initialize(); await f.action('start'); // 100
   f.clock.now = 200;
-  f.ctx.emit('request', {});
+  const request = {};
+  f.ctx.emit('request', request);
   f.clock.now = 150;
-  await assert.rejects(f.action('step'), denied);
+  f.ctx.emit('requestfinished', request);
   f.clock.now = 220;
-  f.ctx.emit('request', {});
-  await assert.rejects(f.action('step'), denied);
   await assert.rejects(f.action('stop'), denied);
   assert.equal(f.ctx.tracing.stopHar.mock.callCount(), 1);
 });
 
-test('step replay returns its original receipt and does not read or advance the observed clock', async t => {
-  const f = fixture(t), second = '5'.repeat(32);
-  await f.initialize(); await f.action('start');
-  f.clock.now = 110;
-  const first = await f.action('step');
-  assert.equal(first, `h2l1:${nonce('step')}:step:110`);
-  f.clock.now = 120;
-  assert.equal(await f.action('step', { nonce: second }), `h2l1:${second}:step:120`);
-  f.clock.now = 105; // An older nonce only retrieves its immutable receipt.
-  assert.equal(await f.action('step'), first);
-  f.clock.now = 130;
-  assert.equal(await f.action('stop'), `h2l1:${nonce('stop')}:stop:130:0:0:0`);
-  await assert.rejects(f.action('step'), denied);
-});
-
-test('boundaries must strictly follow start and the last new step even after stale receipt recovery', async t => {
-  for (const [firstStep, op] of [[false, 'step'], [true, 'step'], [true, 'stop']]) {
-    const f = fixture(t);
-    await f.initialize(); await f.action('start');
-    if (firstStep) {
-      f.clock.now++;
-      await f.action('step');
-      f.clock.now++;
-      await f.action('step', { nonce: '5'.repeat(32) });
-      await f.action('step');
-    }
-    await assert.rejects(f.action(op, { nonce: '6'.repeat(32) }), denied);
-    f.clock.now++;
-    await assert.rejects(f.action('stop'), denied);
-  }
-});
-
-test('steps reject wrong ownership, phases and cross-operation nonce reuse without side effects', async t => {
+test('the MCP controller refuses a directly supplied step even without generator checks', async t => {
   const f = fixture(t);
   await f.initialize();
-  await assert.rejects(f.action('step'), denied);
+  const stale = renderMcpAction({op:'stop', context:f.context, id, nonce:nonce('stop')})
+    .replace('"op":"stop"', '"op":"step"');
+  assert.match(stale, /"op":"step"/);
+  await assert.rejects(f.run(stale),denied);
   await f.action('start');
   f.clock.now++;
-  for (const change of [{ id: `rec_${'f'.repeat(32)}` }, { context: `ctx_${'f'.repeat(32)}` },
-    { nonce: nonce('start') }]) await assert.rejects(f.action('step', change), denied);
-  await f.action('step');
-  await assert.rejects(f.action('abort', { nonce: nonce('step') }), denied);
-  f.ctx.emit('close');
-  await assert.rejects(f.action('step'), denied);
+  await assert.rejects(f.run(stale),denied);
+  assert.equal(f.ctx.tracing.stopHar.mock.callCount(),0);
+  assert.equal(await f.action('stop'),`h2l1:${nonce('stop')}:stop:101:0:0:0`);
+  await assert.rejects(f.run(stale),denied);
 });
 
-test('the 4096-step limit includes start; full caches allow receipt recovery and stop', async t => {
-  const f = fixture(t), key = n => n.toString(16).padStart(32, '0');
+test('bootstrap refuses to rediscover an incompatible controller on the same context', async t => {
+  const f = fixture(t);
+  await f.initialize();
+  const controller = f.ctx[Symbol.for('har2load.record.mcp.v1')];
+  delete controller.mode;
+  await assert.rejects(f.boot(),denied);
+  assert.equal(f.ctx.tracing.startHar.mock.callCount(),0);
+});
+
+test('stop and abort cannot reuse the start nonce', async t => {
+  const f = fixture(t);
   await f.initialize(); await f.action('start');
-  for (let i = 1; i < 4096; i++) {
-    f.clock.now++;
-    assert.equal(await f.action('step', { nonce: key(i) }), `h2l1:${key(i)}:step:${100 + i}`);
-  }
   f.clock.now++;
-  await assert.rejects(f.action('step', { nonce: key(4096) }), denied);
-  assert.equal(await f.action('step', { nonce: key(1) }), `h2l1:${key(1)}:step:101`);
+  for (const op of ['stop','abort']) await assert.rejects(f.action(op,{nonce:nonce('start')}),denied);
+  assert.equal(f.ctx.tracing.stopHar.mock.callCount(),0);
   assert.equal(await f.action('stop'), `h2l1:${nonce('stop')}:stop:${f.clock.now}:0:0:0`);
+});
+
+test('optional receipt transport never exports an existing or contaminated context and preserves recovery', async t => {
+  for (const kind of ['recorded','existing','dirty','denied','write failure','abort','flush failure']) {
+    const f = fixture(t);
+    f.globals.crypto = webcrypto;
+    f.globals.TextEncoder = TextEncoder;
+    const writer = {pages:()=>[], close:t.mock.fn(async()=>{})};
+    f.ctx.storageState = t.mock.fn(async()=>{ throw Error('never export the recorded context'); });
+    f.browser.contexts = () => kind === 'existing' ? [f.ctx,writer] : [f.ctx];
+    f.browser.newContext = t.mock.fn(async ({storageState}) => {
+      if (kind === 'denied') throw Error('unsupported');
+      if (kind === 'recorded') return f.ctx;
+      writer.storageState = t.mock.fn(async options => {
+        if (options?.path) throw Error('not writable');
+        return kind === 'dirty' ? {...storageState,origins:[{}]} : storageState;
+      });
+      return writer;
+    });
+    if (kind === 'flush failure') f.ctx.tracing.stopHar = t.mock.fn(async()=>{throw Error('failed');});
+    await f.initialize();
+    await f.action('start',{raw:`/private/native-${'9'.repeat(32)}.har`});
+    f.clock.now++;
+    const op = kind === 'abort' ? 'abort' : 'stop';
+    if (kind === 'flush failure') await assert.rejects(f.action(op),denied);
+    else {
+      const expected = `h2l1:${nonce(op)}:${op}${op==='stop'?':101:0:0:0':''}`;
+      const result = await f.action(op);
+      assert.equal(op==='stop' ? result : result.receipt,expected);
+      assert.deepEqual(await f.action(op),result);
+    }
+    assert.equal(f.ctx.tracing.stopHar.mock.callCount(),1);
+    assert.equal(f.ctx.storageState.mock.callCount(),0);
+    assert.equal(f.browser.newContext.mock.callCount(),kind==='flush failure'?1:2);
+    assert.equal(writer.close.mock.callCount(),['dirty','write failure','abort'].includes(kind)?2:kind==='flush failure'?1:0);
+    const calls = ['recorded','existing','denied'].includes(kind) ? 0 : kind==='dirty' ? 1 : 2;
+    assert.equal(writer.storageState?.mock.callCount() ?? 0,calls);
+  }
+});
+
+test('a failed native start never creates a receipt writer', async t => {
+  const f = fixture(t);
+  f.globals.crypto = webcrypto;
+  f.globals.TextEncoder = TextEncoder;
+  f.browser.contexts = () => [f.ctx];
+  f.browser.newContext = t.mock.fn();
+  f.ctx.tracing.startHar = async () => { throw Error('start denied'); };
+  await f.initialize();
+  await assert.rejects(f.action('start',{raw:`/private/native-${'9'.repeat(32)}.har`}),denied);
+  assert.equal(f.browser.newContext.mock.callCount(),0);
+});
+
+test('invalidated start before marker publication releases the HAR once and cannot be acknowledged', async t => {
+  const f = fixture(t), entered = gate(), release = gate();
+  f.globals.crypto = webcrypto;
+  f.globals.TextEncoder = TextEncoder;
+  f.browser.contexts = () => [f.ctx];
+  const close = t.mock.fn(async()=>{});
+  let writes = 0;
+  f.browser.newContext = async ({storageState}) => ({
+    pages:()=>[], close,
+    async storageState(options) {
+      if (options?.path) writes++;
+      entered.release();
+      await release.wait;
+      return storageState;
+    },
+  });
+  await f.initialize();
+  const start = () => f.action('start',{raw:`/private/native-${'9'.repeat(32)}.har`});
+  const result = start();
+  await entered.wait;
+  f.ctx.emit('requestfinished',{});
+  release.release();
+  await assert.rejects(result,denied);
+  await assert.rejects(start(),denied);
+  assert.equal(writes,0);
+  assert.equal(close.mock.callCount(),1);
+  assert.equal(f.ctx.tracing.stopHar.mock.callCount(),1);
+  assert.equal(f.ctx.listenerCount('request'),0);
+});
+
+test('tab loss during marker export cannot report recording or stop the native recorder twice', async t => {
+  const f = fixture(t);
+  f.globals.crypto = webcrypto;
+  f.globals.TextEncoder = TextEncoder;
+  f.browser.contexts = () => [f.ctx];
+  const close = t.mock.fn(async()=>{});
+  let published;
+  f.browser.newContext = async ({storageState}) => ({
+    pages:()=>[], close,
+    async storageState(options) {
+      if (options?.path) {
+        published = storageState.cookies[0].value;
+        f.page.emit('close');
+      }
+      return storageState;
+    },
+  });
+  await f.initialize();
+  const start = () => f.action('start',{raw:`/private/native-${'9'.repeat(32)}.har`});
+  await assert.rejects(start(),denied);
+  assert.equal(published,`h2l1:${nonce('start')}:start:100`);
+  await assert.rejects(start(),denied);
+  assert.equal(close.mock.callCount(),1);
+  assert.equal(f.ctx.tracing.stopHar.mock.callCount(),1);
+});
+
+test('invalid evidence after marker commit preserves acquisition history but blocks navigation', async t => {
+  const f = fixture(t);
+  f.globals.crypto = webcrypto;
+  f.globals.TextEncoder = TextEncoder;
+  f.browser.contexts = () => [f.ctx];
+  let published;
+  f.browser.newContext = async ({storageState}) => ({
+    pages:()=>[], close:async()=>{},
+    async storageState(options) {
+      if (options?.path) {
+        published = storageState.cookies[0].value;
+        f.ctx.emit('requestfinished',{});
+      }
+      return storageState;
+    },
+  });
+  await f.initialize();
+  await assert.rejects(f.action('start',{raw:`/private/native-${'9'.repeat(32)}.har`}),denied);
+  assert.equal(published,`h2l1:${nonce('start')}:start:100`);
+  f.clock.now++;
+  await assert.rejects(f.action('stop'),denied);
+  assert.equal(f.ctx.tracing.stopHar.mock.callCount(),1);
 });

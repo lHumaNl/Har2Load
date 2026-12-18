@@ -27,7 +27,7 @@ pre-action gate. Do not share the live recorder context.
   Hand off the permitted route and reusable locator cards using the
   [discovery template](references/recon-notes-template.md). Do not transfer a login.
 - **Clean recording** owns one fresh browser context continuously, from
-  `about:blank` through drain, stop/ack and `finish`. Hand off `capture-notes.md`,
+  `about:blank` through drain, stop and `finish`. Hand off `capture-notes.md`,
   finalized artifact paths and hashes, gaps and approvals. Do not split one
   recording into two attempts just to distinguish auth from business steps.
 - **Offline HAR analysis** and **JMX authoring/generation** are two further
@@ -161,33 +161,36 @@ Keep it in a trusted tools directory outside the recording output and verify
 its SHA-256 against the installed file before use (see the capture recipe).
 If neither path is permitted and verified, stop before navigation.
 Bootstrap returns the host's `ctx_…`; it does not start recording.
-Start with `--output-dir`
-pointing to a new local recording directory. Pass the trusted CLI's unchanged
-`mcp_action.code` directly to that context and `ack` its exact string receipt.
-Require `recording` and the intended first step **before navigation**. For
-new `mcp_native_v2` recordings, `step --id "$REC" "Next step"` commits the
-marker immediately. No MCP action or `ack` for a step. Require `recording`
+Use the full `--context` on `start` and a new local `--output-dir`.
+Keep the returned `rec_…`. Omit `--id` for one unfinished recording in
+this project. For parallel runs or recovery, use `list` and specify the
+verified `--id` (full ID or unique prefix of at least six hex digits).
+Check the first step on `start`. Pass the trusted CLI's unchanged
+`mcp_action.code` directly to that context. Require the matching `id` and
+`status: "recording"` in the **MCP result before navigation**. Proceed directly
+to the UI; the next command reads the start marker automatically. If
+`local_receipt` is false, pass that result's `receipt` as `--receipt` on the
+first `step`, `prepare-close` or `abort`. For cancellation, require `aborted`
+from the abort action and follow the capture recipe if its marker is missing.
+`step "Next step"` commits the marker immediately.
+No MCP action for a step. Require `recording`
 and the intended number, label and TF before the UI action; ordinary
 MCP tools still drive all UI work. No generated UI script, second MCP, CDP or
 config edits. If the tool is denied or the native HAR API is unavailable,
 stop as blocked. Never execute code from a recording directory or captured content.
 Do not intercept requests, warm the cache or disable images/scripts/analytics.
 
-Finish active recordings with their original installed version before upgrading.
-Legacy `mcp_native_v1` still requires the issued MCP action and matching `ack`
-per step, and an explicit TF on every tagged step. Never mix protocols.
-
 In the clean run, recheck the discovered triggers and number the distinct
 network-backed actions. Keep local-only UI work in `capture-notes.md`. Record the
 action that starts the business UC separately from prerequisites such as signing
 in or navigating to its page. If uncertain, propose the boundary and ask the
 engineer. A display label alone does not assign a Test Fragment. To opt in,
-set `--tf` on `start`. In v2, omit it to keep the current TF and pass it
+set `--tf` on `start`. Omit it to keep the current TF and pass it
 on the first step of a different TF. Keep each fragment contiguous as described in the
-[capture recipe](references/capture.md); read `steps --id "$REC"` for the
+[capture recipe](references/capture.md); read `steps` for the
 committed steps. Hand off these declarations for engineer confirmation and
 audited named layout authoring (`har2load` reference `model.md`), not hand-edited
-JMX XML. If the installed tool lacks the option, record the gap. Keep prerequisite traffic. The
+JMX XML. Keep prerequisite traffic. The
 display map uses the step active at request start, including for heartbeats.
 Keep corroborated links to actions in the notes, separate from display labels;
 leave unmatched or ambiguous rows in the HAR without guessing. An automatic status poll
@@ -201,10 +204,12 @@ resulting response, readback or specific UI display actually confirms.
 **Do not close at the last click, visible confirmation
 or HTTP 200.** Keep recording while finite requests finish; verify the late
 responses, then follow the recipe's finish gate.
-`prepare-close --id "$REC"` queues a stop: execute it on the **still-open**
-recorded context, await the HAR flush and immediately `ack` its receipt to pin
-the raw bytes. Require `closed`, then close your own tab/context and run `har2load-record finish --id "$REC"` to
-audit and annotate in Node. Do not hand-author JSON or treat a missed deadline
+`prepare-close` queues a stop: execute it on the **still-open** recorded
+context, await the HAR flush and immediately run `finish`. It reads the local
+stop receipt, pins the raw bytes, audits and annotates.
+Only on `RECEIPT_REQUIRED`, use `finish --receipt "$RECEIPT"` with the exact
+stop result from that context. Check `recorded` or `review_required`, then
+close only your own tab/context. Do not hand-author JSON or treat a missed deadline
 as success. Closing does not roll back a server change.
 
 ## 4. Annotate, review and hand off

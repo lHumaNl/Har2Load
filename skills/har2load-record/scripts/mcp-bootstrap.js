@@ -3,16 +3,15 @@ async page => {
   // BrowserContext, not a document or a tool call's short-lived global object.
   const key = Symbol.for('har2load.record.mcp.v1');
   const maxRequests = 65_536;
-  const maxSteps = 4096;
   const operationTimeoutMs = 60_000;
   const unavailable = () => new Error('CAPTURE_UNAVAILABLE');
   const check = value => { if (!value) throw unavailable(); };
 
-  async function bounded(work) {
+  async function bounded(work, timeoutMs = operationTimeoutMs) {
     let timer;
     try {
       const expiry = new Promise((_, reject) => {
-        timer = setTimeout(() => reject(unavailable()), operationTimeoutMs);
+        timer = setTimeout(() => reject(unavailable()), timeoutMs);
       });
       return await Promise.race([expiry, work()]);
     } finally { clearTimeout(timer); }
@@ -40,7 +39,7 @@ async page => {
     open = 0;
     failed = 0;
     lastAt = 0;
-    stepTimes = new Map();
+    mode = 'mcp_native_v2';
 
     constructor(context) {
       check(typeof globalThis.crypto?.randomUUID === 'function');
@@ -142,11 +141,19 @@ async page => {
       Object.assign(this, { id, startNonce: nonce, raw });
       try {
         await bounded(() => this.begin());
-        check(this.live() && !this.invalid);
-        this.lastStepAt = this.startedAt;
-        this.stepTimes.set(nonce, this.startedAt); // Start also opens the first step.
-        this.phase = 'active';
-        return this.startReceipt = `h2l1:${nonce}:start:${this.startedAt}`;
+        const receipt = `h2l1:${nonce}:start:${this.startedAt}`;
+        // Keep start revocable until the marker can become visible. Once
+        // committed, later faults invalidate the capture, not the start event.
+        const commit = () => {
+          check(this.phase === 'starting' && this.live() && !this.invalid);
+          this.phase = 'active';
+          this.startReceipt = receipt;
+        };
+        const saved = await this.publishReceipt('start',receipt,commit);
+        if (!this.startReceipt) commit(); // No writer: return the explicit receipt.
+        // The marker proves acquisition, not that the tab survived its export.
+        check(this.phase === 'active' && this.owned && this.live() && !this.invalid);
+        return this.startResult = {id,status:'recording',local_receipt:saved,receipt};
       } catch {
         this.invalid = true;
         this.phase = 'failed';
@@ -176,31 +183,14 @@ async page => {
       await this.ctx.tracing.stopHar();
     }
 
-    nextBoundaryAt() {
-      try {
-        const at = this.clock();
-        check(!this.invalid && at > this.lastStepAt);
-        return at;
-      } catch { this.invalid = true; throw unavailable(); }
-    }
-
-    step(nonce) {
-      check(this.phase === 'active' && this.owned && !this.invalid && nonce !== this.startNonce);
-      if (!this.stepTimes.has(nonce)) {
-        check(this.stepTimes.size < maxSteps);
-        this.lastStepAt = this.nextBoundaryAt();
-        this.stepTimes.set(nonce, this.lastStepAt);
-      }
-      return `h2l1:${nonce}:step:${this.stepTimes.get(nonce)}`;
-    }
-
     boundary() {
-      const at = this.nextBoundaryAt();
+      const at = this.clock();
+      check(!this.invalid && at > this.startedAt);
       return `${at}:${this.total}:${this.open}:${this.failed}`;
     }
 
     async finish({ op, nonce }) {
-      check(this.phase === 'active' && this.owned && !this.stepTimes.has(nonce));
+      check(this.phase === 'active' && this.owned && nonce !== this.startNonce);
       const stopping = op === 'stop';
       let suffix = '';
       if (stopping) {
@@ -211,6 +201,47 @@ async page => {
       return this.flush(op, nonce, suffix);
     }
 
+    async publishReceipt(op, receipt, commit) {
+      let active = true;
+      try { return await bounded(() => this.saveReceipt(op,receipt,() => active,commit),5000); }
+      catch { return false; } // The exact MCP receipt remains usable.
+      finally { active = false; }
+    }
+
+    // Stock MCP has no general file writer. Only after the native action succeeds,
+    // export one synthetic marker from a disposable, offline, page-free context.
+    // Never call storageState on the recorded context or open a page for this.
+    async saveReceipt(op, receipt, allowed, commit) {
+      check(['start','stop','abort'].includes(op));
+      const native = /(?:^|[\\/])(native-[a-f0-9]{32}\.har)$/.exec(this.raw)?.[1];
+      if (!native || !this.browser.newContext || !crypto.subtle) return false;
+      const cookie = {
+        name: `h2l_${op}_${crypto.randomUUID().replaceAll('-', '')}`,
+        value: receipt, domain: 'receipt.invalid', path: '/',
+        expires: -1, httpOnly: true, secure: true, sameSite: 'Strict',
+      };
+      const existing = new Set(this.browser.contexts());
+      const writer = await this.browser.newContext({offline:true,storageState:{cookies:[cookie],origins:[]}});
+      check(writer !== this.ctx && !existing.has(writer));
+      try {
+        check(allowed() && !writer.pages().length);
+        const state = await writer.storageState();
+        check(state.cookies.length === 1 && !state.origins.length &&
+          Object.keys(state).length === 2 && Object.keys(state.cookies[0]).length === Object.keys(cookie).length &&
+          Object.keys(cookie).every(k => state.cookies[0][k] === cookie[k]));
+        // The fresh random cookie name makes each destination unpredictable.
+        // Bind the exact exported bytes to this capture, not just its counters.
+        const data = JSON.stringify([this.token,this.id,native,JSON.stringify(state,null,2)]);
+        const hash = await crypto.subtle.digest('SHA-256',new TextEncoder().encode(data));
+        const hex = Array.from(new Uint8Array(hash),n=>n.toString(16).padStart(2,'0')).join('');
+        const path = `${this.raw.slice(0,-native.length)}.h2l-${op}-${hex}.json`;
+        check(allowed() && !writer.pages().length);
+        commit?.();
+        const saved = await writer.storageState({path});
+        return JSON.stringify(saved) === JSON.stringify(state);
+      } finally { await writer.close(); }
+    }
+
     async flush(op, nonce, suffix) {
       try {
         await bounded(() => this.stopOwned());
@@ -219,9 +250,12 @@ async page => {
         this.phase = 'done';
         this.finalNonce = nonce;
         this.finalOp = op;
-        return this.finalReceipt = `h2l1:${nonce}:${op}${suffix}`;
+        this.finalReceipt = `h2l1:${nonce}:${op}${suffix}`;
       } catch { this.phase = 'failed'; throw unavailable(); }
       finally { this.detach(); }
+      const saved = await this.publishReceipt(op,this.finalReceipt);
+      return this.finalResult = op === 'stop' ? this.finalReceipt :
+        {id:this.id,status:'aborted',local_receipt:saved,receipt:this.finalReceipt};
     }
 
     async action(caller, args) {
@@ -229,13 +263,17 @@ async page => {
       check(this.token === context && this.live() && caller.context() === this.ctx);
       if (this.phase === 'ready' && op === 'start' && caller === this.tab) return this.start(args);
       check(id === this.id);
-      if (op === 'step') { check(raw === undefined); return this.step(nonce); }
       if (op === 'start') {
         check(this.phase === 'active' && !this.invalid && nonce === this.startNonce && raw === this.raw);
-        return this.startReceipt;
+        check(this.startResult);
+        return this.startResult;
       }
-      if (this.phase === 'done' && op === this.finalOp && nonce === this.finalNonce) return this.finalReceipt;
+      if (this.phase === 'done' && op === this.finalOp && nonce === this.finalNonce) {
+        check(this.finalResult);
+        return this.finalResult;
+      }
       check(op === 'stop' || op === 'abort');
+      check(this.startResult);
       return this.finish(args);
     }
   }
@@ -248,6 +286,7 @@ async page => {
       try { capture.watch(); }
       catch { capture.invalid = true; capture.detach(); throw unavailable(); }
     }
+    check(ctx[key].mode === 'mcp_native_v2');
     return await ctx[key].discover(page);
   } catch { throw unavailable(); }
 }

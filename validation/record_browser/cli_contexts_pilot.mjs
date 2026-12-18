@@ -45,7 +45,6 @@ const scenario = 'Parallel checkout';
 const unsafeTool = 'browser_run_code_unsafe';
 const receipts = {
   start: /^h2l1:[a-f0-9]{32}:start:[1-9]\d*$/,
-  step: /^h2l1:[a-f0-9]{32}:step:[1-9]\d*$/,
   stop: /^h2l1:[a-f0-9]{32}:stop:[1-9]\d*:2:0:0$/, // Two completed requests per clean fixture.
   abort: /^h2l1:[a-f0-9]{32}:abort$/,
 };
@@ -114,40 +113,43 @@ async function tool(f, name, args) {
   if (r.isError) { await save(join(f.dir, 'tool-error.json'), r); throw Error(`${name} returned error`); }
   return r.content.filter(x => x.type === 'text').map(x => x.text).join('\n');
 }
-async function hostResult(f, args, pattern) {
+async function hostResult(f, args) {
   const text = await tool(f, unsafeTool, args);
   // Only the leading host Result is authoritative; never mine page text or echoed source.
-  const match = /^### Result\n("[^"\r\n]*")(?=\n### |$)/.exec(text);
-  check(match, 'missing scalar host result');
-  const value = JSON.parse(match[1]);
-  assert.match(value, pattern);
-  return value;
+  const match = /^### Result\n([^\r\n]+)(?=\n### |$)/.exec(text);
+  check(match, 'missing host result');
+  return JSON.parse(match[1]);
 }
 async function blank(f, filename) {
-  return hostResult(f, { filename }, /^ctx_[a-f0-9]{32}$/);
+  const context = await hostResult(f, { filename });
+  assert.match(context, /^ctx_[a-f0-9]{32}$/);
+  return context;
 }
-async function acknowledge(f, pending, op, status, step) {
+async function perform(f, pending, op) {
   assert.deepEqual([pending.context, pending.id, pending.scenario, pending.status],
     [f.context, f.id, scenario, `awaiting_${op}`]);
   const action = pending.mcp_action;
   assert.deepEqual(Object.keys(action).sort(), ['code', 'sha256', 'tool']);
   assert.equal(action.tool, unsafeTool);
   assert.equal(sha(action.code), action.sha256);
-  const receipt = await hostResult(f, { code: action.code }, receipts[op]);
-  const ack = await cli(['ack', '--id', f.id, '--receipt', receipt]);
-  assert.deepEqual([ack.context, ack.id, ack.scenario, ack.status, ack.step_number, ack.step_label],
-    [f.context, f.id, scenario, status, step, f.labels[step - 1]]);
+  const result = await hostResult(f, { code: action.code });
+  if (op !== 'stop') assert.deepEqual([result.id, result.status, result.local_receipt],
+    [f.id, op === 'start' ? 'recording' : 'aborted', true]);
+  const receipt = op === 'stop' ? result : result.receipt;
+  assert.match(receipt, receipts[op]);
   return receipt;
 }
 async function start(f) {
   const pending = await cli(['start', '--context', f.context, '--output-dir', f.output, scenario, '--step', f.labels[0]]);
   assert.match(pending.id, /^rec_[a-f0-9]{32}$/);
   f.id = pending.id;
-  await acknowledge(f, pending, 'start', 'recording', 1);
+  await perform(f, pending, 'start');
 }
 async function mark(f) {
-  const pending = await cli(['step', '--id', f.id, f.labels[1]]);
-  await acknowledge(f, pending, 'step', 'recording', 2);
+  const marked = await cli(['step', '--id', f.id, f.labels[1]]);
+  assert.deepEqual([marked.context, marked.id, marked.scenario, marked.status, marked.step_number, marked.step_label],
+    [f.context, f.id, scenario, 'recording', 2, f.labels[1]]);
+  assert.equal(marked.mcp_action, undefined);
 }
 async function navigate(f) {
   await tool(f, 'browser_navigate', { url: `${f.origin}/` });
@@ -228,20 +230,21 @@ async function abortControl(f, bootstrap) {
   check(pair.every(other => other.context !== control.context), 'expected fresh abort context');
   await start(control);
   const pending = await cli(['abort', '--id', control.id]);
-  const receipt = await acknowledge(control, pending, 'abort', 'aborted', 1);
+  const receipt = await perform(control, pending, 'abort');
   await tool(control, 'browser_close', {});
-  const refusal = await cli(['finish', '--id', control.id], 'MCP_STOP_ACK_REQUIRED');
+  assert.equal((await cli(['status', '--id', control.id])).status,'aborted');
+  const refusal = await cli(['finish', '--id', control.id], 'MCP_STOP_REQUIRED');
   await assert.rejects(lstat(join(control.output, 'manifest.json')), { code: 'ENOENT' });
   return { id: control.id, context: control.context, receipt, finish_error: refusal.error };
 }
 async function finalize(f) {
   await gate(f);
   const pending = await cli(['prepare-close', '--id', f.id]);
-  await cli(['finish', '--id', f.id], 'MCP_STOP_ACK_REQUIRED');
-  f.stopReceipt = await acknowledge(f, pending, 'stop', 'closed', 2);
-  const seal = await closeSeal(f); // Pinned at stop ACK, not at browser_close or finish.
-  await tool(f, 'browser_close', {});
+  await cli(['finish', '--id', f.id], 'RECEIPT_REQUIRED');
+  f.stopReceipt = await perform(f, pending, 'stop');
   const finish = await cli(['finish', '--id', f.id]);
+  const seal = await closeSeal(f);
+  await tool(f, 'browser_close', {});
   const checked = await verify(f, finish);
   assert.deepEqual(await cli(['finish', '--id', f.id]), finish);
   assert.deepEqual(await closeSeal(f), seal);
@@ -271,7 +274,7 @@ try {
   check(starts.length === 2 && Math.max(...starts.map(c => c.began)) < Math.min(...starts.map(c => c.ended)),
     'distinct-context CLI processes must overlap');
   assert.notEqual(a.id, b.id);
-  await cli(['finish', '--id', b.id], 'MCP_STOP_ACK_REQUIRED');
+  await cli(['finish', '--id', b.id], 'MCP_STOP_REQUIRED');
   await listing([[a, 1, 'recording'], [b, 1, 'recording']]);
   await navigate(a);
   await mark(a);

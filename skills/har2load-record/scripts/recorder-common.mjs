@@ -3,14 +3,14 @@ import { createHash } from 'node:crypto';
 export const MiB = 1024 * 1024;
 export const MAX_STEPS = 4096;
 export const MAX_REQUESTS = 65536;
-export const CLI_STEPS_MODE = 'mcp_native_v2';
-export const CLI_STEPS_CLOCK = 'mcp_start_stop_cli_steps_v1';
+export const RECORDING_PROFILE = Object.freeze({
+  mode:'mcp_native_v2',
+  clock_policy:'mcp_start_stop_cli_steps_v1',
+  capture_identity_policy:'project_export_at_stop_ack_v1',
+});
 
 export function validRecorderMode(state) {
-  if (state?.mode === CLI_STEPS_MODE)
-    return state.clock_policy === CLI_STEPS_CLOCK && state.status !== 'awaiting_step';
-  return state?.mode === 'mcp_native_v1' &&
-    (state.clock_policy === undefined || state.clock_policy === 'mcp_observed_boundaries_v1');
+  return Object.entries(RECORDING_PROFILE).every(([key,value]) => state?.[key] === value);
 }
 export const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 export const json = value => Buffer.from(`${JSON.stringify(value)}\n`);
@@ -39,7 +39,7 @@ function tfSequenceError(steps) {
   return null;
 }
 
-// first_tf pins opt-in before the first receipt. No field is added to legacy journals.
+// first_tf pins opt-in before the first receipt.
 export function validTfSequence({ first_tf, steps }) {
   if (first_tf === undefined) return steps.every(step => step.tf === undefined);
   if (!validTf(first_tf) || (steps.length && steps[0].tf !== first_tf)) return false;
@@ -49,7 +49,6 @@ export function validTfSequence({ first_tf, steps }) {
 export function checkNextTf(state, tf) {
   if (state.first_tf === undefined && tf === undefined) return;
   if (state.first_tf === undefined) throw new Error('UNTAGGED_RECORDING');
-  if (tf === undefined) throw new Error('TF_REQUIRED');
   const error = tfSequenceError([...state.steps, { tf }]);
   if (error) throw new Error(error);
 }

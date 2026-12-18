@@ -21,7 +21,7 @@ function localRawFile(raw) {
 }
 
 export function renderMcpAction({ op, context, id, raw, nonce }) {
-  check(['start', 'step', 'stop', 'abort'].includes(op));
+  check(['start', 'stop', 'abort'].includes(op));
   check(matches(context, contextId, 36) && matches(id, recordingId, 36) && matches(nonce, operationNonce, 32));
   check(op === 'start' ? localRawFile(raw) : raw === undefined);
   const data = JSON.stringify({ op, context, id, nonce, raw });

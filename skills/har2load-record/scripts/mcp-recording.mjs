@@ -2,20 +2,19 @@
 // Neither side invents a successful operation on behalf of the other.
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
-import { CLI_STEPS_CLOCK, CLI_STEPS_MODE, MAX_REQUESTS, MAX_STEPS, MiB, checkNextTf, digest,
+import { RECORDING_PROFILE, MAX_REQUESTS, MAX_STEPS, MiB, checkNextTf, digest,
   validLabel, validRecorderMode, validTf, validTfSequence } from './recorder-common.mjs';
 import { finishRecording, inspectStagedPublication } from './finish-recording.mjs';
 import { renderMcpAction } from './mcp-actions.mjs';
-import { createSession, listSessionIds, readChecked, replaceJournal, resolveSession,
+import { createSession, listSessionIds, readChecked, readLocalReceipt, replaceJournal, resolveSession,
   sealNativeRaw, withSessionLock, writeNew } from './mcp-store.mjs';
 
-const policy = 'project_export_at_stop_ack_v1';
 const file = 'state.json';
 const hex = () => randomBytes(16).toString('hex');
 const check = (v,code) => { if (!v) throw new Error(code); };
 const encode = value => Buffer.from(JSON.stringify(value));
 const time = v => Number.isSafeInteger(v) && v > 0 && v <= 8_640_000_000_000_000;
-const awaiting = {start:'awaiting_start',step:'awaiting_step',stop:'awaiting_stop',abort:'awaiting_abort'};
+const awaiting = {start:'awaiting_start',stop:'awaiting_stop',abort:'awaiting_abort'};
 const pending = state => Object.values(awaiting).includes(state.status);
 const tagged = tf => tf == null ? {} : {tf};
 const DEFAULT_PAGE = 50, MAX_PAGE = 100;
@@ -25,10 +24,7 @@ function validTicket(s) {
   check(s.ticket && Object.hasOwn(awaiting,s.ticket.op) &&
     awaiting[s.ticket.op] === s.status && /^[a-f0-9]{32}$/.test(s.ticket.nonce) &&
     /^[a-f0-9]{64}$/.test(s.ticket.sha256) && time(s.ticket.at),'INVALID_MCP_TICKET');
-  if (s.status !== 'awaiting_step') return check(s.ticket.tf === undefined,'INVALID_MCP_TICKET');
-  check(validLabel(s.ticket.label) && s.steps.length < MAX_STEPS &&
-    !s.steps.some(x=>x.label === s.ticket.label),'INVALID_MCP_TICKET');
-  checkNextTf(s,s.ticket.tf);
+  check(s.ticket.tf === undefined && s.ticket.label === undefined,'INVALID_MCP_TICKET');
 }
 
 function valid(session,s) {
@@ -61,11 +57,16 @@ function actionCode(session,s,op,nonce) {
     ...(op === 'start' ? {raw:join(session.dir,s.native_name)} : {})});
 }
 
-function makeTicket(session,s,op,label,tf) {
+function makeTicket(session,s,op) {
   const nonce = hex();
-  s.ticket = {op,nonce,sha256:digest(actionCode(session,s,op,nonce)),at:Date.now(),
-    ...(op === 'step' ? {label,...tagged(tf)} : {})};
+  s.ticket = {op,nonce,sha256:digest(actionCode(session,s,op,nonce)),at:Date.now()};
   s.status = awaiting[op];
+}
+
+function issuedCode(session,s) {
+  const code = actionCode(session,s,s.ticket.op,s.ticket.nonce);
+  check(digest(code) === s.ticket.sha256,'MCP_ACTION_CHANGED');
+  return code;
 }
 
 async function publishedManifest(dir, s) {
@@ -91,8 +92,7 @@ async function view(session,s) {
   if (pending(s)) {
     // Generate from the installed template and validated scalar arguments.
     // Never use program text (including old *.mcp.js files) from the output directory.
-    const code = actionCode(session,s,s.ticket.op,s.ticket.nonce);
-    check(digest(code) === s.ticket.sha256,'MCP_ACTION_CHANGED');
+    const code = issuedCode(session,s);
     result.mcp_action = {tool:'browser_run_code_unsafe',code,sha256:s.ticket.sha256};
   }
   if (s.status === 'closed') {
@@ -112,10 +112,10 @@ export async function beginMcp(context,output,scenario,label,tf) {
   const created = await createSession(output,context);
   const session = {...created,context};
   return withSessionLock(session.dir,async () => {
-    const s = {mode:CLI_STEPS_MODE,context,id:session.id,directory:session.dir,scenario,first_label:label,
+    const s = {...RECORDING_PROFILE,context,id:session.id,directory:session.dir,scenario,first_label:label,
       ...(tf === undefined ? {} : {first_tf:tf}),
       native_name:`native-${hex()}.har`,steps:[],closed_at:null,close_prepared:false,
-      capture_identity_policy:policy,clock_policy:CLI_STEPS_CLOCK,last_receipt:null};
+      last_receipt:null};
     makeTicket(session,s,'start');
     await save(session,s,true);
     return view(session,s);
@@ -126,37 +126,61 @@ function parseReceipt(s,value) {
   check(typeof value === 'string' && value.length < 200,'INVALID_MCP_RECEIPT');
   const [tag,nonce,op,...fields] = value.split(':');
   check(pending(s) && tag === 'h2l1' && nonce === s.ticket.nonce && op === s.ticket.op,'MCP_RECEIPT_MISMATCH');
-  check(fields.length === ({start:1,step:1,stop:4,abort:0})[op] &&
+  check(fields.length === ({start:1,stop:4,abort:0})[op] &&
     fields.every(f=>/^(0|[1-9]\d*)$/.test(f) && String(Number(f)) === f),'INVALID_MCP_RECEIPT');
   const [at,count,pendingCount,failed] = fields.map(Number);
   if (op !== 'abort') check(time(at) && at >= s.ticket.at && at <= Date.now(),'CLOCK_CONFLICT');
-  if (op === 'step') check(at > s.steps.at(-1).at,'CLOCK_CONFLICT');
+  // A failed request has already left the pending set.
   if (op === 'stop') check(at > s.steps.at(-1).at && count <= MAX_REQUESTS &&
-    pendingCount <= count && failed <= count,'INVALID_MCP_RECEIPT');
+    pendingCount + failed <= count,'INVALID_MCP_RECEIPT');
   return {op,at,count,pendingCount,failed};
 }
 
-async function acknowledge(session,s,value) {
-  if (!pending(s) && s.last_receipt === value) return view(session,s);
-  const receipt = parseReceipt(s,value);
-  await view(session,s); // Recheck the issued action even if its output looks plausible.
-  if (receipt.op === 'start' || receipt.op === 'step') {
-    const {label,tf} = proposal(s);
-    s.steps.push({label,at:receipt.at,...tagged(tf)});
+function matchingReceipt(session,s,value,required=true) {
+  issuedCode(session,s);
+  if (value !== undefined) return {...parseReceipt(s,value),value};
+  try {
+    value = readLocalReceipt(session,s.native_name,s.ticket.op);
+    return {...parseReceipt(s,value),value};
+  } catch {
+    if (required) throw new Error('RECEIPT_REQUIRED');
+    return null;
+  }
+}
+
+// The marker is part of the durable journal. Reads project it without writes;
+// a mutation folds the start into the same locked save as the requested change.
+function observeLifecycle(session,s,value,required=false) {
+  if (s.status !== awaiting.start && s.status !== awaiting.abort) return s;
+  const receipt = matchingReceipt(session,s,value,required);
+  if (!receipt) return s;
+  if (receipt.op === 'start') {
+    s.steps.push({label:s.first_label,at:receipt.at,...tagged(s.first_tf)});
     s.status = 'recording';
-  } else if (receipt.op === 'stop') {
-    const pin = await sealNativeRaw(session.dir,s.native_name);
-    Object.assign(s,pin,{status:'closed',closed_at:receipt.at,close_prepared:true,
-      request_count:receipt.count,pending_count:receipt.pendingCount,failed_count:receipt.failed});
   } else s.status = 'aborted';
-  s.ticket = null; s.last_receipt = value;
+  s.ticket = null;
+  s.last_receipt = receipt.value;
+  return s;
+}
+
+async function sealStop(session,s,value) {
+  if (s.status === 'closed') {
+    check(value === undefined || (value === s.last_receipt && value.split(':')[2] === 'stop'),
+      'MCP_RECEIPT_MISMATCH');
+    return s;
+  }
+  check(s.status === awaiting.stop,'MCP_STOP_REQUIRED');
+  const receipt = matchingReceipt(session,s,value);
+  const pin = await sealNativeRaw(session.dir,s.native_name);
+  Object.assign(s,pin,{status:'closed',closed_at:receipt.at,close_prepared:true,
+    request_count:receipt.count,pending_count:receipt.pendingCount,failed_count:receipt.failed,
+    ticket:null,last_receipt:receipt.value});
   await save(session,s);
-  return view(session,s);
+  return s;
 }
 
 function proposal(s) {
   if (s.status === awaiting.start) return {number:1,label:s.first_label,tf:s.first_tf ?? null};
-  if (s.status === awaiting.step) return {number:s.steps.length+1,label:s.ticket.label,tf:s.ticket.tf ?? null};
   return null;
 }
 
@@ -176,68 +200,101 @@ function stepsView(s,arg) {
     current:total ? row(total-1) : null,pending:proposal(s)};
 }
 
-async function requestAction(session,s,op,value,tf) {
-  const action = op === 'prepare-close' ? 'stop' : op === 'abort' || op === 'step' ? op : null;
-  check(action,'INVALID_ARGUMENTS');
-  if (s.status === awaiting[action]) {
-    check(op !== 'step' || (value === s.ticket.label && tf === s.ticket.tf),'DIFFERENT_PENDING_STEP');
-    return view(session,s);
-  }
-  check(s.status === 'recording' || (op === 'abort' && s.status === 'awaiting_step'),'NOT_RECORDING');
-  if (op === 'step') {
-    const current = s.steps.at(-1);
-    if (s.mode === CLI_STEPS_MODE) {
-      if (tf === undefined) tf = current.tf;
-      // Lost CLI reply: do not move the boundary or append the same step twice.
-      if (s.steps.length > 1 && current.label === value && current.tf === tf)
-        return view(session,s);
-    }
-    check(validLabel(value) && s.steps.length < MAX_STEPS && !s.steps.some(x=>x.label === value),'INVALID_ARGUMENTS');
-    checkNextTf(s,tf);
-    if (s.mode === CLI_STEPS_MODE) {
-      // One shared-clock marker ends the previous interval and opens this one.
-      // No browser operation was issued, so no receipt is required or synthesized.
-      const at = Date.now();
-      check(time(at) && at > current.at,'CLOCK_CONFLICT');
-      s.steps.push({label:value,at,...tagged(tf)});
-      s.last_receipt = null;
-      await save(session,s);
-      return view(session,s);
-    }
-  }
-  makeTicket(session,s,action,value,tf);
-  if (action === 'stop' && s.mode === CLI_STEPS_MODE)
-    check(s.ticket.at > s.steps.at(-1).at,'CLOCK_CONFLICT');
+async function markStep(session,s,label,tf) {
+  check(s.status === 'recording','NOT_RECORDING');
+  const current = s.steps.at(-1);
+  if (tf === undefined) tf = current.tf;
+  // Lost CLI reply: do not move the boundary or append the same step twice.
+  if (s.steps.length > 1 && current.label === label && current.tf === tf) return view(session,s);
+  check(validLabel(label) && s.steps.length < MAX_STEPS && !s.steps.some(x=>x.label === label),'INVALID_ARGUMENTS');
+  checkNextTf(s,tf);
+  const at = Date.now();
+  check(time(at) && at > current.at,'CLOCK_CONFLICT');
+  s.steps.push({label,at,...tagged(tf)});
+  s.last_receipt = null;
+  await save(session,s);
+  return view(session,s);
+}
+
+async function requestClose(session,s,op) {
+  check(op === 'prepare-close' || op === 'abort','INVALID_ARGUMENTS');
+  const action = op === 'prepare-close' ? 'stop' : 'abort';
+  if (s.status === awaiting[action]) return view(session,s);
+  check(s.status === 'recording','NOT_RECORDING');
+  makeTicket(session,s,action);
+  if (action === 'stop') check(s.ticket.at > s.steps.at(-1).at,'CLOCK_CONFLICT');
   await save(session,s);
   return view(session,s);
 }
 
 export async function mcpCommand(session,op,arg,value) {
-  if (op === 'steps') return stepsView(await load(session),arg);
-  if (op === 'status') return view(session,await load(session));
+  if (op === 'steps' || op === 'status') {
+    const s = observeLifecycle(session,await load(session));
+    return op === 'steps' ? stepsView(s,arg) : view(session,s);
+  }
   if (op === 'finish') {
-    const s = await load(session);
-    check(s.status === 'closed','MCP_STOP_ACK_REQUIRED');
+    let s = await load(session);
+    if (s.status === awaiting.stop || arg.receipt !== undefined) {
+      s = await withSessionLock(session.dir,async () => sealStop(session,await load(session),arg.receipt));
+    }
+    check(s.status === 'closed','MCP_STOP_REQUIRED');
     return finishRecording(session.dir,s);
   }
   return withSessionLock(session.dir,async () => {
     const s = await load(session);
-    return op === 'ack' ? acknowledge(session,s,arg.receipt) : requestAction(session,s,op,value,arg.tf);
+    if (op === 'abort' && s.status === awaiting.abort) {
+      observeLifecycle(session,s,arg.receipt);
+      if (s.status === 'aborted') await save(session,s);
+      return view(session,s);
+    }
+    if (op === 'abort' && s.status === 'aborted') {
+      check(arg.receipt === undefined || arg.receipt === s.last_receipt,'MCP_RECEIPT_MISMATCH');
+      return view(session,s);
+    }
+    if (s.status === awaiting.start) observeLifecycle(session,s,arg.receipt,true);
+    else check(arg.receipt === undefined,'MCP_RECEIPT_MISMATCH');
+    if (op === 'step') return markStep(session,s,value,arg.tf);
+    return requestClose(session,s,op);
   });
 }
 
-export { resolveSession };
-export async function listMcp() {
+export async function listMcp(ids = listSessionIds()) {
   const recordings = [];
   let skipped = 0;
-  for (const id of await listSessionIds()) {
+  for (const id of ids) {
     try {
       const session = await resolveSession(id);
-      const row = await view(session,await load(session));
+      const row = await view(session,observeLifecycle(session,await load(session)));
       delete row.mcp_action;
       recordings.push(row);
     }
     catch { skipped++; }
   }
   return {recordings,skipped};
+}
+
+function uniqueId(ids,missing) {
+  check(ids.length,missing);
+  if (ids.length > 1) throw Object.assign(new Error('AMBIGUOUS_RECORDING'),{candidates:ids});
+  return ids[0];
+}
+
+export async function selectSession(op,selector) {
+  let id = selector;
+  if (!id) {
+    const ids = listSessionIds(true);
+    const {recordings,skipped} = await listMcp(ids);
+    check(!skipped && ids.join() === listSessionIds(true).join(),'INCOMPLETE_RECORDING_INDEX');
+    // Count unfinished journals across all phases, not just those accepting op.
+    // Otherwise an abort could target the wrong session during another start.
+    const active = recordings.filter(r => pending(r) || r.status === 'recording' || r.status === 'closed');
+    const retry = !active.length && ids.length === 1 && ['status','steps','finish','abort'].includes(op);
+    id = uniqueId(retry ? ids : active.map(r => r.id),'NO_ACTIVE_RECORDING');
+  } else if (id.length < 36) {
+    // Match historical IDs too: finishing a session must not retarget a prefix.
+    id = uniqueId(listSessionIds(true).filter(name => name.startsWith(selector)),'UNKNOWN_RECORDING');
+  }
+  const session = resolveSession(id);
+  check(session,'UNKNOWN_RECORDING');
+  return session;
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, webcrypto } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { link, mkdir, mkdtemp, opendir, readFile, readdir, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -44,6 +44,116 @@ async function sealedFixture(t, mapped) {
   return { dir, cli, args: ['--id', id] };
 }
 
+test('one project session needs no id, including stop, combined finish and verified retry', async t => {
+  const {dir,cli} = await recoveryCli(t);
+  assert.deepEqual(await cli(2,'status'),{error:'NO_ACTIVE_RECORDING'});
+  assert.deepEqual(await readdir(dirname(dir)),[]);
+  const journal = join(dir,'state.json');
+  const ctx = `ctx_${'c'.repeat(32)}`;
+  const {id} = await cli(0,'start','--context',ctx,'--output-dir',dir,'Rooms','--step','Login','--tf','TF_Auth');
+  assert.equal((await cli(0,'status')).id,id);
+  const {ticket} = await json(journal);
+  const start = `h2l1:${ticket.nonce}:start:${ticket.at}`;
+  assert.equal((await cli(2,'ack')).error,'UNKNOWN_COMMAND');
+  const missingStart = await cli(2,'step','Confirm');
+  assert.equal(missingStart.error,'RECEIPT_REQUIRED');
+  assert.match(missingStart.hint,/step.*--receipt/);
+  assert.deepEqual((await json(journal)).ticket,ticket);
+  assert.equal((await cli(2,'finish','--receipt',start)).error,'MCP_STOP_REQUIRED');
+  assert.equal((await cli(0,'step','Confirm','--receipt',start)).step_tf,'TF_Auth');
+  assert.equal((await cli(0,'steps')).current.label,'Confirm');
+  assert.equal((await cli(0,'prepare-close')).status,'awaiting_stop');
+  const s = await json(journal);
+  const entries = s.steps.map(({at})=>({startedDateTime:new Date(at+1).toISOString(),
+    request:{method:'GET',url:'https://synthetic.invalid/'},response:{status:200,content:{size:2,text:'ok'}}}));
+  await writeFile(join(dir,s.native_name),JSON.stringify({log:{version:'1.2',entries}}));
+  const receipt = `h2l1:${s.ticket.nonce}:stop:${s.ticket.at}:2:0:0`;
+  const missing = await cli(2,'finish');
+  assert.equal(missing.error,'RECEIPT_REQUIRED');
+  assert.match(missing.hint,/finish --receipt/);
+  const impossible = receipt.replace(/:2:0:0$/,':2:2:1');
+  assert.equal((await cli(2,'finish','--receipt',impossible)).error,'INVALID_MCP_RECEIPT');
+  assert.deepEqual(await json(journal),s);
+  assert.deepEqual((await readdir(dir)).sort(),[s.native_name,'state.json']);
+  for (const args of [[],['--receipt',start],['--receipt',receipt.replace(':stop:',':abort:')]]) {
+    await cli(2,'finish',...args);
+    assert.deepEqual(await json(journal),s);
+    assert.deepEqual((await readdir(dir)).sort(),[s.native_name,'state.json']);
+  }
+  const m = await cli(0,'finish','--receipt',receipt);
+  assert.equal(m.status,'recorded');
+  assert.equal(m.id,id);
+  assert.deepEqual((await json(m.paths.tf_map)).steps.map(x=>x.tf),['TF_Auth','TF_Auth']);
+  assert.deepEqual(await cli(0,'finish'),m);
+  assert.deepEqual(await cli(0,'finish','--receipt',receipt),m);
+  assert.deepEqual(await cli(0,'finish','--id',id.slice(4,10)),m);
+  await cli(2,'finish','--receipt',start);
+  assert.deepEqual(await cli(2,'step','Again'),{error:'NO_ACTIVE_RECORDING'});
+  const next = await cli(0,'start','--context',`ctx_${'d'.repeat(32)}`,'--output-dir','next','New','--step','Open');
+  assert.equal((await cli(0,'status')).id,next.id);
+  assert.equal((await cli(0,'status','--id',id.slice(0,12))).id,id);
+});
+
+test('ambiguous selection never guesses, and short ids work for all live operations', async t => {
+  const {cli,dir} = await recoveryCli(t);
+  const start = async c => {
+    const {id} = await cli(0,'start','--context',`ctx_${c.repeat(32)}`,'--output-dir',c,'Same','--step','Open');
+    const state = () => json(join(dirname(dir),c,'state.json'));
+    const {ticket} = await state();
+    return {id,state,receipt:`h2l1:${ticket.nonce}:start:${ticket.at}`};
+  };
+  const a = await start('a'), b = await start('b');
+  const short = a.id.slice(4,16);
+  const before = [await a.state(),await b.state()];
+  for (const args of [['status'],['steps'],['step','Next'],['step','Next','--receipt',a.receipt],
+    ['prepare-close'],['abort'],['finish']]) {
+    const result = await cli(2,...args);
+    assert.equal(result.error,'AMBIGUOUS_RECORDING');
+    assert.deepEqual(result.candidates,[a.id,b.id].sort());
+    assert.match(result.hint,/--id/);
+  }
+  for (const id of ['','ab12f','rec_12345','ctx_012345','../bad','a'.repeat(33),'abcdef\n'])
+    assert.equal((await cli(2,'status','--id',id)).error,'INVALID_RECORDING_ID');
+  assert.deepEqual([await a.state(),await b.state()],before);
+  const cmd = (op,...args) => cli(0,op,'--id',short,...args);
+  assert.equal((await cmd('step','Second','--receipt',a.receipt)).id,a.id);
+  assert.equal((await cli(2,'abort')).error,'AMBIGUOUS_RECORDING');
+  assert.equal((await cmd('step','Second')).id,a.id);
+  assert.equal((await cmd('steps')).current.number,2);
+  assert.equal((await cmd('abort')).status,'awaiting_abort');
+  await cmd('abort','--receipt',`h2l1:${(await a.state()).ticket.nonce}:abort`);
+  assert.equal((await cli(0,'prepare-close','--receipt',b.receipt)).id,b.id);
+  assert.equal((await cli(0,'prepare-close','--id',b.id.slice(0,16))).id,b.id);
+  assert.equal((await cli(0,'prepare-close')).id,b.id);
+});
+
+test('abandon one session without id and refuse automatic selection on a partial index', async t => {
+  const {cli,dir} = await recoveryCli(t);
+  const {id} = await cli(0,'start','--context',`ctx_${'a'.repeat(32)}`,'--output-dir',dir,'Test','--step','Open');
+  const journal = join(dir,'state.json'), {ticket} = await json(journal);
+  assert.equal((await cli(0,'abort','--receipt',`h2l1:${ticket.nonce}:start:${ticket.at}`)).id,id);
+  const receipt = `h2l1:${(await json(journal)).ticket.nonce}:abort`;
+  assert.equal((await cli(0,'abort')).status,'awaiting_abort');
+  assert.equal((await json(journal)).status,'awaiting_abort');
+  assert.equal((await cli(0,'abort','--receipt',receipt)).status,'aborted');
+  assert.equal((await cli(0,'abort','--id',id,'--receipt',receipt)).status,'aborted');
+  const other = await cli(0,'start','--context',`ctx_${'b'.repeat(32)}`,'--output-dir','other','New','--step','One');
+  const second = await json(join(dirname(dir),'other','state.json'));
+  await writeFile(journal,'{}');
+  assert.equal((await cli(2,'status')).error,'INCOMPLETE_RECORDING_INDEX');
+  assert.equal((await cli(0,'status','--id',other.id)).id,other.id);
+  // An explicit Windows-friendly prefix checks index names but need not open old journals.
+  assert.equal((await cli(0,'step','Two','--id',other.id.slice(4,16),
+    '--receipt',`h2l1:${second.ticket.nonce}:start:${second.ticket.at}`)).id,other.id);
+  const root = join(dirname(dir),'.har2load-record-index');
+  const collision = other.id.slice(0,-1)+(other.id.endsWith('f')?'0':'f');
+  await writeFile(join(root,collision),'{}',{flag:'wx'});
+  assert.equal((await cli(2,'status','--id',other.id.slice(4,10))).error,'INCOMPLETE_RECORDING_INDEX');
+  await writeFile(join(root,`ctx_${'e'.repeat(32)}`),'invalid');
+  assert.equal((await cli(2,'status','--id',other.id.slice(4,10))).error,'AMBIGUOUS_RECORDING');
+  assert.equal((await cli(0,'status','--id',other.id.slice(4))).id,other.id);
+});
+
 async function lastStage(dir) {
   // Select *after* enumeration, not by the order we created the names. The
   // legitimate name must lie beyond the former cutoff on any filesystem.
@@ -74,7 +184,7 @@ test('POSIX discovery verifies an interrupted mapless commit beyond unrelated en
   const before = await readdir(f.dir);
   await assertVisible(f, 'closed');
   assert.deepEqual(await readdir(f.dir), before);
-  const m = await f.cli(3, 'finish', ...f.args), pending = await lastStage(f.dir);
+  const m = await f.cli(3, 'finish'), pending = await lastStage(f.dir);
   await link(manifest, pending);
   await assertVisible(f, 'review_required');
   assert.deepEqual(await f.cli(3, 'finish', ...f.args), m);
@@ -106,6 +216,27 @@ function browser(dir, name, clock) {
   let destination, exported;
   const context = new EventEmitter();
   const browser = Object.assign(new EventEmitter(), { isConnected: () => true });
+  browser.contexts = () => [context];
+  let writers = 0, closed = 0;
+  browser.newContext = async ({offline,storageState}) => {
+    writers++;
+    assert.ok(destination && offline && writers <= 2);
+    assert.equal(Boolean(exported),writers===2);
+    assert.equal(storageState.cookies.length,1);
+    assert.equal(storageState.cookies[0].domain,'receipt.invalid');
+    assert.equal(storageState.origins.length,0);
+    return {
+      pages: () => [],
+      async storageState({path}={}) {
+        if (path) {
+          assert.equal(dirname(path),dir);
+          await writeFile(path,JSON.stringify(storageState,null,2),{flag:'wx'});
+        }
+        return storageState;
+      },
+      async close() { closed++; },
+    };
+  };
   const page = Object.assign(new EventEmitter(), {
     context: () => context, url: () => 'about:blank', isClosed: () => false,
     frames: () => [{}], requests: async () => [], workers: () => [], evaluate: async () => true,
@@ -126,7 +257,7 @@ function browser(dir, name, clock) {
   return {
     async invoke(source, sha256) {
       if (sha256 !== undefined) assert.equal(digest(source), sha256);
-      const fn = runInNewContext(`(${source})`, { crypto: { randomUUID }, Date: { now: clock },
+      const fn = runInNewContext(`(${source})`, { crypto: webcrypto, TextEncoder, Date: { now: clock },
         setTimeout, clearTimeout });
       return fn(page);
     },
@@ -143,6 +274,7 @@ function browser(dir, name, clock) {
       };
     },
     bytes: () => exported,
+    writerCounts: () => [writers,closed],
   };
 }
 
@@ -170,11 +302,7 @@ test('two native MCP sessions publish independently, recover retries and reject 
     const mock = browser(dir, name, () => now);
     const context = await mock.invoke(await readFile(bootstrap));
     const first = await ok('start', '--context', context, '--output-dir', dir, name, '--step', `${name} open`);
-    if (name === 'east') {
-      const state = join(dir,'state.json');
-      await writeFile(state,JSON.stringify({...await json(state),mode:'mcp_native_v1',
-        clock_policy:'mcp_observed_boundaries_v1'}));
-    }
+    assert.equal(first.mode, 'mcp_native_v2');
     assert.equal(first.status, 'awaiting_start');
     assert.equal(first.context, context);
     const action = ({ mcp_action: a }) => {
@@ -191,76 +319,82 @@ test('two native MCP sessions publish independently, recover retries and reject 
   await assert.rejects(b.mock.invoke(a.first.mcp_action.code), /CAPTURE_UNAVAILABLE/);
   now++;
   const startA = await a.action(a.first);
-  await refused('ack', ...b.args, '--receipt', startA);
+  await refused('step', ...b.args, 'Wrong', '--receipt', startA.receipt);
   for (const s of sessions) {
-    const receipt = s.startReceipt = await s.action(s.first);
-    if (s === a) assert.equal(receipt, startA);
-    assert.equal((await ok('ack', ...s.args, '--receipt', receipt)).status, 'recording');
+    const result = await s.action(s.first);
+    if (s === a) assert.deepEqual(result, startA);
+    assert.equal(result.status,'recording');
+    assert.equal(result.id,s.id);
+    assert.equal(result.local_receipt,true);
+    s.startReceipt = result.receipt;
+    assert.deepEqual(s.mock.writerCounts(),[1,1]);
+    const journal = join(s.dir,'state.json'), before = await readFile(journal);
+    const status = await ok('status', ...s.args);
+    assert.equal(status.status,'recording');
+    assert.equal(status.mcp_action,undefined);
+    assert.equal((await ok('steps', ...s.args)).current.number,1);
+    assert.equal((await ok('list')).recordings.find(r=>r.id===s.id).status,'recording');
+    assert.deepEqual(await readFile(journal),before);
     now++;
     s.mock.request('document')();
   }
 
   for (const s of sessions) {
-    if (s === b) {
-      now++;
-      const completeLate = s.mock.request('late-body');
-      now++;
-      const step = await ok('step', ...s.args, `${s.name} submit`);
-      assert.equal(step.status,'recording');
-      assert.equal(step.step_number,2);
-      assert.equal(step.mcp_action,undefined);
-      assert.equal((await json(join(s.dir,'state.json'))).steps[1].at,now);
-      now++;
-      s.mock.request('background')();
-      assert.deepEqual(await ok('step', ...s.args, `${s.name} submit`),step);
-      now++;
-      s.mock.request('result')();
-      completeLate();
-      s.mock.request('summary')();
-      continue;
-    }
-    now++;
-    const next = await ok('step', ...s.args, `${s.name} submit`);
-    assert.equal(next.status, 'awaiting_step');
-    if (s === a) {
-      await refused('ack', ...s.args, '--receipt', s.startReceipt);
-      await refused('prepare-close', ...s.args);
-    }
-    // Background requests either side of the MCP mark distinguish its clock
-    // from both the CLI ticket time and the later CLI acknowledgement time.
     now++;
     const completeLate = s.mock.request('late-body');
     now++;
-    const receipt = s.stepReceipt = await s.action(next);
-    assert.match(receipt, new RegExp(`^h2l1:[0-9a-f]{32}:step:${now}$`));
+    const step = await ok('step', ...s.args, `${s.name} submit`);
+    assert.equal(step.status, 'recording');
+    assert.equal(step.step_number, 2);
+    assert.equal(step.mcp_action, undefined);
+    assert.equal((await json(join(s.dir,'state.json'))).steps[1].at, now);
+    assert.equal((await json(join(s.dir,'state.json'))).steps[0].at,Number(s.startReceipt.split(':')[3]));
+    await refused('step', ...s.args, 'Wrong', '--receipt', s.startReceipt);
     now++;
     s.mock.request('background')();
-    now++;
-    if (s === a) assert.equal(await s.action(next), receipt, 'retry must not move the boundary');
-    const ack = await ok('ack', ...s.args, '--receipt', receipt);
-    assert.equal(ack.status, 'recording');
-    assert.equal(ack.step_number, 2);
-    if (s === a) assert.deepEqual(await ok('ack', ...s.args, '--receipt', receipt), ack);
+    assert.deepEqual(await ok('step', ...s.args, `${s.name} submit`), step);
     now++;
     s.mock.request('result')();
-    completeLate(); // Step 1 body delivered after the acknowledged step 2 UI action.
+    completeLate(); // Step 1 body delivered after the step 2 UI action.
     s.mock.request('summary')();
   }
   for (const s of [b, a]) {
     now++;
     const stop = await ok('prepare-close', ...s.args);
     assert.equal(stop.status, 'awaiting_stop');
-    if (s === a) {
-      await refused('ack', ...s.args, '--receipt', s.startReceipt);
-      await refused('ack', ...s.args, '--receipt', s.stepReceipt);
-    }
+    await refused('finish', ...s.args, '--receipt', s.startReceipt);
     const receipt = await s.action(stop);
     if (s === a) assert.equal(await s.action(stop), receipt);
-    assert.equal((await ok('ack', ...s.args, '--receipt', receipt)).status, 'closed');
-    const m = s.manifest = await ok('finish', ...s.args);
+    assert.deepEqual(s.mock.writerCounts(),[2,2]);
+    const files = (await readdir(s.dir)).filter(n=>n.startsWith('.h2l-stop-'));
+    assert.equal(files.length,1);
+    const path = join(s.dir,files[0]), bytes = s.proof = await readFile(path);
+    assert.equal(JSON.parse(bytes).cookies[0].value,receipt);
+    if (s === b) {
+      // The first stop publishes from its local file with no receipt argument.
+      await refused('finish', ...s.args, '--receipt', s.startReceipt);
+    } else {
+      const journal = await readFile(join(s.dir,'state.json'));
+      for (const broken of [b.proof, bytes.subarray(0,40), Buffer.alloc(4097),
+        bytes.toString().replace(':5:0:0',':4:0:0')]) {
+        await writeFile(path,broken);
+        await refused('finish', ...s.args);
+        assert.deepEqual(await readFile(join(s.dir,'state.json')),journal);
+        assert.ok(!(await readdir(s.dir)).includes('raw.har'));
+      }
+      await writeFile(path,bytes);
+      const extra = join(s.dir,'.h2l-stop-duplicate.json');
+      await writeFile(extra,bytes);
+      await refused('finish', ...s.args);
+      await rm(extra);
+      await link(path,join(cwd,'alias'));
+      await refused('finish', ...s.args);
+    }
+    const m = s.manifest = await ok('finish', ...s.args, ...(s===a ? ['--receipt',receipt] : []));
+    assert.equal((await ok('status',...s.args)).status,'recorded');
     assert.equal(m.status, 'recorded');
     assert.equal(m.capture_identity_policy, 'project_export_at_stop_ack_v1');
-    assert.equal(m.clock_policy,s===a ? 'mcp_observed_boundaries_v1' : 'mcp_start_stop_cli_steps_v1');
+    assert.equal(m.clock_policy, 'mcp_start_stop_cli_steps_v1');
     assert.equal(m.id, s.id);
     assert.equal(m.context, s.context);
     assert.deepEqual([m.request_count, m.assigned_count, m.pending_count, m.body_gap_count], [5, 5, 0, 0]);
@@ -283,4 +417,62 @@ test('two native MCP sessions publish independently, recover retries and reject 
   assert.deepEqual(await readFile(a.manifest.paths.raw), b.mock.bytes(), 'do not repair altered evidence');
   assert.deepEqual(await json(join(a.dir, 'manifest.json')), a.manifest);
   assert.deepEqual(await ok('finish', ...b.args), b.manifest);
+});
+
+test('abort needs no follow-up: reads and auto-selection see the durable marker without journal edits', async t => {
+  const {dir,cli} = await recoveryCli(t);
+  const mock = browser(dir,'abort',Date.now);
+  const bootstrap = (await run(process.execPath,[bin,'bootstrap-path'])).stdout.trimEnd();
+  const context = await mock.invoke(await readFile(bootstrap));
+  const action = ({mcp_action})=>mock.invoke(mcp_action.code,mcp_action.sha256);
+  const start = await cli(0,'start','--context',context,'--output-dir',dir,'Cancel','--step','Open');
+  const {receipt:startReceipt} = await action(start);
+  const startPath = join(dir,(await readdir(dir)).find(n=>n.startsWith('.h2l-start-')));
+  const bytes = await readFile(startPath);
+  await writeFile(startPath,'{}');
+  assert.equal((await cli(2,'abort')).error,'RECEIPT_REQUIRED');
+  assert.equal((await cli(0,'status')).status,'awaiting_start');
+  await cli(2,'abort','--receipt',startReceipt.replace(':start:',':abort:'));
+  await writeFile(startPath,bytes);
+  const abort = await cli(0,'abort');
+  assert.equal(abort.step_number,1);
+  assert.equal((await cli(0,'status')).status,'awaiting_abort');
+  const result = await action(abort);
+  assert.equal(result.status,'aborted');
+  assert.equal(result.local_receipt,true);
+  assert.deepEqual(await action(abort),result);
+  const abortPath = join(dir,(await readdir(dir)).find(n=>n.startsWith('.h2l-abort-')));
+  const genuine = await readFile(abortPath);
+  await writeFile(abortPath,bytes);
+  assert.equal((await cli(0,'status')).status,'awaiting_abort');
+  await cli(2,'abort','--receipt',startReceipt);
+  await writeFile(abortPath,genuine);
+  const journal = join(dir,'state.json'), prior = await readFile(journal);
+  assert.equal((await cli(0,'status')).status,'aborted');
+  assert.equal((await cli(0,'steps')).status,'aborted');
+  assert.equal((await cli(0,'list')).recordings[0].status,'aborted');
+  assert.deepEqual(await readFile(journal),prior);
+  assert.deepEqual(mock.writerCounts(),[2,2]);
+  assert.equal((await cli(2,'finish')).error,'MCP_STOP_REQUIRED');
+  assert.ok(!(await readdir(dir)).some(n=>['raw.har','manifest.json'].includes(n)));
+  const next = await cli(0,'start','--context',`ctx_${'c'.repeat(32)}`,'--output-dir','other','New','--step','One');
+  assert.equal((await cli(0,'status')).id,next.id);
+  assert.equal((await cli(0,'status','--id',start.id)).status,'aborted');
+});
+
+test('a single-step recording can go straight from MCP start to prepare-close', async t => {
+  const {dir,cli} = await recoveryCli(t);
+  const mock = browser(dir,'single',Date.now);
+  const bootstrap = (await run(process.execPath,[bin,'bootstrap-path'])).stdout.trimEnd();
+  const context = await mock.invoke(await readFile(bootstrap));
+  const start = await cli(0,'start','--context',context,'--output-dir',dir,'Single','--step','Login','--tf','TF_Auth');
+  await mock.invoke(start.mcp_action.code);
+  const stop = await cli(0,'prepare-close');
+  assert.equal(stop.step_tf,'TF_Auth');
+  assert.equal(stop.step_label,'Login');
+  assert.equal(stop.status,'awaiting_stop');
+  await mock.invoke(stop.mcp_action.code);
+  const manifest = await cli(3,'finish');
+  assert.equal(manifest.step_count,1);
+  assert.equal(manifest.request_count,0);
 });

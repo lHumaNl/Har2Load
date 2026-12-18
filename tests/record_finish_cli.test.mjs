@@ -13,8 +13,8 @@ const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const readJson = async path => JSON.parse(await readFile(path));
 const marker = 'private-fixture-marker';
 const rejection = /^Error: Offline finalization failed; preserve the recording directory\.$/;
-const nativeSeal = { mode: 'mcp_native_v1', capture_identity_policy: 'project_export_at_stop_ack_v1',
-  clock_policy: 'mcp_observed_boundaries_v1' };
+const nativeSeal = { mode: 'mcp_native_v2', capture_identity_policy: 'project_export_at_stop_ack_v1',
+  clock_policy: 'mcp_start_stop_cli_steps_v1' };
 const entry = offset => ({ startedDateTime: new Date(EPOCH + offset).toISOString(),
   request: { method: 'GET', url: `https://fixture.invalid/${marker}` },
   response: { status: 200, content: { text: marker, size: marker.length } } });
@@ -329,15 +329,15 @@ test('ordinary folder uses its standard creation permissions', { skip: process.p
     assert.equal(await mode(path), await mode(join(control, 'ordinary')));
 });
 
-test('project retry verifies the exact manifest from a historical native finish', async t => {
-  const policy = 'private_export_at_stop_ack_v1';
-  const f = await fixture(t, [], { capture_identity_policy: policy });
+test('project retry verifies the exact manifest from a native finish', async t => {
+  const f = await fixture(t, []);
   const manifest = { id: f.state.id, context: f.state.context, directory: f.dir, status: 'review_required',
     incomplete: false, clock_conflict: false, assignment_policy: 'request_start_interval_display_v1',
     pending_count: 0, failed_count: 0, request_count: 0, entry_count: 0, step_count: 3, mapped_step_count: 0,
     assigned_count: 0, unassigned_count: 0, body_audit_status: 'review_required', body_gap_count: 0,
     state_sha256: digest(await readFile(join(f.dir, 'state.json'))), capture_sha256: digest(f.raw),
-    capture_bytes: f.raw.length, steps_sha256: null, capture_identity_policy: policy, clock_policy: nativeSeal.clock_policy,
+    capture_bytes: f.raw.length, steps_sha256: null, capture_identity_policy: nativeSeal.capture_identity_policy,
+    clock_policy: nativeSeal.clock_policy,
     paths: { raw: join(f.dir, 'raw.har'), steps: null, annotated: null }, annotated_sha256: null };
   const original = Buffer.from(`${JSON.stringify(manifest)}\n`);
   await writeFile(f.terminal, original);
@@ -346,7 +346,9 @@ test('project retry verifies the exact manifest from a historical native finish'
 });
 
 test('project finish rejects a non-native or unknown-policy journal before staging', async t => {
-  for (const patch of [{ mode: 'other' }, { capture_identity_policy: 'unknown' }, { mode: undefined }]) {
+  for (const patch of [{ mode: 'other' }, { capture_identity_policy: 'unknown' }, { mode: undefined },
+    {mode:'mcp_native_v1',clock_policy:'mcp_observed_boundaries_v1'},
+    {capture_identity_policy:'private_export_at_stop_ack_v1'}, {clock_policy:undefined}]) {
     const f = await fixture(t, [], patch);
     await assert.rejects(finishRecording(f.dir, await readJson(join(f.dir, 'state.json'))), rejection);
     assert.deepEqual((await readdir(f.dir)).sort(), ['raw.har', 'state.json']);

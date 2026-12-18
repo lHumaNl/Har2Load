@@ -13,8 +13,6 @@ import windowsProject from './windows-project.cjs';
 const LIMIT = { har: 64 * MiB, state: 6 * MiB, map: MiB, tfMap: 8 * MiB, manifest: 64 * 1024 };
 const GENERATION = '.finish-';
 const STAGE_NAME = /^\.finish-[a-zA-Z0-9]{6}$/;
-const OLD_POLICY = 'private_export_at_stop_ack_v1';
-const PROJECT_POLICY = 'project_export_at_stop_ack_v1';
 const WINDOWS = process.platform === 'win32';
 const failure = () => new Error('Offline finalization failed; preserve the recording directory.');
 const check = ok => { if (!ok) throw failure(); };
@@ -88,7 +86,7 @@ async function sealed(dir, supplied) {
   check(supplied?.status === 'closed');
   const bytes = await read(join(dir, 'state.json'), LIMIT.state);
   const state = parse(bytes);
-  check(validRecorderMode(state) && [OLD_POLICY, PROJECT_POLICY].includes(state.capture_identity_policy));
+  check(validRecorderMode(state));
   check(isDeepStrictEqual(state, supplied) && typeof state.context === 'string' && state.context.length === 36 &&
     /^ctx_[0-9a-f]{32}$/.test(state.context) && typeof state.id === 'string' && state.id.length === 36 &&
     /^rec_[0-9a-f]{32}$/.test(state.id) && typeof state.scenario === 'string' && epoch(state.closed_at));
@@ -195,8 +193,7 @@ async function prepare(dir, state, state_sha256) {
   const tfMap = renderTfMap(state,mapping.groups,rendered?.output_sha256 ?? null,entries.length);
   const base = { id: state.id, context: state.context, directory: dir, ...summary(state, mapping, body),
     state_sha256, capture_sha256, capture_bytes, steps_sha256: map && digest(map),
-    capture_identity_policy: state.capture_identity_policy };
-  if (state.clock_policy !== undefined) base.clock_policy = state.clock_policy;
+    capture_identity_policy: state.capture_identity_policy, clock_policy: state.clock_policy };
   if (tfMap) base.tf_map_sha256 = digest(tfMap);
   return { base, rendered, raw, map, tfMap };
 }

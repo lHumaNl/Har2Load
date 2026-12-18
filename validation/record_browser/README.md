@@ -12,8 +12,13 @@ following “Continue to details” in the same step. Wait for “Item 1 ready /
 Can view” and check the network inventory before stopping/flushing the HAR.
 For a recorder run, follow the [capture recipe](../../skills/har2load-record/references/capture.md):
 use the installed bootstrap by filename, `start --output-dir` with a **new**
-recording folder, and the CLI's exact `mcp_action.code` for start, step and
-stop. Acknowledge each receipt in order; require `closed` after the stop ACK.
+recording folder, and the CLI's exact `mcp_action.code` for start and stop.
+Require `recording` and `local_receipt: true` in the matching MCP start result,
+navigate directly, and use `finish` after the stop result.
+If `RECEIPT_REQUIRED`, preserve the result and retry with `--receipt RECEIPT`
+separately; this verifies fallback, not automatic transfer.
+Between them, run `step "Open details"` once and check the new label before clicking.
+Use `--id` if there is another unfinished recording in the project.
 After `finish`, verify all eight rows (three catalog, five details), their
 comments and their embedded bodies without writing anything:
 
@@ -48,7 +53,7 @@ not through `node`, to verify the launcher.
 `cli_contexts_pilot.mjs` is the opt-in macOS check for two overlapping recordings.
 Each connection needs its own isolated blank context, ID from the installed
 bootstrap, and fresh project output folder. Verify interleaved steps and
-receipts, terminal response bodies, stop-ACK pins, and the two independent
+receipts, terminal response bodies, stop receipt pins, and the two independent
 publications. For an explicitly authorized local macOS run:
 
 ```sh

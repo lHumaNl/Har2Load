@@ -36,21 +36,24 @@ async function fixture(t) {
   return {cli,start,state,dir,cwd,journal,setTime:at=>{now=at-1;}};
 }
 
-async function session(t,tf,{legacy=false}={}) {
+async function session(t,tf) {
   const f = await fixture(t);
   const {id} = await f.start(0,...tags(tf));
-  if (legacy) {
-    // The pinned start action is identical; this fixture represents a pre-upgrade journal.
-    await writeFile(f.journal,JSON.stringify({...await f.state(),mode:'mcp_native_v1',
-      clock_policy:'mcp_observed_boundaries_v1'}));
-  }
   const cmd = (code,op,...args) => f.cli(code,op,'--id',id,...args);
   const mark = (code,label,...extras) => cmd(code,'step',label,...extras);
-  async function ack(suffix='') {
-    const {ticket} = await f.state();
-    return cmd(0,'ack','--receipt',`h2l1:${ticket.nonce}:${ticket.op}:${ticket.at}${suffix}`);
+  async function started() {
+    // Seed a recorded first step for the isolated journal/TF checks. Real
+    // bootstrap markers are exercised by the CLI round-trip tests.
+    const state = await f.state();
+    const {ticket} = state;
+    state.steps.push({label:first.label,at:ticket.at,...(tf ? {tf} : {})});
+    state.status = 'recording';
+    state.last_receipt = `h2l1:${ticket.nonce}:start:${ticket.at}`;
+    state.ticket = null;
+    await writeFile(f.journal,JSON.stringify(state));
+    f.setTime(ticket.at+2);
   }
-  return {...f,id,cmd,mark,ack};
+  return {...f,id,cmd,mark,started};
 }
 
 test('TF identifiers are exact bounded ASCII tokens and bad starts do not claim a context', async t => {
@@ -66,7 +69,7 @@ test('TF identifiers are exact bounded ASCII tokens and bad starts do not claim 
 test('untagged journals never gain tag fields or accept a later opt-in', async t => {
   const f = await session(t);
   assert.equal((await f.cmd(0,'steps')).pending.tf,null);
-  await f.ack();
+  await f.started();
   assert.deepEqual(await f.mark(2,second.label,...tags(auth)),{error:'UNTAGGED_RECORDING'});
   assert.equal((await f.mark(0,second.label)).status,'recording');
   const state = await f.state();
@@ -76,9 +79,9 @@ test('untagged journals never gain tag fields or accept a later opt-in', async t
 
 test('one command commits a marker and inherits the current TF until an explicit switch', async t => {
   const f = await session(t,auth);
-  assert.equal((await f.mark(2,second.label)).error,'NOT_RECORDING');
+  assert.equal((await f.mark(2,second.label)).error,'RECEIPT_REQUIRED');
   const {ticket} = await f.state();
-  await f.ack();
+  await f.started();
   const step = await f.mark(0,second.label);
   assert.equal(step.mode,'mcp_native_v2');
   assert.equal(step.status,'recording');
@@ -91,7 +94,7 @@ test('one command commits a marker and inherits the current TF until an explicit
   assert.deepEqual(await f.mark(0,second.label),step);
   assert.deepEqual(await f.mark(0,second.label,...tags(auth)),step);
   await f.mark(2,second.label,...tags(search));
-  await f.cmd(2,'ack','--receipt',`h2l1:${ticket.nonce}:start:${ticket.at}`);
+  await f.mark(2,'Unexpected','--receipt',`h2l1:${ticket.nonce}:start:${ticket.at}`);
   assert.deepEqual(await readFile(f.journal),bytes);
   await f.mark(0,third.label,...tags(search));
   assert.equal((await f.mark(0,'Details')).step_tf,search);
@@ -106,7 +109,7 @@ test('one command commits a marker and inherits the current TF until an explicit
 
 test('local marker refuses a tied or regressing clock without journal changes', async t => {
   const f = await session(t,auth);
-  await f.ack();
+  await f.started();
   const at = (await f.state()).steps[0].at, bytes = await readFile(f.journal);
   for (const invalid of [at,at-1]) {
     f.setTime(invalid);
@@ -126,29 +129,60 @@ test('local marker refuses a tied or regressing clock without journal changes', 
   assert.equal((await f.cmd(0,'prepare-close')).status,'awaiting_stop');
 });
 
-test('legacy pending proposal is not committed; retries pin both fields, reads neither change nor expose the ticket', async t => {
-  const f = await session(t,auth,{legacy:true});
+test('unsupported journals never issue an action, accept a receipt or change on disk', async t => {
+  const f = await session(t,auth);
   assert.deepEqual(await f.cmd(0,'steps'),{id:f.id,status:'awaiting_start',total:0,offset:0,
     next_offset:null,steps:[],current:null,pending:first});
-  await f.ack();
-  assert.deepEqual(await f.mark(2,second.label),{error:'TF_REQUIRED'});
-  const action = await f.mark(0,second.label,...tags(auth)), original = await readFile(f.journal);
-  for (const args of [[second.label],[second.label,...tags(search)],['Other',...tags(auth)]])
-    assert.deepEqual(await f.mark(2,...args),{error:'DIFFERENT_PENDING_STEP'});
-  assert.deepEqual(await f.cmd(0,'steps'),{id:f.id,status:'awaiting_step',total:1,offset:0,
-    next_offset:null,steps:[first],current:first,pending:second});
-  assert.deepEqual(await f.mark(0,second.label,...tags(auth)),action);
-  assert.deepEqual(await readFile(f.journal),original);
+  const {ticket} = await f.state();
+  await f.started();
+  const active = await f.state();
+  const old = {mode:'mcp_native_v1',clock_policy:'mcp_observed_boundaries_v1'};
+  const pending = {status:'awaiting_step',ticket:{...ticket,op:'step',label:second.label,tf:auth}};
+  const receipt = `h2l1:${ticket.nonce}:step:${ticket.at+1}`;
+  for (const patch of [old,{...old,...pending},pending,{clock_policy:undefined},
+    {capture_identity_policy:'private_export_at_stop_ack_v1'}]) {
+    const bytes = JSON.stringify({...active,...patch});
+    await writeFile(f.journal,bytes);
+    for (const args of [['status'],['step',second.label,...tags(auth)],['abort','--receipt',receipt],
+      ['prepare-close'],['abort'],['finish']])
+      assert.deepEqual(await f.cmd(2,...args),{error:'INVALID_MCP_JOURNAL'});
+    assert.equal(await readFile(f.journal,'utf8'),bytes);
+  }
+  assert.deepEqual(await f.cli(0,'list'),{recordings:[],partial:true,skipped_count:1});
   assert.deepEqual(await readdir(f.dir),['state.json']);
 });
 
-async function threeSteps(t,legacy=false) {
-  const f = await session(t,auth,{legacy});
-  await f.ack();
-  for (const {label,tf} of [second,third]) {
-    await f.mark(0,label,...tags(!legacy && tf===auth ? undefined : tf));
-    if (legacy) await f.ack();
-  }
+test('4096 local steps include start; a retry at the limit is still safe', async t => {
+  const f = await session(t);
+  await f.started();
+  const state = await f.state(), start = state.steps[0].at;
+  for (let i=1;i<4095;i++) state.steps.push({label:`Step ${i+1}`,at:start+i});
+  state.last_receipt = null;
+  await writeFile(f.journal,JSON.stringify(state));
+  f.setTime(start+4095);
+  const last = await f.mark(0,'Step 4096');
+  assert.equal(last.step_number,4096);
+  assert.deepEqual(await f.mark(0,'Step 4096'),last);
+  assert.deepEqual(await f.mark(2,'Step 4097'),{error:'INVALID_ARGUMENTS'});
+  assert.equal((await f.cmd(0,'prepare-close')).step_number,4096);
+});
+
+test('a stale step receipt cannot pass through abort recovery', async t => {
+  const f = await session(t,auth);
+  await f.started();
+  const state = await f.state();
+  const receipt = state.last_receipt.replace(':start:',':step:');
+  const bytes = JSON.stringify({...state,last_receipt:receipt});
+  await writeFile(f.journal,bytes);
+  assert.deepEqual(await f.cmd(2,'abort','--receipt',receipt),{error:'MCP_RECEIPT_MISMATCH'});
+  assert.equal(await readFile(f.journal,'utf8'),bytes);
+});
+
+async function threeSteps(t) {
+  const f = await session(t,auth);
+  await f.started();
+  await f.mark(0,second.label);
+  await f.mark(0,third.label,...tags(search));
   return f;
 }
 
@@ -165,33 +199,30 @@ test('pages retain absolute step numbers and current; switched TF cannot recur',
   assert.equal((await f.cmd(0,'steps')).pending,null);
 });
 
-test('64 distinct TFs are allowed; a 65th fails as a proposal, pending ticket or committed step', async t => {
-  const f = await session(t,auth,{legacy:true});
-  await f.ack();
+test('64 distinct TFs are allowed; a 65th fails as a new or committed step', async t => {
+  const f = await session(t,auth);
+  await f.started();
   const state = await f.state(), firstAt = state.steps[0].at;
   state.steps[0].at -= 63;
   for (let i=2;i<=63;i++) state.steps.push({label:`Phase ${i}`,tf:`TF_Phase${i}`,at:firstAt-64+i});
   await writeFile(f.journal,JSON.stringify(state));
   await f.mark(0,'Phase 64','--tf','TF_Phase64');
-  await f.ack();
   assert.deepEqual(await f.mark(2,'Another','--tf','TF_Phase65'),{error:'TF_LIMIT'});
-  await f.mark(0,'Another','--tf','TF_Phase64');
-  const pending = await f.state();
-  pending.ticket.tf = 'TF_Phase65';
-  await writeFile(f.journal,JSON.stringify(pending));
-  assert.deepEqual(await f.cmd(2,'steps'),{error:'TF_LIMIT'});
-  pending.steps.push({label:'Another',tf:'TF_Phase65',at:pending.ticket.at});
-  await writeFile(f.journal,JSON.stringify({...pending,status:'recording',ticket:null}));
+  assert.equal((await f.mark(0,'Another')).step_tf,'TF_Phase64');
+  const invalid = await f.state();
+  invalid.steps.at(-1).tf = 'TF_Phase65';
+  await writeFile(f.journal,JSON.stringify(invalid));
   assert.deepEqual(await f.cmd(2,'steps'),{error:'INVALID_MCP_JOURNAL'});
 });
 
-test('journal reads reject missing, invalid, recurring and incompatible pending tags', async t => {
-  const f = await threeSteps(t,true);
+test('journal reads reject missing, invalid, recurring and incompatible tags', async t => {
+  const f = await threeSteps(t);
   await f.mark(0,'Details',...tags(search));
+  await f.cmd(0,'prepare-close');
   const original = await f.state();
   for (const edit of [s=>delete s.first_tf, s=>delete s.steps[0].tf, s=>{s.first_tf='bad'},
     s=>{s.steps[1].tf=search;s.steps[2].tf=auth}, s=>{s.steps[1].tf='TF_auth'}, s=>{s.ticket.tf='TF_SEARCH'},
-    s=>{s.ticket.tf=auth}, s=>delete s.ticket.tf]) {
+    s=>{s.ticket.label='Unexpected'}, s=>delete s.steps.at(-1).tf]) {
     const changed = structuredClone(original);
     edit(changed);
     const bytes = JSON.stringify(changed);
@@ -211,7 +242,12 @@ async function closedFixture(t,assigned) {
   const raw = Buffer.from(JSON.stringify({log:{version:'1.2',entries}}));
   await f.cmd(0,'prepare-close');
   await writeFile(join(f.dir,native_name),raw);
-  await f.ack(`:${entries.length}:0:0`);
+  const state = await f.state();
+  const {nonce,at} = state.ticket;
+  await writeFile(join(f.dir,'raw.har'),raw);
+  await writeFile(f.journal,JSON.stringify({...state,ticket:null,status:'closed',closed_at:at,
+    close_prepared:true,capture_bytes:raw.length,capture_sha256:digest(raw),request_count:entries.length,
+    pending_count:0,failed_count:0,last_receipt:`h2l1:${nonce}:stop:${at}:${entries.length}:0:0`}));
   return {...f,raw};
 }
 

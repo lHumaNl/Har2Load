@@ -443,21 +443,34 @@ local project directory. The recorder needs write access, not an owner-only
 directory or private ACL. Before navigation, run the installed file from
 `bootstrap-path` in MCP by filename. Start with `--output-dir NEW_DIRECTORY`
 for a fresh recording folder. Pass the trusted CLI's returned `mcp_action.code`
-directly to MCP and acknowledge the exact receipt. No action scripts are loaded from
+directly to MCP. Require the matching ID and `recording` from MCP before
+navigating. No additional CLI command is needed. No action scripts are loaded from
 the results. Choose access appropriate for the traffic; HAR files are unredacted.
-In new `mcp_native_v2` recordings, `step --id REC "Next step"` commits
+With one unfinished recording in the project, omit `--id`. For parallel
+recordings, use `list` and specify the full recording ID or a unique prefix
+of 6–32 lowercase hex digits, e.g. `--id a1b2c3`. `start` still needs the
+full browser context ID. `step "Next step"` commits
 the boundary in one CLI call using the local clock shared with MCP. No
 separate MCP action or acknowledgement is needed for a step. Verify
-`recording`, step number, label and any TF before the UI action. Start,
-stop and abort still require their matching MCP receipts. After verifying the business result and draining finite
-responses, execute the stop action **before** closing the context. Acknowledge
-its receipt immediately to pin `raw.har`, require `closed`, close only your own
-tab/context, then `finish` to verify the pin, audit bodies and annotate offline.
+`recording`, step number, label and any TF before the UI action. To abandon a
+recording, run `abort`, execute its MCP action and verify the matching ID and
+`aborted` in its result. The local marker records cancellation even if no
+other command runs. `status`, `steps` and `list` read markers without writing.
+After verifying the business result and draining finite
+responses, execute the `prepare-close` action **before** closing the context.
+Immediately run `finish` to acknowledge the stop, pin `raw.har`, audit bodies
+and annotate. For start, stop and abort, bootstrap attempts to save only a synthetic
+receipt marker in a private local file via a disposable offline context with no
+pages. It never exports the recorded context's storage. If `local_receipt`
+is false or the CLI reports `RECEIPT_REQUIRED`, pass `--receipt RECEIPT`
+with the exact matching value: start on the first `step`, `prepare-close`
+or `abort`; cancellation on `abort --id REC`; stop on `finish`.
+Check `recorded` or `review_required`,
+then close only your own tab/context. Retry `finish --id REC` without a
+receipt once the raw bytes are pinned.
 
-**Upgrading:** Finish any active recordings with their original installed
-version before upgrading. Legacy `mcp_native_v1` still requires an MCP action
-and receipt for each step, and an explicit TF on every tagged step. There is
-no migration or implicit fallback.
+Finish active recordings before replacing the recorder. Unsupported journals
+are rejected, not migrated.
 
 On finish, review the private full HAR, its digest-pinned display map and the
 annotated copy where available. A step label says when a request **started**,
@@ -1033,7 +1046,7 @@ in order; if omitted, the previous geometry is unchanged.
 For new recordings, opt in with `--tf TF_Auth` on recorder `start`. Subsequent
 steps inherit the current TF until an explicit switch, e.g.
 `step --id REC "Open catalog" --tf TF_Search`. `har2load-record steps --id REC` shows committed
-step numbers, labels, and TFs separately from a pending marker. `finish` preserves
+step numbers, labels, and TFs separately from a pending start. `finish` preserves
 ordinary annotations and additionally seals `tf-map.json`. `har2load layout
 fragments` can turn that map into a **proposal**, not a live edit. See the
 [recording recipe](skills/har2load-record/references/capture.md) and

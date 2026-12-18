@@ -261,14 +261,61 @@ export function resolveSession(id) {
   });
 }
 
-export function listSessionIds() {
+export function listSessionIds(requireComplete = false) {
   return io(() => {
     const root = registry(false);
-    return root ? fs.readdirSync(root).filter(name => valid(name, ID)).sort() : [];
+    if (!root) return [];
+    const names = fs.readdirSync(root);
+    const ids = names.filter(name => valid(name, ID)).sort();
+    if (requireComplete) {
+      // A new claim precedes its index row. Never guess during that window
+      // or after an interrupted start.
+      need(names.filter(name => valid(name, CONTEXT)).length === ids.length &&
+        names.every(name => !/^(?:rec|ctx)_/i.test(name) || valid(name,ID) || valid(name,CONTEXT)),
+      'INCOMPLETE_RECORDING_INDEX');
+    }
+    return ids;
   });
 }
 
 const captureInfo = bytes => ({ capture_sha256: digest(bytes), capture_bytes: bytes.length });
+
+// The marker is a private transport, not independent proof of a native action.
+// Validate the envelope here; the journal still has to accept the receipt.
+export function readLocalReceipt(session, nativeName, op) {
+  return io(() => {
+    need(['start','stop','abort'].includes(op),'INVALID_RECEIPT_FILE');
+    const prefix = `.h2l-${op}-`;
+    const entries = fs.opendirSync(directory(session.dir));
+    let name;
+    try {
+      for (let count = 0; ; count++) {
+        const entry = entries.readSync();
+        if (!entry) break;
+        need(count < 256,'INVALID_RECEIPT_FILE');
+        if (!entry.name.startsWith(prefix)) continue;
+        need(!name && /^[a-f0-9]{64}\.json$/.test(entry.name.slice(prefix.length)),'INVALID_RECEIPT_FILE');
+        name = entry.name;
+      }
+    } finally { entries.closeSync(); }
+    need(name,'MISSING_RECEIPT_FILE');
+    const bytes = snapshot(session.dir,name,4096).bytes;
+    const text = new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);
+    const hash = digest(JSON.stringify([session.context,session.id,nativeName,text]));
+    need(name === `${prefix}${hash}.json`,'INVALID_RECEIPT_FILE');
+    const state = JSON.parse(text), cookie = state?.cookies?.[0];
+    const cookiePrefix = `h2l_${op}_`;
+    need(Array.isArray(state.cookies) && state.cookies.length === 1 &&
+      Array.isArray(state.origins) && !state.origins.length &&
+      cookie?.name?.startsWith(cookiePrefix) && /^[a-f0-9]{32}$/.test(cookie.name.slice(cookiePrefix.length)) &&
+      cookie.domain === 'receipt.invalid' &&
+      cookie.path === '/' && cookie.expires === -1 && cookie.httpOnly === true &&
+      cookie.secure === true && cookie.sameSite === 'Strict' && typeof cookie.value === 'string' &&
+      Object.keys(state).length === 2 && Object.keys(cookie).length === 8 &&
+      JSON.stringify(state,null,2) === text,'INVALID_RECEIPT_FILE');
+    return cookie.value;
+  });
+}
 
 function verifySeal(dir, name) {
   const record = metadata(dir, SEAL);

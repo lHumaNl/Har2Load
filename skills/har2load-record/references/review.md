@@ -9,12 +9,9 @@
    assignment uses the zero-based index in the original `log.entries`, not
    the number in an MCP network list. Examine **every** eligible row: its
    `startedDateTime` must fall **strictly after** one step marker and **strictly
-   before** the next (or the stop boundary for the last step). Check the
-   manifest's `clock_policy`. In `mcp_start_stop_cli_steps_v1`, the owning
-   MCP timestamps start and stop (before the flush); the local CLI timestamps
-   subsequent steps on the shared machine clock. `mcp_observed_boundaries_v1`
-   denotes legacy MCP timestamps for every marker. Acknowledgement time
-   never sets a boundary. A request that
+   before** the next (or the stop boundary for the last step). MCP timestamps
+   start and stop (before the flush); the CLI timestamps subsequent steps on
+   the shared machine clock. Acknowledgement time never sets a boundary. A request that
    finishes after the next click keeps its earlier label. Assets, redirects
    and heartbeats use the same rule as business requests. The raw HAR stays
    unchanged; the annotated HAR retains all entries in source order. Starts

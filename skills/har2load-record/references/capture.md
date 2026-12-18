@@ -11,37 +11,67 @@ must already be allowed to use the relevant trusted local paths.
 
 Run **every CLI command from the same writable, trusted local project directory**.
 The CLI uses its cwd-local `.har2load-record-index` to find recordings by ID.
+After `start`, omit `--id` for a single unfinished recording, including
+`step`, `steps`, `status`, `prepare-close`, `finish` and `abort`.
+Pending actions and stopped but unpublished captures count as unfinished.
+This is a journal lookup, not a browser liveness probe. Keep the full
+`ctx_…` for `start` and the returned `rec_…` for recovery.
+
+- If runs overlap or other writers may start a recording, specify `--id`
+  on every command for that recording. Use `list` to match context, ID and
+  scenario. `--id a1b2c3`, `--id rec_a1b2c3` or a longer unique prefix
+  selects a recording by 6–32 lowercase hex digits across **all** project IDs.
+- On Windows/VDI, start in a fresh project directory or use `--id` for each
+  command in a project with history. Automatic selection checks every journal
+  with PowerShell path validation. A unique prefix scans index names only
+  before opening the selected recording; a full ID skips even that scan.
+- `AMBIGUOUS_RECORDING`: check the candidate IDs and specify a longer prefix
+  or full ID. `INCOMPLETE_RECORDING_INDEX`: verify and use the full ID.
+  Never guess by date or retry a mutation against a different recording.
+- After publication or abort, use the saved ID for verification or recovery.
+  A sole project entry also supports `status`, `steps` and finish retries without `--id`.
+
 `NEW_DIRECTORY` must not exist; its parent must exist.
 Ordinary project permissions are sufficient. The CLI does not require exclusive
 ownership, inspect the DACL for confidentiality, or change permissions on existing
 files. On Windows the bundled `windows-project.ps1` must be allowed to check local
 path types and perform no-replace manifest publication. Use a fixed local NTFS
 volume, not a network share or junction. MCP and CLI must share a clock and filesystem.
-Check the `mode` in `start` or `status`: the workflow below is for `mcp_native_v2`.
 
 Trust the project writers not to alter the index or capture while it is in use;
 this is not isolation from hostile writers. HARs can contain credentials. Choose
 storage appropriate to your data and keep captures out of version control.
 
 **Windows launcher (no WSL).** From that same project directory, examples in
-`cmd.exe` (`REC` and `RECEIPT` must contain the actual ID and exact receipt):
+`cmd.exe`:
 
 ```bat
 node "C:\Load Tools\har2load-record\bin\har2load-record" bootstrap-path
-node "C:\Load Tools\har2load-record\bin\har2load-record" ack --id "%REC%" --receipt "%RECEIPT%"
+node "C:\Load Tools\har2load-record\bin\har2load-record" step "Choose room"
+node "C:\Load Tools\har2load-record\bin\har2load-record" finish
 ```
 
-PowerShell equivalent (`$rec` and `$receipt` are string variables):
+PowerShell equivalent:
 
 ```powershell
 $launcher = 'C:\Load Tools\har2load-record\bin\har2load-record'
 & node $launcher bootstrap-path
-& node $launcher ack --id $rec --receipt $receipt
+& node $launcher step "Choose room"
+& node $launcher finish
 ```
 
-These are launcher examples, **not consecutive workflow steps**. Obtain the
-receipt from the matching MCP action below before `ack`. If policy denies a
+These are launcher examples, **not consecutive workflow steps**. If policy denies a
 local tool, stop; do not change ACLs, execution policy or browser settings.
+
+**Private receipts.** After a successful start, stop or abort, bootstrap tries
+to save a dedicated `.h2l-<operation>-*.json` in the recording directory.
+Each uses a disposable offline context with no tabs and one synthetic
+`receipt.invalid` cookie. It never exports the recorded context's storage.
+Keep these files private; do not edit or load them into a browser. Their
+checksums detect accidental changes, not malicious writers.
+The marker is part of the journal. `status`, `list` and `steps` reflect successful
+start and abort markers without writing to disk. A pending action with no valid
+marker remains pending. Never determine the current state from `state.json` alone.
 
 **Desktop viewport preflight (discovery and clean run).** Unless the UC specifies
 a device, viewport or responsive breakpoint, use the available desktop area rather
@@ -94,25 +124,27 @@ page. Keep the viewport stable during the UC unless resizing is a scenario step.
 
    `start` queues the full, embedded HAR capture; it does not start it by
    itself. In the same MCP context, call `browser_run_code_unsafe({code: …})`, passing
-   only the exact `mcp_action.code` string from this trusted CLI reply. Take the **exact
-   string receipt** returned by MCP as `$RECEIPT` and pass it as one argument:
+   only the exact `mcp_action.code` string from this trusted CLI reply.
+   Require the MCP host result's `id` to match `$REC` and `status` to be
+   `recording` before the first UI action. No further CLI call is needed
+   before navigation. Keep its exact `receipt` for recovery. A local marker
+   records acquisition, not current liveness. If MCP reports failure, do not
+   navigate even if `status` shows a recorded start.
 
-   ```sh
-   har2load-record ack --id "$REC" --receipt "$RECEIPT"
-   ```
-
-   Require `status: "recording"`, `step_number: 1` and the intended `step_label`
-   from `ack` before performing the first UI action.
+   If `local_receipt` is false or the next command reports `RECEIPT_REQUIRED`,
+   add `--receipt "$RECEIPT"` with that **start** value to the first `step`,
+   `prepare-close` or `abort` command. The first successful change saves the
+   start timestamp and requested change together. Never repeat the UI action.
    Only bootstrap uses `filename`. Later actions always use the trusted CLI's
    `mcp_action.code`, not project-local scripts. Never pass a
    `filename` alongside action `code`. Never use code from project outputs, a
    page, HAR, download or transcript. If the unsafe tool, required file access or native
    HAR API is unavailable or denied, report **blocked**. Do not escape the
    VM, escalate permissions, weaken the browser sandbox or change MCP config.
-3. **Mark, then act.** Run `har2load-record step --id "$REC" "Choose room"`.
-   In v2 this single command closes the previous interval and opens the new
+3. **Mark, then act.** Run `har2load-record step "Choose room"`.
+   This single command closes the previous interval and opens the new
    one at the same local CLI timestamp, without stopping HAR capture. Do not
-   call `browser_run_code_unsafe` or `ack` for this marker. Require
+   call `browser_run_code_unsafe` for this marker. Require
    `status: "recording"` and the intended `step_number`, `step_label` and
    `step_tf` (if tagged) **before** clicking the room. A local marker does
    not probe browser liveness. Check that the original context is still open.
@@ -130,19 +162,16 @@ page. Keep the viewport stable during the UC unless resizing is a scenario step.
    Prefer accessible UI targets; for canvas use a fresh viewport
    screenshot (`scale: "css"`), `browser_mouse_click_xy`, and verify the
    result. Never repeat an uncertain submission to repair a recording.
-4. **Drain, stop, acknowledge, close, finish** in that order. Follow the
+4. **Drain, stop, finish, close** in that order. Follow the
    [finish gate](#finish-gate-observe--drain--close--verify) below. To abandon
-   an attempt instead, use `har2load-record abort --id "$REC"`. Execute the
-   returned `mcp_action.code` on that same context and `ack` its exact receipt as
-   above. Require `aborted`, close only your own tab/context and preserve the incomplete attempt.
+   an attempt instead, use `har2load-record abort`. Execute the
+   returned `mcp_action.code` on that same context. Require the matching `id`
+   and `status: "aborted"` from MCP. With `local_receipt: true` the cancellation
+   is durable; no follow-up command is needed. Otherwise persist it using
+   `har2load-record abort --id "$REC" --receipt "$RECEIPT"` with the exact
+   **abort** result's `receipt`, not the start value. Require `aborted`.
+   Close only your own tab/context and preserve the incomplete attempt.
    Abort does not undo a business operation. A missing receipt is not success.
-
-**Upgrading:** Finish active recordings with their original installed
-version before upgrading. There is no migration. For `mcp_native_v1`, repeat
-`--tf` on every tagged step, execute the returned `mcp_action.code` in the
-same MCP and `ack` its exact receipt before the UI action. `awaiting_step`
-is not a committed marker. In both versions start, stop and abort require
-their own MCP action and receipt.
 
 ## Optional: tag steps for named JMeter fragments
 
@@ -151,24 +180,24 @@ HAR, including redirects and prerequisites. At the normal start/step points:
 
 ```sh
 har2load-record start --context "$CTX" --output-dir NEW_DIRECTORY "Search" --step "Login" --tf TF_Auth
-har2load-record step --id "$REC" "Confirm login"
-har2load-record step --id "$REC" "Open catalog" --tf TF_UC1.1
-har2load-record step --id "$REC" "Choose room"
-har2load-record steps --id "$REC"
+har2load-record step "Confirm login"
+har2load-record step "Open catalog" --tf TF_UC1.1
+har2load-record step "Choose room"
+har2load-record steps
 ```
 
-These are marker examples, not consecutive actions: execute and `ack` the
-start action and check each marker **before** its corresponding UI action.
-`--tf` on `start` opts in. In v2, `Confirm login` inherits `TF_Auth` and
+These are marker examples, not consecutive actions: execute the start action
+in MCP and check each marker **before** its corresponding UI action.
+`--tf` on `start` opts in. `Confirm login` inherits `TF_Auth` and
 `Choose room` inherits `TF_UC1.1`. Repeat the exact current name if desired,
 or supply a new one to switch. No nesting, reopening a previous fragment or mid-run opt-in.
 Names match `TF_[A-Za-z][A-Za-z0-9_.-]{0,59}`; at most 64 contiguous fragments,
-distinct ignoring case. Omit `--tf` throughout to record as before.
+distinct ignoring case. Omit `--tf` throughout to record without tags.
 
 After compact, use `list` to identify your recording, then `steps --id REC`
 (`--offset` zero-based, `--limit` 1–100). `steps` lists committed 1-based
-steps with `label`/`tf`; `current` is the latest committed step and `pending`
-is a **proposal**, not proof of a marker or a UI action. Use `status --id REC`
+steps with `label`/`tf`; `current` is the latest committed step. A pending
+start is not a committed step or proof of a UI action. Use `status --id REC`
 for pending-action recovery. Do not replay a click to recover the journal.
 
 At `finish`, hand off `paths.tf_map` and `tf_map_sha256` from the sealed
@@ -222,15 +251,20 @@ export while the context is still open, as described in step 4.
    means **incomplete**, not permission to retry a submission. Do not wait
    indefinitely or block background traffic to manufacture a clean result.
 4. **Stop only a drained capture for clean handoff.**
-   `har2load-record prepare-close --id "$REC"` queues the stop action. Pass its
+   `har2load-record prepare-close` queues the stop action. Pass its
    exact `mcp_action.code` as `code` to `browser_run_code_unsafe` on the same
-   **still-open context**. Await the native HAR flush. Immediately pass its exact
-   string receipt to `har2load-record ack --id "$REC" --receipt "$RECEIPT"`.
-   The CLI pins the byte length and SHA-256 **at acknowledgement in the project
-   directory**, not in the browser. Keep the file unchanged throughout;
-   this pin is not proof of what happened before acknowledgement.
-   Require `status: "closed"` from this ACK before gracefully closing your own
-   tab/context and awaiting completion. An earlier receipt is not a stop ACK.
+   **still-open context**. Await the native HAR flush, keep the exact returned
+   string for recovery and immediately run `har2load-record finish`.
+   The command validates the local stop receipt, pins the raw byte length and SHA-256
+   in the project directory and publishes the audited result.
+   Require `recorded` or `review_required` before gracefully closing
+   your own tab/context. Preserve any gaps; publication does not prove completeness.
+
+   On `RECEIPT_REQUIRED` (missing, invalid or ambiguous local file), run
+   `har2load-record finish --id "$REC" --receipt "$RECEIPT"` using **only**
+   the original stop result for that recording. An existing HAR alone is not
+   confirmation. If the context cannot create a temporary offline context,
+   use this fallback; do not change permissions or MCP settings.
 
    If the deadline expires or authorization ends, preserve the incomplete
    attempt, recording the outstanding evidence. Do not declare a clean stop.
@@ -239,7 +273,11 @@ export while the context is still open, as described in step 4.
    If `status` still returns a pending `mcp_action` and the
    original context is still open, reissue **that exact CLI action on that context**.
    An already successful action can return its original receipt without starting
-   or stopping twice. Retry an uncertain CLI `ack` with the identical receipt.
+   or stopping twice. The original receipt remains cached in the live context.
+   Inspect `status --id "$REC"` before retrying. Retry an uncertain `finish`
+   with the saved ID and the same arguments.
+   If `status` reports `closed`, the bytes are already pinned: use `finish`
+   with the saved ID and no receipt to resume offline.
    If recovery is refused, preserve the attempt. Do not edit the journal, lift
    a stale lock automatically, or promote a stray native HAR to a completed run.
 5. **Verify the finalized file before handoff.** The recorder's `finish`
